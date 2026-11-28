@@ -481,6 +481,52 @@ Added in the verification pass, the same day:
 
 The scripts were throwaway, in the session's scratchpad. Each step above is a public call, or a local fork, that can be repeated.
 
+## 10. Other USDT, and USDC, from Polygon (2026-11-28)
+
+### 10.1 Where Tether issues USDT
+
+From Tether's own feed, [`app.tether.to/transparency.json`](https://app.tether.to/transparency.json), issued less Tether's reserve
+balance, in millions: Tron 91,178; Ethereum 78,670; Solana 2,094; TON 501; Aptos 460; Avalanche 309; Kaia 159; Omni 112; Celo 84;
+Near 37; Polkadot (Statemint) 37; Liquid 34; Cosmos 28; Tezos 27; EOS 1.7; and under 1 on Bitcoin Cash SLP, Algorand and Kusama.
+BNB Chain reads 0. Tether has wound Omni, SLP, EOS, Algorand and Kusama down; their exact status is **UNVERIFIED**.
+
+### 10.2 What reaches each, from Polygon USDT0
+
+| Target | USDT0's bridge (sections 5.1–5.3) | NEAR Intents 1Click |
+|---|---|---|
+| The 20 USDT0 chains of section 5.1, as USDT0 | 1 hop, every peer set and quoting on 2026-11-25 | Arbitrum, Berachain, Monad, Optimism, Plasma, X Layer |
+| Ethereum USDT | 1 hop, through Tether's adapter | yes |
+| Tron, Solana, TON, Celo USDT | 2 hops through the Legacy Mesh | Tron, Solana, TON; not Celo |
+| Aptos, Avalanche, Near USDT | none | yes |
+| Kaia, Polkadot, Cosmos, Tezos USDT | none | none |
+| USDC | none | Aptos, Arbitrum, Avalanche, Base, BNB Chain, Ethereum, Gnosis, HyperCore, Monad, Near, Optimism, Polygon, Solana, Stellar, Sui, X Layer |
+| EURC | none | none listed |
+
+1Click's list is `GET https://1click.chaindefuser.com/v0/tokens`, read 2026-11-28: 234 tokens. Its Polygon USDT is
+`0xc2132d05…8e8f`, the USDT0 token, as `nep141:pol-0xc2132d05d31c914a87c6611c10748aeb04b58e8f.omdep.near`. Its BNB Chain "USDT"
+is Binance's bridged token, not Tether's.
+
+### 10.3 What 1Click costs from Polygon USDT0
+
+Dry quotes (`dry: true`, `EXACT_INPUT`, 0.5% slippage, no API key) on 2026-11-28 about 19:57 UTC. "Cost" is the amount in less
+`amountOut`, so it includes 1Click's fees and the 0.25% extra charged without an API key (sol2tron's `docs/assumptions.md`).
+
+| To | 10 in | 100 in | 1,000 in | Quoted time |
+|---|---|---|---|---|
+| Tron USDT | 9.16 (8.37%) | 98.97 (1.03%) | 997.09 (0.29%) | 90–92 s |
+| Ethereum USDT | 9.69 (3.12%) | 99.58 (0.42%) | 998.50 (0.15%) | 42–44 s |
+| Solana USDT | 9.98 (0.22%) | 99.87 (0.13%) | 998.79 (0.12%) | 32–34 s |
+| Avalanche USDT | 9.98 (0.25%) | 99.87 (0.13%) | 998.74 (0.13%) | 38–40 s |
+| Arbitrum USDC | 9.97 (0.25%) | 99.81 (0.19%) | 998.10 (0.19%) | 34–36 s |
+| Base USDC | 9.98 (0.22%) | 99.81 (0.19%) | 998.09 (0.19%) | 37–39 s |
+| Solana USDC | 9.97 (0.30%) | 99.80 (0.20%) | 998.14 (0.19%) | 32–34 s |
+
+Against section 5.3's mesh: 1,000 USDT0 to Tron costs about $13.90 through the mesh ($13.60 in POL plus 0.30 USDT), and 2.91 USDT
+through 1Click. To Solana, about $0.97 against 1.21. The API refuses `0x…dEaD` as a recipient or refund address ("not valid"), and
+a token contract as a Tron or Solana recipient (an internal error). Its trust model, terms and screening are as sol2tron recorded
+(sol2tron `docs/assumptions.md` section 3): a quote is the operator's promise, not enforced on chain; unfilled deposits are refunded
+to `refundTo` after the deadline; flagged addresses are refused, and the terms allow holding funds.
+
 ## UNVERIFIED
 
 Updated after the verification pass of 2026-11-22. Settled since the first draft: the Safe owners' kind, permit signing with

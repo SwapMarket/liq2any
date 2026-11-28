@@ -509,6 +509,28 @@ nothing else.
   simulation of the claim.
 - **Licences:** the page stays in `client/` under AGPL-3.0-only. The contract, maker and shared code are MIT.
 
+### 6.7 Other chains and tokens (decisions P11–P14, 2026-11-28)
+
+The taker picks a token in each of the two fields, as a chip: Liquid USDt on one side, and on the other USDT0 on Polygon, USDT
+on any chain Tether issues on that a route reaches, USDT0 on its other chains, or USDC (assumptions section 10.2). EURC is left out
+until a route exists (P12).
+
+- **Out of Liquid** (L→X): the atomic swap to the taker's Polygon wallet, then one onward leg from that wallet:
+  - USDT0's bridge: one hop to the USDT0 chains and Ethereum, two hops through the Legacy Mesh to Tron, Solana, TON and Celo
+    (sections 6.3–6.4);
+  - or NEAR Intents 1Click (P11): the wallet sends USDT0 to a one-time deposit address from a quote, and the token arrives on the
+    target chain, or the deposit returns to the wallet after the deadline.
+- **Into Liquid** (X→L, P13): a 1Click deposit address on the source chain, paid from any wallet there, delivering USDT0 to the
+  taker's Polygon wallet; then the atomic swap. Where the source is a USDT0 chain the taker's EVM wallet is connected on, its
+  bridge can send instead.
+- **Two routes to one token** (P14): both are quoted; the page picks the one that pays more after every fee and shows the other.
+- **The expected payout**: what arrives on the target chain, from the maker's quote for the atomic swap and the onward leg's quote,
+  less every fee taken from the amount, rounded down to cents. Fees paid in POL from the wallet are shown beside it, in POL and
+  dollars.
+- Each onward leg says who it trusts, as section 6.2: USDT0's verifiers for the bridge; NEAR Intents and its solvers for 1Click,
+  whose quote is a promise, not enforced on chain.
+- Tested by hand on mainnet by the user, with no automated tests for these legs (the user's decision, 2026-11-25).
+
 ## 7. What stays from liq2sol
 
 Unchanged, and to be copied rather than rewritten:
@@ -610,3 +632,29 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 |---|---|
 | **The taker's wallet, after the swap has paid it (accepted)** | Funds are never in a key the page holds, as the user decided for liq2sol's wallets on 2026-11-05. One more wallet prompt. |
 | A per-swap key the page holds, kept in the recovery file, which claims and bridges with no wallet prompt | Smoothest: the taker gives only a destination address. But the swap's coins sit in a browser key between claim and bridge, and a lost recovery file then loses them. |
+
+## 10. Decisions (2026-11-28)
+
+### P11. Routes beyond USDT0's bridge
+
+| Option | Trade-off |
+|---|---|
+| **USDT0's bridge plus NEAR Intents 1Click (accepted)** | One more integration reaches USDC on 16 chains and USDT on Aptos, Avalanche and Near, and is cheaper to Tron. Trusts an operator and its solvers while in flight. |
+| USDT0's bridge only | No operator, but no USDC, and Tron costs $13.90 per transfer. |
+| A DEX and Circle's CCTP, built here | Trusts only Circle's attestation, but much more code, and USDC only. |
+
+### P12. EURC
+
+Left out until a route exists (accepted). No route reaches it from USDT0 today.
+
+### P13. Coming back to Liquid
+
+| Option | Trade-off |
+|---|---|
+| **Deposit addresses (accepted)** | Any wallet on the source chain works; the page needs only its Polygon wallet. Goes through 1Click. |
+| A wallet connected per source chain | No operator where USDT0's bridge reaches, but a wallet integration per chain. |
+
+### P14. Two routes to one token
+
+Both quoted, the better payout picked, and the other shown (accepted), as sol2tron does.
+
