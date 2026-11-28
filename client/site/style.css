@@ -63,6 +63,9 @@ dialog.picker h4 { margin: 14px 0 6px; font-size: .82rem; color: var(--muted); t
 label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 /* Custodial routes: an operator holds the funds in flight. */
 .custodial { color: var(--err); font-weight: 600; }
+/* An alternative route, which a click makes the route. */
+.route-pick { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-align: right; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.route-pick:hover { text-decoration-style: solid; }
 .pick-item.only-custodial { border-left: 3px solid var(--err); }
 .warn.custodial-box { background: var(--err-bg); color: var(--err); }
 /* The chain's icon: client/site/liquid.svg or polygon.svg. */

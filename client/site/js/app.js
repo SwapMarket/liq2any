@@ -28,7 +28,7 @@ let polygon = null;
 const offers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '' };
+const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -119,6 +119,7 @@ function pickTarget() {
   const dialog = h('dialog', { class: 'picker' });
   const choose = (id) => {
     ui.target = id;
+    ui.route = null;
     onward.leg = null;
     // Kept with the settings, so a reload comes back to the same choice.
     settings.target = id;
@@ -150,6 +151,14 @@ function pickTarget() {
     group('EURC, issued by Circle', R.TARGETS.filter((t) => t.token === 'EURC')),
     h('button', { class: 'btn quiet', type: 'button', onclick: () => { dialog.close(); dialog.remove(); } }, 'Close'),
   ].flat().filter(Boolean));
+  // A click outside the list closes it, choosing nothing. Clicks on the dialog's own padding land on it too, so the box decides.
+  dialog.addEventListener('click', (e) => {
+    const r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      dialog.close();
+      dialog.remove();
+    }
+  });
   document.body.append(dialog);
   dialog.showModal();
 }
@@ -751,7 +760,8 @@ function updateForm() {
   if (onwards && filled && quoteTo && !recipientProblem) quoteLegSoon(t, plan.receive, quoteTo);
   const legKey = `${t.id}|${plan.receive}|${quoteTo}`;
   const leg = onwards && onward.leg?.key === legKey ? onward.leg : null;
-  const best = leg?.options[0];
+  // The route chosen from the alternatives, or the first: one without custody, else the best payout.
+  const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
   const legReady = !onwards || !!best;
   const ready = !wallet || (filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady)));
   const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount' : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
@@ -775,12 +785,13 @@ function updateForm() {
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}`, () => filled && h('dl', { class: 'facts' },
+  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}`, () => filled && h('dl', { class: 'facts' },
     h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
     best && h('div', { id: 'leg-best' }, h('dt', {}, 'Then'), h('dd', {}, legLine(best))),
-    leg?.options.slice(1).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {}, legLine(o, `: ${R.cents(o.out, o.decimals)}`)))),
+    leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
+      h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
     best && standIn && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your address. It can differ a little for yours.'))));
   const partial = filled && plan.unfilled > 0n;
@@ -869,7 +880,7 @@ async function startQuote() {
     const refused = settled.filter((r) => r.status === 'rejected');
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
-    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : '') };
+    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : ''), route: ui.route ?? null };
     ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner: wallet.address, wanted: send, onward: onwardPlan };
     render();
   } catch (e) {
@@ -1588,6 +1599,8 @@ function cancelCard(shown) {
 // ---- The onward leg, once an order's swaps are done (design section 6.7) ----
 // Quotes shown on a card, by order, and the orders being followed. Nothing here holds funds: they stay in the wallet until sent.
 const onwardQuotes = new Map();
+// A route picked on the card itself, by order.
+const onwardRoute = new Map();
 const onwardFollowing = new Set();
 
 const polygonTx = (hash) => h('a', { href: NETWORK.polygonExplorer('tx', hash), target: '_blank', rel: 'noopener noreferrer' }, 'Polygonscan');
@@ -1612,7 +1625,9 @@ function onwardCard(swaps) {
       h('p', { class: 'note' }, `${R.ROUTE_NAMES[sent.route]}, ${show(BigInt(sent.amount))} USDT0 sent: `, polygonTx(sent.hash), sent.route === 'usdt0' && [' · ', scanTx(sent.hash)]));
   }
   const quoted = onwardQuotes.get(order);
-  const best = quoted?.options[0];
+  // The route chosen on the form, unless changed here; else the first.
+  const wanted = onwardRoute.get(order) ?? swaps[0].onward.route;
+  const best = quoted?.options.find((o) => o.route === wanted) ?? quoted?.options[0];
   const status = h('p', { class: 'status', id: 'onward-status' });
   const agree = h('input', { type: 'checkbox', id: 'onward-agree' });
   const quote = async () => {
@@ -1650,8 +1665,9 @@ function onwardCard(swaps) {
     h('dl', { class: 'facts' },
       h('div', {}, h('dt', {}, 'You send'), h('dd', {}, `${show(amount)} USDT0 from Polygon`)),
       h('div', {}, h('dt', {}, 'You receive'), h('dd', { id: 'onward-receive' }, `${R.cents(best.out, best.decimals)} ${R.label(t)}`)),
-      h('div', {}, h('dt', {}, 'Route'), h('dd', {}, legLine(best))),
-      quoted.options.slice(1).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {}, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
+      h('div', {}, h('dt', {}, 'Route'), h('dd', {}, legLine(best, best.route === wanted ? ', your choice' : ''))),
+      quoted.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
+        h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { onwardRoute.set(order, o.route); render(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`)))))),
     h('p', { class: `warn onward-trust${R.CUSTODIAL.has(best.route) ? ' custodial-box' : ''}` }, R.TRUST[best.route]),
     h('label', { class: 'check' }, agree, ' I have read this'),
     walletView(),
