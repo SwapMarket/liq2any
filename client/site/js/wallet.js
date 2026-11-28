@@ -84,8 +84,8 @@ function walletConnectClient(projectId) {
 
 const METHODS = ['eth_sendTransaction', 'eth_signTypedData_v4', 'wallet_switchEthereumChain', 'wallet_addEthereumChain'];
 // Other chains a call may go to, asked for as optional, so a wallet that doesn't have them still connects: where EURC is swapped,
-// Base, Avalanche and Ethereum.
-const EXTRA_CHAINS = ['eip155:8453', 'eip155:43114', 'eip155:1'];
+// Base, Avalanche and Ethereum, and the chains USDT0's bridge brings it in from (routes.js OFT_IN).
+const EXTRA_CHAINS = ['eip155:8453', 'eip155:43114', 'eip155:1', ...[42161, 10, 9745, 80094, 143, 196, 5000, 57073, 130, 999, 1329, 14, 30, 2818, 4326].map((id) => `eip155:${id}`)];
 
 function walletConnectWallet(client, session) {
   const chain = NETWORK.walletConnectChain;

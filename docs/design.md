@@ -537,9 +537,14 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   - **without custody**, from USDC or EURC on Base, Avalanche or Ethereum: EURC sold for USDC through a gasless CoW order, then
     the taker's wallet burns it with CCTP (fast) to its own address on Polygon, which needs a little gas on the source chain, then
     Uniswap to USDT0;
+  - **without custody**, from USDT0 on 15 of its chains, and from Tether's USDT on Ethereum through its adapter: the taker's
+    wallet sends through USDT0's own bridge to its own address on Polygon, paying LayerZero in that chain's gas (on Ethereum after an
+    exact approval of USDT, cleared to zero first if a smaller one is left, as USDT requires). Nothing is taken from the amount;
+    it arrives in about 15–20 minutes, followed on LayerZero Scan (assumptions section 10.5);
   - **custodial**, from anything NEAR Intents takes in: a one-time deposit address, paid from any wallet or exchange.
-  The reverse button keeps the token, as a source or a target, where the other side can take it.
-  USDT0's own bridge inbound is still to build.
+  The reverse button keeps the token, as a source or a target, where the other side can take it. Where the page can read it,
+  the source list and the form show what the connected wallet holds of the token, and Max fills it in (the user's request,
+  2026-11-29).
 - **Two routes to one token** (P14): both are quoted; the page picks the one that pays more after every fee and shows the other.
 - **The expected payout**: what arrives on the target chain, from the maker's quote for the atomic swap and the onward leg's quote,
   less every fee taken from the amount, rounded down to cents. Fees paid in POL from the wallet are shown beside it, in POL and

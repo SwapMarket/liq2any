@@ -378,7 +378,7 @@ for (const t of TARGETS) if ((t.token === 'USDC' || t.token === 'EURC') && CCTP_
 
 // What a P→L swap can start from: USDT0 on Polygon itself, a token a route without custody brings in, or one NEAR Intents takes in.
 export const SOURCES = TARGETS.filter((t) => t.oneclick || t.cctpIn);
-export const nonCustodialSource = (t) => !!t.cctpIn;
+export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn;
 
 // CCTP from `domain` to Polygon, fast: Circle's fee in basis points, rounded up, and the forwarding service's "high" tier.
 export async function cctpInFee(amount, domain) {
@@ -415,6 +415,7 @@ async function quoteOneclickIn(src, amount, recipient, refundTo, { oneclick }) {
 export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const tries = [];
   if (src.cctpIn) tries.push(quoteCctpIn(src, BigInt(amount), recipient, deps));
+  if (src.oftIn) tries.push(quoteUsdt0In(src, amount, recipient, deps));
   if (src.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id)) tries.push(quoteOneclickIn(src, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
@@ -426,3 +427,55 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
 ROUTE_NAMES['cctp-in'] = 'Circle\'s CCTP, then Uniswap';
 TRUST.inbound = 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from any wallet on the other chain, and its solvers pay USDT0 to your Polygon wallet. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit goes back to your refund address there. Then the swap to Liquid is atomic, as always.';
 TRUST['cctp-in'] = 'Without custody: your wallet sells EURC for USDC through a gasless CoW order if you send EURC, burns the USDC with Circle\'s CCTP, and Circle mints it to the same wallet on Polygon, keeping a fee. Then it swaps the USDC for USDT0 on Uniswap. The burn needs a little gas on the other chain. Then the swap to Liquid is atomic, as always.';
+
+// ---- In through USDT0's own bridge, without custody: the taker's wallet sends USDT0 from its chain (or USDT from Ethereum, through
+// Tether's adapter) to its own address on Polygon, paying LayerZero in that chain's gas. Checked 2026-11-29 on each chain, through
+// thirdweb's endpoint (resolving through Quad9, allowing a page's calls): the chain id, the OFT's peer for Polygon (30109), whether it
+// needs an approval (only Ethereum's adapter, of USDT), and a quote for 1 USDT0. OFTs from USDT0's deployments list; gas tokens
+// and explorers from chainid.network, but HyperEVM's (chain 999), which that list gives to another chain. Left out: Conflux, whose
+// endpoint failed, and Stable and Tempo, which pay gas in stablecoins. Arriving takes 15 to 22 minutes from Arbitrum and Ethereum
+// (assumptions section 5.3); from the others, by their own confirmations, it is UNVERIFIED.
+const OFT_IN = [
+  ['usdt-eth', 1, 'Ethereum', 'ETH', 'https://etherscan.io', '0x6C96dE32CEa08842dcc4058c14d3aaAD7Fa41dee', '0xdAC17F958D2ee523a2206206994597C13D831ec7', true],
+  ['usdt0-arb', 42161, 'Arbitrum One', 'ETH', 'https://arbiscan.io', '0x14E4A1B13bf7F943c8ff7C51fb60FA964A298D92', '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'],
+  ['usdt0-op', 10, 'OP Mainnet', 'ETH', 'https://optimistic.etherscan.io', '0xF03b4d9AC1D5d1E7c4cEf54C2A313b9fe051A0aD', '0x01bFF41798a0BcF287b996046Ca68b395DbC1071'],
+  ['usdt0-plasma', 9745, 'Plasma', 'XPL', 'https://plasmascan.to', '0x02ca37966753bDdDf11216B73B16C1dE756A7CF9', '0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb'],
+  ['usdt0-bera', 80094, 'Berachain', 'BERA', 'https://berascan.com', '0x3Dc96399109df5ceb2C226664A086140bD0379cB', '0x779Ded0c9e1022225f8E0630b35a9b54bE713736'],
+  ['usdt0-monad', 143, 'Monad', 'MON', 'https://monadvision.com', '0x9151434b16b9763660705744891fA906F660EcC5', '0xe7cd86e13AC4309349F30B3435a9d337750fC82D'],
+  ['usdt0-xlayer', 196, 'X Layer', 'OKB', 'https://www.oklink.com/xlayer', '0x94bcca6bdfd6a61817ab0e960bfede4984505554', '0x779Ded0c9e1022225f8E0630b35a9b54bE713736'],
+  ['usdt0-mantle', 5000, 'Mantle', 'MNT', 'https://mantlescan.xyz', '0xcb768e263FB1C62214E7cab4AA8d036D76dc59CC', '0x779Ded0c9e1022225f8E0630b35a9b54bE713736'],
+  ['usdt0-ink', 57073, 'Ink', 'ETH', 'https://explorer.inkonchain.com', '0x1cB6De532588fCA4a21B7209DE7C456AF8434A65', '0x0200C29006150606B650577BBE7B6248F58470c1'],
+  ['usdt0-unichain', 130, 'Unichain', 'ETH', 'https://uniscan.xyz', '0xc07bE8994D035631c36fb4a89C918CeFB2f03EC3', '0x9151434b16b9763660705744891fA906F660EcC5'],
+  ['usdt0-hyperevm', 999, 'HyperEVM', 'HYPE', null, '0x904861a24F30EC96ea7CFC3bE9EA4B476d237e98', '0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb'],
+  ['usdt0-sei', 1329, 'Sei', 'SEI', 'https://seiscan.io', '0x56Fe74A2e3b484b921c447357203431a3485CC60', '0x9151434b16b9763660705744891fA906F660EcC5'],
+  ['usdt0-flare', 14, 'Flare', 'FLR', 'https://flare-explorer.flare.network', '0x567287d2A9829215a37e3B88843d32f9221E7588', '0xe7cd86e13AC4309349F30B3435a9d337750fC82D'],
+  ['usdt0-rootstock', 30, 'Rootstock', 'RBTC', 'https://explorer.rsk.co', '0x1a594d5d5d1c426281C1064B07f23F57B2716B61', '0x779dED0C9e1022225F8e0630b35A9B54Be713736'],
+  ['usdt0-morph', 2818, 'Morph', 'ETH', 'https://explorer.morph.network', '0xcb768e263FB1C62214E7cab4AA8d036D76dc59CC', '0xe7cd86e13AC4309349F30B3435a9d337750fC82D'],
+  ['usdt0-megaeth', 4326, 'MegaETH', 'ETH', 'https://mega.etherscan.io', '0x9151434b16b9763660705744891fa906f660ecc5', '0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb'],
+];
+const POLYGON_EID = 30109;
+for (const [id, chainId, chainName, symbol, explorer, oft, token, approval] of OFT_IN) {
+  const t = TARGETS.find((x) => x.id === id);
+  const rpc = `https://${chainId}.rpc.thirdweb.com`;
+  t.oftIn = {
+    name: t.name, chainId, oft, token, approval: !!approval, symbol,
+    chainParams: { chainId: `0x${chainId.toString(16)}`, chainName, nativeCurrency: { name: symbol, symbol, decimals: 18 }, rpcUrls: [rpc], ...(explorer ? { blockExplorerUrls: [explorer] } : {}) },
+    walletConnectChain: `eip155:${chainId}`,
+    rpc: [rpc],
+  };
+  if (!SOURCES.includes(t)) SOURCES.push(t);
+}
+export const OFT_IN_CHAINS = OFT_IN.map(([, chainId]) => `eip155:${chainId}`);
+
+// The LayerZero fee for sending `amount` from `src`'s chain to `owner` on Polygon, in that chain's gas, read on that chain.
+export async function quoteUsdt0In(src, amount, owner, deps) {
+  if (!owner) throw new Error('Connect your Polygon wallet: the same wallet sends on the other chain');
+  const r = await deps.reader(src.oftIn).call(src.oftIn.oft, deps.W.build_oft_quote_call(POLYGON_EID, owner, amount.toString()));
+  const fee = word0(r);
+  const feeText = `${(Number(fee) / 1e18).toPrecision(3)} ${src.oftIn.symbol} for the bridge`;
+  return { route: 'usdt0-in', out: BigInt(amount), secs: 1200, nativeFee: fee, feeText };
+}
+export { POLYGON_EID };
+
+ROUTE_NAMES['usdt0-in'] = 'USDT0 bridge';
+TRUST['usdt0-in'] = 'Without custody: your wallet sends it through USDT0\'s own bridge to the same wallet on Polygon, paying LayerZero in that chain\'s gas. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer, and takes about 15 to 20 minutes to arrive. Then the swap to Liquid is atomic, as always.';

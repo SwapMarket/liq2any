@@ -544,6 +544,21 @@ to `refundTo` after the deadline; flagged addresses are refused, and the terms a
 | Browser endpoints | Each resolves through Quad9, allows CORS and answers: Base `mainnet.base.org`, Avalanche `api.avax.network`, Ethereum `ethereum-rpc.publicnode.com`, and Pocket Network's and thirdweb's for each | `dig @9.9.9.9`, an `OPTIONS` request, `eth_chainId` |
 | A signed CoW order accepted end to end | **Verified by the user on mainnet, 2026-11-28**: 5 L-USDt swapped to 4.975 USDT0, Uniswap and CCTP to 4.903978 USDC minted on Avalanche, then a gasless CoW order with the permit pre-hook, fulfilled for 4.47 EURC | the page's onward card |
 
+### 10.5 Into Polygon through USDT0's bridge (2026-11-29)
+
+Each read on the chain, through thirdweb's endpoint `https://{chainId}.rpc.thirdweb.com`, which resolves through Quad9 and allows
+a page's calls (`dig @9.9.9.9`, an `OPTIONS` request).
+
+| Item | Finding | Source |
+|---|---|---|
+| The OFTs | Arbitrum `0x14E4…2D92`, OP `0xF03b…D0aD`, Plasma `0x02ca…7CF9`, Berachain `0x3Dc9…79cB`, Monad `0x9151…EcC5`, X Layer `0x94bc…5554`, Mantle `0xcb76…59CC`, Ink `0x1cB6…1A65`, Unichain `0xc07b…3EC3`, HyperEVM `0x9048…7e98`, Sei `0x56Fe…CC60`, Flare `0x5672…7588`, Rootstock `0x1a59…6B61`, Morph `0xcb76…59CC`, MegaETH `0x9151…ecc5`; on Ethereum, Tether's adapter `0x6C96…1dee` over USDT `0xdAC1…1ec7` (6 decimals) | USDT0's deployments list; `eth_chainId`, `token()`, `peers(30109)` set on each |
+| Approval | Only Ethereum's adapter reports `approvalRequired()` true | `approvalRequired()` |
+| The fee for 1 USDT0 into Polygon | 0.0000091 ETH from Arbitrum and OP, 0.0000087 from Ethereum, 3.02 FLR from Flare, 1.49 MON from Monad | `quoteSend` |
+| Gas tokens and explorers | From chainid.network, except HyperEVM's (chain 999, HYPE), which that list gives to another chain | chainid.network |
+| Left out | Conflux (its endpoint failed), Stable and Tempo (gas paid in stablecoins) | |
+| Time to arrive | 15–22 minutes from Arbitrum and Ethereum (section 5.3); from the other chains **UNVERIFIED** | LayerZero Scan |
+| A transfer end to end | **UNVERIFIED**: for the user to test by hand on mainnet (the user's decision, 2026-11-25) | |
+
 ## UNVERIFIED
 
 Updated after the verification pass of 2026-11-22. Settled since the first draft: the Safe owners' kind, permit signing with

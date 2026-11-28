@@ -83,6 +83,8 @@ const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, onecl
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
+// The direction last chosen, kept with the settings, so a reload comes back to it.
+if (settings.direction === 'P2L' || settings.direction === 'L2P') ui.direction = settings.direction;
 
 // NEAR Intents' token list, checked against what routes.js pins. Without it, only USDT0's bridge is offered.
 async function loadOneclick() {
@@ -137,7 +139,7 @@ function pickTarget() {
   const item = (t) => h('button', { class: `pick-item${ui.target === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
-    h('small', {}, t === R.HERE ? 'Atomic, no bridge' : reachable(t) ? ['Then ', ...via(t)] : 'Not reachable now'));
+    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : reachable(t) ? ['Then ', ...via(t)] : 'Not reachable now'));
   // In each group, targets a route without custody reaches come first; the order is otherwise kept.
   const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialRoute(a)) - Number(b !== R.HERE && !R.nonCustodialRoute(b))).map(item))];
@@ -186,17 +188,18 @@ function pickSource() {
     close();
     updateForm();
   };
-  const via = (t) => [t.cctpIn && (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap'), t.cctpIn && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
+  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : null);
+  const via = (t) => [own(t), own(t) && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${ui.source === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
-    h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
-    h('small', {}, t === R.HERE ? 'Atomic, from your wallet' : sourceReachable(t) ? ['First ', ...via(t)] : 'Not reachable now'));
+    h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t), heldLine(t)),
+    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : sourceReachable(t) ? ['First ', ...via(t)] : 'Not reachable now'));
   // Sources a route without custody brings in come first in each group.
   const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
   dialog.append(...[
     h('h3', {}, 'You send'),
-    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, the USDT0 first arrives there: sent by your wallet through Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
+    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, the USDT0 first arrives there: sent by your wallet through USDT0\'s own bridge or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     group('On Polygon', [R.HERE]),
     group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
@@ -211,6 +214,40 @@ function pickSource() {
   });
   document.body.append(dialog);
   dialog.showModal();
+}
+
+// What the connected wallet holds of a source, where the page can read it: on Polygon, and on the EVM chains a route without custody
+// sends from. Elsewhere (Solana, Tron and the like) the wallet is another one, so there is nothing to show.
+function heldAt(t) {
+  if (t === R.HERE) return { reader: polygon, token: NETWORK.token };
+  if (t.oftIn) return { reader: readerFor(t.oftIn), token: t.oftIn.token };
+  if (t.cctpIn) return { reader: readerFor(t.cctpIn), token: t.token === 'EURC' ? t.cctpIn.eurc : t.cctpIn.usdc };
+  return null;
+}
+const heldCache = new Map();
+
+// The wallet's balance of `t`, from a read at most 20 seconds old, or undefined while it is read; `then` runs when a new one arrives.
+function heldOf(t, then) {
+  const at = heldAt(t);
+  if (!wallet || !at) return undefined;
+  const key = `${t.id}|${wallet.address}`;
+  const c = heldCache.get(key);
+  if (!c || (!c.reading && Date.now() - c.at > 20_000)) {
+    const entry = { units: c?.units, at: Date.now(), reading: true };
+    heldCache.set(key, entry);
+    at.reader.tokenBalance(at.token, wallet.address)
+      .then((units) => { Object.assign(entry, { units, reading: false, at: Date.now() }); then?.(units); })
+      .catch(() => { entry.reading = false; });
+  }
+  return heldCache.get(key).units;
+}
+
+// The picker's line under a source: what this wallet holds of it, filled in when read.
+function heldLine(t) {
+  const el = h('small', { class: 'pick-held' });
+  const put = (units) => { el.textContent = units === undefined ? '' : `${R.cents(units, 6)} in this wallet`; };
+  put(heldOf(t, put));
+  return el;
 }
 
 // An amount in a token's own decimals, as typed.
@@ -255,6 +292,17 @@ async function startInbound() {
       id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'cctp-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
       owner: wallet.address, to: ui.to.trim(), expected: best.out.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
       text: src.token === 'EURC' ? 'Ready: first, sell the EURC for USDC.' : 'Ready: first, send the USDC to Polygon.',
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+    return;
+  }
+  if (best?.route === 'usdt0-in') {
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'usdt0-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
+      owner: wallet.address, to: ui.to.trim(), expected: best.out.toString(), fee: best.nativeFee.toString(), created_at: now(), state: 'start',
+      text: `Ready: send it to your Polygon wallet through USDT0's bridge.`,
     };
     saveInbound(rec);
     ui.inbound = rec.id;
@@ -315,6 +363,7 @@ async function continueInbound(rec) {
   saveInbound({ ...rec, closed: true });
   Object.assign(ui, { inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held) });
   settings.source = 'here';
+  settings.direction = 'P2L';
   saveSettings(settings);
   amountInput.value = ui.amount;
   toInput.value = ui.to;
@@ -323,6 +372,7 @@ async function continueInbound(rec) {
 
 function inboundCard(rec) {
   if (rec.route === 'cctp-in') return cctpInCard(rec);
+  if (rec.route === 'usdt0-in') return usdt0InCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -471,6 +521,112 @@ function cctpInCard(rec) {
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }
 
+// ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
+
+// Approve if it must (only Ethereum's adapter, of USDT), then send. The follower takes it on from there.
+async function runUsdt0In(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const c = src.oftIn;
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  if (rec.hash) return;
+  const reader = readerFor(c);
+  const ride = { chain: c };
+  const amount = BigInt(rec.amount);
+  const held = await reader.tokenBalance(c.token, rec.owner);
+  if (held < amount) throw new Error(`Your wallet on ${c.name} holds ${show(held)} ${src.token}, less than ${show(amount)}. Nothing was sent.`);
+  say('Checking the bridge fee…');
+  const fresh = await R.quoteUsdt0In(src, amount, rec.owner, { reader: readerFor, W });
+  if (fresh.nativeFee > BigInt(rec.fee) + BigInt(rec.fee) / 5n) throw new Error(`The bridge fee rose to ${fresh.feeText.replace(/ for the bridge$/, '')}. Start again to see it. Nothing was sent.`);
+  if ((await reader.balance(rec.owner)) <= fresh.nativeFee) throw new Error(`Your wallet on ${c.name} needs more than ${fresh.feeText.replace(/ for the bridge$/, '')}: the bridge fee, and a little more for gas. Nothing was sent.`);
+  const steps = c.approval ? 2 : 1;
+  if (c.approval) {
+    const allowed = await reader.allowance(c.token, rec.owner, c.oft);
+    if (allowed < amount) {
+      // Tether's USDT on Ethereum refuses to change an allowance that isn't zero, so a smaller one left over is set to zero first.
+      if (allowed > 0n) {
+        say(`In ${wallet.name}, on ${c.name}: first, clear the ${show(allowed)} USDT left approved for USDT0's adapter, as USDT requires before a new approval.`);
+        const h0 = await wallet.send({ to: c.token, data: W.build_approve_call(c.oft, '0'), ...ride }, { title: `Clear the approval on ${c.name}`, detail: `Sets what USDT0's adapter may take to zero, as USDT requires before a new amount. Nothing moves.` });
+        await destMined(c, h0, 'approval');
+      }
+      say(`Step 1 of 2, in ${wallet.name}, on ${c.name}: approve. It lets USDT0's adapter take ${show(amount)} USDT. Nothing moves yet.`);
+      const h1 = await wallet.send({ to: c.token, data: W.build_approve_call(c.oft, amount.toString()), ...ride }, { title: `Approve on ${c.name}`, detail: `Lets USDT0's adapter take ${show(amount)} USDT to send it to Polygon. Nothing moves yet.` });
+      await destMined(c, h1, 'approval');
+    }
+  }
+  const call = { to: c.oft, data: W.build_oft_send_call(R.POLYGON_EID, rec.owner, amount.toString(), fresh.nativeFee.toString(), rec.owner), value: `0x${fresh.nativeFee.toString(16)}`, ...ride };
+  await reader.simulate({ from: rec.owner, ...call });
+  say(`Step ${steps} of ${steps}, in ${wallet.name}, on ${c.name}: send ${show(amount)} ${src.token} to your wallet on Polygon through USDT0's bridge, with ${fresh.feeText}.`);
+  const hash = await wallet.send(call, { title: `USDT0 bridge from ${c.name}`, detail: `${show(amount)} ${src.token} to this wallet on Polygon, with ${fresh.feeText}.` });
+  save({ hash, state: 'sent', text: 'Sent. Waiting for LayerZero to see it…' });
+}
+
+const usdt0InFollowing = new Set();
+
+// LayerZero Scan, by the source chain's transaction, until it is delivered on Polygon. The bridge takes nothing from the amount.
+function followUsdt0In(id) {
+  if (usdt0InFollowing.has(id)) return;
+  usdt0InFollowing.add(id);
+  const step = async () => {
+    const rec = loadInbound()[id];
+    if (!rec.hash || rec.state === 'delivered') {
+      usdt0InFollowing.delete(id);
+      return;
+    }
+    try {
+      const st = R.scanState(await R.scanMessage(rec.hash));
+      const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.amount))} USDT0 in your Polygon wallet.` : st.text;
+      if (st.state !== rec.state || text !== rec.text) {
+        saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount } : {}) });
+        if (ui.inbound === id) render();
+      }
+      if (st.state === 'delivered') {
+        usdt0InFollowing.delete(id);
+        return;
+      }
+    } catch (e) {
+      log('warn', `following the bridge: ${e.message}`);
+    }
+    setTimeout(step, 8000);
+  };
+  step();
+}
+
+function usdt0InCard(rec) {
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const c = src.oftIn;
+  followUsdt0In(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const next = !rec.hash && `Send through the USDT0 bridge (needs a little ${c.symbol} on ${c.name} for the fee)`;
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runUsdt0In(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  const step = (done, text) => h('li', { class: done ? 'done' : '' }, done ? '✓ ' : '○ ', text);
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, `From ${R.label(src)}`),
+    h('ol', { class: 'faucet-steps inbound-steps' },
+      step(!!rec.hash, `Send ${show(BigInt(rec.amount))} ${src.token} on ${c.name} through USDT0's bridge${c.approval ? ', after an approval' : ''}`),
+      step(delivered, 'LayerZero delivers it to your Polygon wallet as USDT0'),
+      step(false, `Swap to L-USDt, to ${short(rec.to)}`)),
+    h('p', { class: 'note' }, R.TRUST['usdt0-in']),
+    h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : rec.state === 'problem' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
+    rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status],
+    delivered && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+}
+
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
 function quoteLegSoon(t, amount, recipient) {
   const key = `${t.id}|${amount}|${recipient}`;
@@ -495,7 +651,7 @@ function quoteLegSoon(t, amount, recipient) {
 const usd = (wei) => (onward.polUsd ? ` (about $${(Number(wei) / 1e18 * onward.polUsd).toFixed(2)})` : '');
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
-const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
+const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
 
 function fail(e) {
   // Closing a dialog to stop is the person's own choice, not a failure.
@@ -1037,6 +1193,7 @@ function flipDirection() {
     ui.route = null;
     settings.target = ui.target;
   }
+  settings.direction = ui.direction;
   saveSettings(settings);
   ui.selected = null;
   onward.leg = null;
@@ -1059,6 +1216,8 @@ const form = {
   sendMin: h('button', { class: 'send-limit', id: 'send-min', type: 'button', onclick: () => { if (form.limits) setAmount(form.limits.min); } }),
   sendMax: h('button', { class: 'send-limit', id: 'send-max', type: 'button', onclick: () => { if (form.limits) setAmount(form.limits.max); } }),
 };
+// From another chain, what the wallet holds there, and Max to send all of it.
+form.held = h('div', { class: 'send-links', id: 'source-held', hidden: true });
 form.links = h('div', { class: 'send-links' },
   h('span', {}, 'Send Min:'), form.sendMin,
   h('span', {}, 'Max:'), form.sendMax);
@@ -1069,7 +1228,7 @@ form.el = h('div', { class: 'card' },
   gear(),
   h('h2', {}, 'Create Atomic Swap'),
   h('p', { class: 'sub' }, 'Trustless and confidential. No server holds anything.'),
-  form.links,
+  form.links, form.held,
   h('div', { class: 'row' }, form.fromCoin, amountInput, clearAmount),
   h('button', { class: 'flip', title: 'Swap direction', 'aria-label': 'Swap direction', onclick: flipDirection }, arrowDown()),
   h('div', { class: 'row to' }, form.toCoin, form.receive),
@@ -1162,6 +1321,12 @@ function updateForm() {
   refreshWalletUsdt();
   form.limits = currentLimits();
   form.links.hidden = !form.limits || inbound;
+  const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
+  form.held.hidden = heldUnits === undefined;
+  slot(form.held, `${src.id}|${heldUnits}`, () => heldUnits !== undefined && [
+    h('span', {}, `In this wallet on ${src.name}: ${R.cents(heldUnits, 6)} ${src.token}`),
+    heldUnits > 0n && h('button', { class: 'send-limit', id: 'send-held', type: 'button', title: `Send all the ${src.token} this wallet holds on ${src.name}`, onclick: () => { ui.amount = unitsText(heldUnits, 6).replaceAll(',', ''); amountInput.value = ui.amount; updateForm(); } }, 'Max'),
+  ]);
   if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
     setText(form.sendMax, limitText(form.limits.max), form.limits.capped
@@ -2628,7 +2793,7 @@ function faucetView() {
     h('div', { class: 'addr' }, NETWORK.usdt));
 }
 
-const HERO = () => h('div', { class: 'hero' }, h('h1', {}, h('img', { class: 'hero-mark', src: 'tether.svg', alt: '', width: 48, height: 48 }), 'Liquid ⇄ Polygon Atomic Swaps'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
+const HERO = () => h('div', { class: 'hero' }, h('h1', {}, 'Liquid USDt Bridge'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
 
 function render() {
   const tab = (location.hash.replace('#', '') || 'swap');
