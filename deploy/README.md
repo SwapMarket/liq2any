@@ -236,6 +236,15 @@ It installs nothing unless the release's `SHA256SUMS` is signed by the key in `/
 `E7947F8DBC700926D8A8175101151A25AAE22F55`. Releases are built on GitHub and signed by hand afterwards, so a new one can be
 unsigned for a while, and the script says so. Neither a GitHub account nor its build machines hold the key.
 
+## If the signer can't reach Polygon
+
+`waiting for the chains: … Dns Failed … Name or service not known` means the machine can't resolve the Polygon endpoint. Quad9's
+filtering resolvers, `9.9.9.9` and `149.112.112.112`, which DietPi may set, answer "no such domain" for
+`polygon-bor-rpc.publicnode.com` and give no answer for `polygon.drpc.org` (checked 2026-11-28). Use an unfiltered resolver, such as
+Quad9's `9.9.9.10` and `149.112.112.10`, or `1.1.1.1`, in `dietpi-config` → Network Options, or in your own DNS server's upstream,
+then restart both services. `getent hosts polygon-bor-rpc.publicnode.com` must print addresses. Or set other Polygon endpoints in
+both configs.
+
 ## Back up
 
 `keys/` and both `.db` files. With `fresh_addresses` on, `signer.db` is also how the signer finds the coins at its newer
