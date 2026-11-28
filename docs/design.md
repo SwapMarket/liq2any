@@ -532,9 +532,14 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   Circle's CCTP V2 to the same wallet on the EURC chain, with Circle's forwarding service minting it there, then swaps it for EURC:
   on Base on Aerodrome Slipstream when the wallet has ETH for gas, otherwise through a gasless CoW Protocol order, with a USDC permit
   as the order's pre-hook. Up to four prompts on Polygon, then one or two on Base. From eth2base and sol2base.
-- **Into Liquid** (X→L, P13): a 1Click deposit address on the source chain, paid from any wallet there, delivering USDT0 to the
-  taker's Polygon wallet; then the atomic swap. Where the source is a USDT0 chain the taker's EVM wallet is connected on, its
-  bridge can send instead.
+- **Into Liquid** (X→L, P13): the USDT0 first reaches the taker's Polygon wallet, then the atomic swap, prefilled. Two routes,
+  the one without custody first (the user's decision, 2026-11-29):
+  - **without custody**, from USDC or EURC on Base, Avalanche or Ethereum: EURC sold for USDC through a gasless CoW order, then
+    the taker's wallet burns it with CCTP (fast) to its own address on Polygon, which needs a little gas on the source chain, then
+    Uniswap to USDT0;
+  - **custodial**, from anything NEAR Intents takes in: a one-time deposit address, paid from any wallet or exchange.
+  The reverse button keeps the token, as a source or a target, where the other side can take it.
+  USDT0's own bridge inbound is still to build.
 - **Two routes to one token** (P14): both are quoted; the page picks the one that pays more after every fee and shows the other.
 - **The expected payout**: what arrives on the target chain, from the maker's quote for the atomic swap and the onward leg's quote,
   less every fee taken from the amount, rounded down to cents. Fees paid in POL from the wallet are shown beside it, in POL and

@@ -311,10 +311,10 @@ export async function quoteAero(base, W, amountIn) {
 }
 
 // CoW Protocol's quote on `dest` for selling `amountIn` USDC for EURC to `receiver`, from `owner`, with `appData` (its exact JSON text).
-export async function quoteCow(dest, owner, receiver, amountIn, appData) {
+export async function quoteCow(dest, owner, receiver, amountIn, appData, sellToken = dest.usdc, buyToken = dest.eurc) {
   const res = await fetch(`${dest.cowApi}/quote`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sellToken: dest.usdc, buyToken: dest.eurc, from: owner, receiver, kind: 'sell', sellAmountBeforeFee: amountIn.toString(), signingScheme: 'eip712', onchainOrder: false, appData, partiallyFillable: false }),
+    body: JSON.stringify({ sellToken, buyToken, from: owner, receiver, kind: 'sell', sellAmountBeforeFee: amountIn.toString(), signingScheme: 'eip712', onchainOrder: false, appData, partiallyFillable: false }),
   });
   const j = await res.json().catch(() => null);
   if (!res.ok) throw new Error(`CoW: ${j?.description ?? j?.errorType ?? `HTTP ${res.status}`}`);
@@ -329,9 +329,9 @@ export async function baseGasShort(base, owner) {
 
 // The app data of a gasless CoW order: a pre-hook that runs the taker's USDC permit for CoW's vault relayer. Hook schema 0.2.0,
 // app data 1.6.0 (cowprotocol/app-data). The text is hashed as it is, so it is built the same way every time.
-export const cowAppData = (dest, permitCall) => JSON.stringify({ appCode: 'liq2any', metadata: { hooks: { pre: [{ callData: permitCall, gasLimit: '80000', target: dest.usdc }], version: '0.2.0' } }, version: '1.6.0' });
+export const cowAppData = (dest, permitCall, token = dest.usdc) => JSON.stringify({ appCode: 'liq2any', metadata: { hooks: { pre: [{ callData: permitCall, gasLimit: '80000', target: token }], version: '0.2.0' } }, version: '1.6.0' });
 // For quoting, before the permit is signed: a hook of the same shape and gas, with a stand-in call.
-const quoteAppData = (dest) => cowAppData(dest, `0xd505accf${'00'.repeat(224)}`);
+const quoteAppData = (dest, token = dest.usdc) => cowAppData(dest, `0xd505accf${'00'.repeat(224)}`, token);
 
 // The whole EURC route for `amount` USDT0: Uniswap, CCTP and the Base swap. `owner` is the taker's wallet, which swaps and receives
 // the USDC on Base; the EURC goes to `recipient`.
@@ -367,15 +367,62 @@ TRUST.uniswap = 'Without custody: your Polygon wallet swaps USDT0 for USDC on Un
 
 // ---- Into Polygon, before a P→L swap (design section 6.7, decision P13) ----
 
-// What a P→L swap can start from: USDT0 on Polygon itself, or a token NEAR Intents takes in, paid to a one-time deposit address
-// from any wallet. The same pinned assets as the targets.
-export const SOURCES = TARGETS.filter((t) => t.oneclick);
+// EURC's permit domain names its token differently by chain, each checked against its DOMAIN_SEPARATOR (2026-11-29).
+BASE.eurcPermitName = 'EURC';
+AVALANCHE.eurcPermitName = 'Euro Coin';
+ETHEREUM.eurcPermitName = 'Euro Coin';
+// Without custody, from USDC and EURC on these chains: EURC sold for USDC through a gasless CoW order, then CCTP to Polygon, then
+// Uniswap to USDT0. The burn on the source chain needs a little of its own gas.
+const CCTP_IN = { base: BASE, avax: AVALANCHE, eth: ETHEREUM };
+for (const t of TARGETS) if ((t.token === 'USDC' || t.token === 'EURC') && CCTP_IN[t.chain]) t.cctpIn = CCTP_IN[t.chain];
+
+// What a P→L swap can start from: USDT0 on Polygon itself, a token a route without custody brings in, or one NEAR Intents takes in.
+export const SOURCES = TARGETS.filter((t) => t.oneclick || t.cctpIn);
+export const nonCustodialSource = (t) => !!t.cctpIn;
+
+// CCTP from `domain` to Polygon, fast: Circle's fee in basis points, rounded up, and the forwarding service's "high" tier.
+export async function cctpInFee(amount, domain) {
+  const res = await fetch(`${CCTP.iris}/v2/burn/USDC/fees/${domain}/${CCTP.polygonDomain}?forward=true`);
+  if (!res.ok) throw new Error(`Circle's fees: HTTP ${res.status}`);
+  const f = (await res.json()).find((x) => x.finalityThreshold === CCTP.finality);
+  if (!f?.forwardFee) throw new Error('Circle gave no forwarding fee');
+  return (amount * BigInt(Math.ceil(f.minimumFee * 100)) + 999999n) / 1000000n + BigInt(f.forwardFee.high);
+}
+
+// USDC to USDT0 on Polygon, on the same 0.01% pool.
+export async function quoteUsdcToUsdt0(polygon, W, amount) {
+  return word0(await polygon.call(POLYGON_DEX.uniQuoter, W.build_uni_quote_call(POLYGON_DEX.usdc, USDT0, amount.toString(), POLYGON_DEX.fee)));
+}
+
+async function quoteCctpIn(src, amount, owner, deps) {
+  const dest = src.cctpIn;
+  if (!owner) throw new Error('Connect your Polygon wallet: the same wallet sends on the other chain');
+  const usdc = src.token === 'EURC' ? BigInt((await quoteCow(dest, owner, owner, amount, quoteAppData(dest, dest.eurc), dest.eurc, dest.usdc)).quote.buyAmount) : amount;
+  const fee = await cctpInFee(usdc, dest.domain);
+  if (usdc <= fee + 100000n) throw new Error(`Too little for Circle's fee from ${dest.name}, ${(Number(fee) / 1e6).toFixed(2)} USDC`);
+  const out = await quoteUsdcToUsdt0(deps.polygon, deps.W, usdc - fee);
+  return { route: 'cctp-in', out, secs: src.token === 'EURC' ? 240 : 120, usdc, cctpFee: fee };
+}
 
 // A dry 1Click quote: `amount` of `src` in (its own units), USDT0 to `recipient` on Polygon, any refund to `refundTo` on src's chain.
-export async function quoteInbound(src, amount, recipient, refundTo, { oneclick }) {
+async function quoteOneclickIn(src, amount, recipient, refundTo, { oneclick }) {
   const req = oneclick.request({ origin: src.oneclick.id, destination: POLYGON_USDT0_ONECLICK, amount, recipient, refundTo, dry: true });
   const { quote } = await oneclick.quote(req).catch((e) => { throw readable(e, src.oneclick.decimals, src.token); });
   return { route: 'oneclick', out: BigInt(quote.amountOut), secs: Number(quote.timeEstimate) || null };
 }
 
+// Every route's quote into Polygon, a route without custody first, then the most USDT0 arriving.
+export async function quoteInbound(src, amount, recipient, refundTo, deps) {
+  const tries = [];
+  if (src.cctpIn) tries.push(quoteCctpIn(src, BigInt(amount), recipient, deps));
+  if (src.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id)) tries.push(quoteOneclickIn(src, amount, recipient, refundTo, deps));
+  const settled = await Promise.allSettled(tries);
+  const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
+  options.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || Number(b.out - a.out));
+  return { options, errors };
+}
+
+ROUTE_NAMES['cctp-in'] = 'Circle\'s CCTP, then Uniswap';
 TRUST.inbound = 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from any wallet on the other chain, and its solvers pay USDT0 to your Polygon wallet. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit goes back to your refund address there. Then the swap to Liquid is atomic, as always.';
+TRUST['cctp-in'] = 'Without custody: your wallet sells EURC for USDC through a gasless CoW order if you send EURC, burns the USDC with Circle\'s CCTP, and Circle mints it to the same wallet on Polygon, keeping a fee. Then it swaps the USDC for USDT0 on Uniswap. The burn needs a little gas on the other chain. Then the swap to Liquid is atomic, as always.';

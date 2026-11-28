@@ -28,7 +28,7 @@ let polygon = null;
 const offers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null };
+const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -166,7 +166,7 @@ function pickTarget() {
 
 // ---- Into Polygon before a P→L swap: what is sent, and from where ----
 const sourceOf = () => (onward.ready && ui.direction === 'P2L' ? R.SOURCES.find((t) => t.id === ui.source) ?? R.HERE : R.HERE);
-const sourceReachable = (t) => t === R.HERE || (onward.oneclickUsable && !onward.oneclickBad.includes(t.id));
+const sourceReachable = (t) => t === R.HERE || R.nonCustodialSource(t) || (onward.oneclickUsable && !onward.oneclickBad.includes(t.id));
 
 function sourceButton(t) {
   return h('button', { class: 'pill pick', id: 'pick-source', type: 'button', title: 'Choose what you send', onclick: pickSource },
@@ -179,25 +179,30 @@ function pickSource() {
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => {
     ui.source = id;
+    ui.inRoute = null;
     onward.inbound = null;
     settings.source = id;
     saveSettings(settings);
     close();
     updateForm();
   };
-  const item = (t) => h('button', { class: `pick-item${ui.source === t.id ? ' on' : ''}${t !== R.HERE ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
+  const via = (t) => [t.cctpIn && (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap'), t.cctpIn && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
+  const item = (t) => h('button', { class: `pick-item${ui.source === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
-    h('small', {}, t === R.HERE ? 'Atomic, from your wallet' : sourceReachable(t) ? ['First ', h('span', { class: 'custodial' }, 'NEAR Intents')] : 'Not reachable now'));
-  const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' }, list.map(item))];
+    h('small', {}, t === R.HERE ? 'Atomic, from your wallet' : sourceReachable(t) ? ['First ', ...via(t)] : 'Not reachable now'));
+  // Sources a route without custody brings in come first in each group.
+  const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
+    [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
   dialog.append(...[
     h('h3', {}, 'You send'),
-    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, you first pay a one-time deposit address, from any wallet, and the USDT0 arrives in your Polygon wallet.'),
+    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, the USDT0 first arrives there: sent by your wallet through Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     group('On Polygon', [R.HERE]),
     group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
     group('USDT0 on other chains', R.SOURCES.filter((t) => t.token === 'USDT0')),
     group('USDC, issued by Circle', R.SOURCES.filter((t) => t.token === 'USDC')),
+    group('EURC, issued by Circle', R.SOURCES.filter((t) => t.token === 'EURC')),
     h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
   ].flat().filter(Boolean));
   dialog.addEventListener('click', (e) => {
@@ -223,9 +228,9 @@ function quoteInboundSoon(src, amount, refundTo) {
   onward.inTimer = setTimeout(async () => {
     onward.inPending = key;
     try {
-      onward.inbound = { key, ...(await R.quoteInbound(src, amount.toString(), wallet.address, refundTo, { oneclick: OC })) };
+      onward.inbound = { key, ...(await R.quoteInbound(src, amount.toString(), wallet.address, refundTo, legDeps())) };
     } catch (e) {
-      onward.inbound = { key, error: e.message };
+      onward.inbound = { key, options: [], errors: [e.message] };
     } finally {
       onward.inPending = null;
     }
@@ -244,6 +249,18 @@ function unitsText(u, decimals) {
 // A real 1Click quote for the form's inbound leg, checked against what the form showed, and stored before anything else.
 async function startInbound() {
   const src = sourceOf();
+  const best = onward.inbound?.options.find((o) => o.route === ui.inRoute) ?? onward.inbound?.options[0];
+  if (best?.route === 'cctp-in') {
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'cctp-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
+      owner: wallet.address, to: ui.to.trim(), expected: best.out.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
+      text: src.token === 'EURC' ? 'Ready: first, sell the EURC for USDC.' : 'Ready: first, send the USDC to Polygon.',
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+    return;
+  }
   const amount = unitsIn(ui.amount, src.oneclick.decimals);
   const refundTo = ui.refund.trim() || (src.format === 'evm' ? wallet.address : '');
   const to = ui.to.trim();
@@ -305,6 +322,7 @@ async function continueInbound(rec) {
 }
 
 function inboundCard(rec) {
+  if (rec.route === 'cctp-in') return cctpInCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -331,6 +349,128 @@ function inboundCard(rec) {
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : 'Hide this. Paid deposits still arrive in your wallet'));
 }
 
+// ---- In without custody: EURC sold for USDC on CoW if need be, CCTP to Polygon, Uniswap to USDT0, then the atomic swap ----
+
+// The next step, run from the card's button: each stops after its wallet prompts, and the follower takes it on from there.
+async function runCctpIn(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const dest = src.cctpIn;
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  const reader = readerFor(dest);
+  const ride = { chain: dest };
+  if (src.token === 'EURC' && !rec.usdc) {
+    if (rec.cow_uid) return;
+    const held = await reader.tokenBalance(dest.eurc, rec.owner);
+    if (held < BigInt(rec.amount)) throw new Error(`Your wallet on ${dest.name} holds ${show(held)} EURC, less than ${show(BigInt(rec.amount))}.`);
+    const { uid, buyAmount } = await placeCowOrder({ dest, sellToken: dest.eurc, permitName: dest.eurcPermitName, sellSymbol: 'EURC', buyToken: dest.usdc, buySymbol: 'USDC', amountIn: BigInt(rec.amount), receiver: rec.owner, say });
+    save({ cow_uid: uid, state: 'selling', text: `CoW order placed: ${show(BigInt(rec.amount))} EURC for at least ${R.cents(buyAmount, 6)} USDC. Waiting for a solver…` });
+    return;
+  }
+  if (!rec.burn_hash) {
+    const usdc = BigInt(rec.usdc ?? rec.amount);
+    const held = await reader.tokenBalance(dest.usdc, rec.owner);
+    if (held < usdc) throw new Error(`Your wallet on ${dest.name} holds ${show(held)} USDC, less than ${show(usdc)}.`);
+    if ((await reader.balance(rec.owner)) === 0n) throw new Error(`Your wallet on ${dest.name} has no ${dest.chainParams.nativeCurrency.symbol} for the gas of the approval and the burn. Add a little and try again.`);
+    say(`Step 1 of 2, in ${wallet.name}, on ${dest.name}: approve. It lets Circle's CCTP take ${show(usdc)} USDC. Nothing moves yet.`);
+    await approveExactly(reader, dest.usdc, R.CCTP.tokenMessenger, usdc, ride, { title: `Approve on ${dest.name}`, detail: `Lets Circle's CCTP take ${show(usdc)} USDC to move it to Polygon. Nothing moves yet.` });
+    const maxFee = await R.cctpInFee(usdc, dest.domain);
+    if (maxFee > BigInt(rec.cctp_fee) + BigInt(rec.cctp_fee) / 5n + 10000n) throw new Error(`Circle's fee rose to ${show(maxFee)} USDC. Your USDC stays in your wallet on ${dest.name}; start again to see the new figures.`);
+    const burn = { to: R.CCTP.tokenMessenger, data: W.build_cctp_burn_call(usdc.toString(), R.CCTP.polygonDomain, rec.owner, dest.usdc, maxFee.toString(), R.CCTP.finality), ...ride };
+    await reader.simulate({ from: rec.owner, ...burn });
+    say(`Step 2 of 2, in ${wallet.name}, on ${dest.name}: send ${show(usdc)} USDC to your wallet on Polygon through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
+    const hash = await wallet.send(burn, { title: `CCTP from ${dest.name}`, detail: `${show(usdc)} USDC to this wallet on Polygon; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
+    save({ burn_hash: hash, state: 'burned', text: `Burned on ${dest.name}. Waiting for Circle to mint on Polygon…` });
+    return;
+  }
+  if (rec.minted && !rec.amount_out) {
+    const minted = BigInt(rec.minted);
+    say(`Step 1 of 2, in ${wallet.name}, on Polygon: approve. It lets Uniswap take ${show(minted)} USDC. Nothing moves yet.`);
+    await approveExactly(polygon, R.POLYGON_DEX.usdc, R.POLYGON_DEX.uniRouter, minted, {}, { title: 'Approve USDC on Polygon', detail: `Lets Uniswap take ${show(minted)} USDC for the swap. Nothing moves yet.` });
+    const quoted = await R.quoteUsdcToUsdt0(polygon, W, minted);
+    const before = await polygon.tokenBalance(NETWORK.token, rec.owner);
+    const call = { to: R.POLYGON_DEX.uniRouter, data: W.build_uni_swap_call(R.POLYGON_DEX.usdc, R.USDT0, R.POLYGON_DEX.fee, rec.owner, minted.toString(), R.minOut(quoted).toString()) };
+    await polygon.simulate({ from: rec.owner, ...call });
+    say(`Step 2 of 2, in ${wallet.name}, on Polygon: swap ${show(minted)} USDC for at least ${R.cents(R.minOut(quoted), 6)} USDT0 on Uniswap.`);
+    const hash = await wallet.send(call, { title: 'Swap to USDT0', detail: `${show(minted)} USDC for about ${R.cents(quoted, 6)} USDT0, at least ${R.cents(R.minOut(quoted), 6)}.` });
+    await polygonMined(hash, 'swap');
+    const got = await polygon.tokenBalance(NETWORK.token, rec.owner) - before;
+    save({ swap_hash: hash, amount_out: got.toString(), state: 'delivered', text: `Arrived: ${show(got)} USDT0 in your Polygon wallet.` });
+  }
+}
+
+const cctpInFollowing = new Set();
+
+// CoW's fill, then Circle's mint on Polygon, from their own APIs.
+function followCctpIn(id) {
+  if (cctpInFollowing.has(id)) return;
+  cctpInFollowing.add(id);
+  const step = async () => {
+    let rec = loadInbound()[id];
+    const dest = R.SOURCES.find((t) => t.id === rec.source).cctpIn;
+    const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); if (ui.inbound === id) render(); };
+    try {
+      if (rec.cow_uid && !rec.usdc) {
+        const res = await fetch(`${dest.cowApi}/orders/${rec.cow_uid}`);
+        const o = res.ok ? await res.json() : null;
+        if (o?.status === 'fulfilled') save({ usdc: o.executedBuyAmount, state: 'sold', text: `Sold on CoW: ${R.cents(BigInt(o.executedBuyAmount), 6)} USDC in your wallet on ${dest.name}. Next, send it to Polygon.` });
+        else if (o && ['expired', 'cancelled'].includes(o.status)) save({ cow_uid: null, state: 'start', text: `The CoW order ${o.status}. Your EURC is still in your wallet on ${dest.name}; try again.` });
+      } else if (rec.burn_hash && !rec.minted) {
+        const res = await fetch(`${R.CCTP.iris}/v2/messages/${dest.domain}?transactionHash=${rec.burn_hash}`);
+        const m = res.ok ? (await res.json()).messages?.[0] : null;
+        if (m?.forwardTxHash) {
+          const body = m.decodedMessage?.decodedMessageBody ?? {};
+          const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
+          save({ minted: minted.toString(), mint_tx: m.forwardTxHash, state: 'minted', text: `Circle minted ${show(minted)} USDC to your Polygon wallet. Last, swap it to USDT0.` });
+        }
+      }
+    } catch (e) {
+      log('warn', `following the way in: ${e.message}`);
+    }
+    if ((rec.cow_uid && !rec.usdc) || (rec.burn_hash && !rec.minted)) setTimeout(step, 6000);
+    else cctpInFollowing.delete(id);
+  };
+  step();
+}
+
+function cctpInCard(rec) {
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const dest = src.cctpIn;
+  followCctpIn(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const next = rec.state === 'delivered' ? null
+    : src.token === 'EURC' && !rec.usdc ? (rec.cow_uid ? null : `Sell ${show(BigInt(rec.amount))} EURC for USDC (2 signatures, no gas)`)
+      : !rec.burn_hash ? `Send the USDC to Polygon through CCTP (needs a little ${dest.chainParams.nativeCurrency.symbol} on ${dest.name})`
+        : rec.minted ? 'Swap the USDC to USDT0 on Polygon' : null;
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runCctpIn(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  const step = (done, text) => h('li', { class: done ? 'done' : '' }, done ? '✓ ' : '○ ', text);
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, `From ${R.label(src)}`),
+    h('ol', { class: 'faucet-steps inbound-steps' },
+      src.token === 'EURC' && step(!!rec.usdc, `Sell ${show(BigInt(rec.amount))} EURC for USDC on CoW, on ${dest.name}`),
+      step(!!rec.burn_hash, `Send the USDC to Polygon through Circle's CCTP`),
+      step(!!rec.minted, 'Circle mints it to your Polygon wallet'),
+      step(!!rec.amount_out, 'Swap it to USDT0 on Uniswap'),
+      step(false, `Swap to L-USDt, to ${short(rec.to)}`)),
+    h('p', { class: 'note' }, R.TRUST['cctp-in']),
+    h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status],
+    rec.state === 'delivered' && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+}
+
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
 function quoteLegSoon(t, amount, recipient) {
   const key = `${t.id}|${amount}|${recipient}`;
@@ -355,7 +495,7 @@ function quoteLegSoon(t, amount, recipient) {
 const usd = (wei) => (onward.polUsd ? ` (about $${(Number(wei) / 1e18 * onward.polUsd).toFixed(2)})` : '');
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
-const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.route === 'eurc' || o.route === 'cctp' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
+const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
 
 function fail(e) {
   // Closing a dialog to stop is the person's own choice, not a failure.
@@ -566,7 +706,10 @@ function bookCells(o, direction, send, fills) {
   const ladder = tiers.map((t) => `up to ${size(sizeDown(t.up_to))}: ${price(t.bps)}`).join('\n');
   const max = BigInt(pairOf(o, direction).max);
   if (fills.length) {
-    return { rate: effectivePrice(fills).toFixed(4), ladder, size: size(sizeUp(fills.reduce((sum, f) => sum + f.send, 0n))) };
+    // Down to cents, as every amount the page promises: the fill can be a quoted amount, not one typed in whole cents. A fill under a
+    // cent shows as one, not as nothing.
+    const sent = fills.reduce((sum, f) => sum + f.send, 0n);
+    return { rate: effectivePrice(fills).toFixed(4), ladder, size: size(sizeDown(sent) > 0n ? sizeDown(sent) : sizeUp(sent)) };
   }
   if (send && send > 0n) return { rate: price(bpsAt(tiers, send < max ? send : max) ?? tiers[0].bps), ladder, size: '–' };
   return {
@@ -882,6 +1025,25 @@ function arrowDown() {
   return svg;
 }
 
+// Reversing keeps the token on the other side: what was received is now sent, and back, where that side can take it.
+function flipDirection() {
+  if (ui.direction === 'L2P') {
+    ui.direction = 'P2L';
+    ui.source = R.SOURCES.some((t) => t.id === ui.target) ? ui.target : 'here';
+    settings.source = ui.source;
+  } else {
+    ui.direction = 'L2P';
+    ui.target = ui.source === 'here' || R.TARGETS.some((t) => t.id === ui.source) ? ui.source : 'here';
+    ui.route = null;
+    settings.target = ui.target;
+  }
+  saveSettings(settings);
+  ui.selected = null;
+  onward.leg = null;
+  onward.inbound = null;
+  updateForm();
+}
+
 // The form stays on the page too, and updateForm changes only what differs.
 const form = {
   receive: h('input', { class: 'amount', readOnly: true, placeholder: '0' }),
@@ -909,7 +1071,7 @@ form.el = h('div', { class: 'card' },
   h('p', { class: 'sub' }, 'Trustless and confidential. No server holds anything.'),
   form.links,
   h('div', { class: 'row' }, form.fromCoin, amountInput, clearAmount),
-  h('button', { class: 'flip', title: 'Swap direction', 'aria-label': 'Swap direction', onclick: () => { ui.direction = ui.direction === 'L2P' ? 'P2L' : 'L2P'; ui.selected = null; updateForm(); } }, arrowDown()),
+  h('button', { class: 'flip', title: 'Swap direction', 'aria-label': 'Swap direction', onclick: flipDirection }, arrowDown()),
   h('div', { class: 'row to' }, form.toCoin, form.receive),
   form.address, form.wallet, form.facts, form.unfilled, form.go, form.qr);
 
@@ -918,14 +1080,19 @@ function updateForm() {
   // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
   const src = sourceOf();
   const inbound = src !== R.HERE;
-  const srcAmount = inbound ? unitsIn(ui.amount, src.oneclick.decimals) : null;
+  // EURC and USDC are 6 decimals; only NEAR Intents' list says otherwise for a few (Stellar's USDC, 7).
+  const srcAmount = inbound ? unitsIn(ui.amount, src.oneclick?.decimals ?? 6) : null;
   const ownRefund = inbound && src.format === 'evm' && wallet ? wallet.address : '';
   const refundTo = inbound ? ui.refund.trim() || ownRefund : '';
   const refundProblem = inbound && refundTo ? R.addressProblem(src, refundTo, W.polygon_address_problem) : '';
   const refundQuote = refundTo || (inbound ? R.STAND_IN[src.format] ?? '' : '');
   if (inbound && wallet && srcAmount > 0n && refundQuote && !refundProblem) quoteInboundSoon(src, srcAmount, refundQuote);
   const inQuote = inbound && wallet && onward.inbound?.key === `${src.id}|${srcAmount}|${refundQuote}|${wallet.address}` ? onward.inbound : null;
-  const send = inbound ? (inQuote?.out ?? 0n) : units(ui.amount);
+  // The route in chosen from the alternatives, or the first: one without custody, else the most arriving.
+  const inBest = inQuote?.options.find((o) => o.route === ui.inRoute) ?? inQuote?.options[0];
+  // Only NEAR Intents refunds to an address on the source chain; a route without custody stays in the taker's own wallet.
+  const needsRefund = inbound && !!src.oneclick && (!inBest || inBest.route === 'oneclick');
+  const send = inbound ? (inBest?.out ?? 0n) : units(ui.amount);
   const t = onward.ready && ui.direction === 'L2P' ? R.target(ui.target) : R.HERE;
   const onwards = t !== R.HERE;
   const [from, to] = onwards ? ['L-USDt', R.label(t)] : inbound ? [R.label(src), 'L-USDt'] : names[ui.direction];
@@ -948,11 +1115,11 @@ function updateForm() {
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
   const legReady = !onwards || !!best;
   const ready = !wallet || (filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
-    && (!inbound || (refundTo && !refundProblem && inQuote?.out)));
+    && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
   const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
-    : inbound && inQuote?.error ? `NEAR Intents can't quote this: ${inQuote.error.replace(/^NEAR Intents: /, '')}` : inbound && !inQuote ? 'Quoting NEAR Intents…'
+    : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
-        : inbound && !refundTo ? `Enter your ${src.name} address, for a refund` : refundProblem ? refundProblem.replace(/\.$/, '') : inbound ? 'Get a deposit address'
+        : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '') : inbound ? (inBest.route === 'oneclick' ? 'Get a deposit address' : `Start from ${R.label(src)}`)
           : onwards && !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '') : onwards && !leg ? 'Quoting the route…' : onwards && !best ? `No route to ${R.label(t)} now`
       : plan.fills.length > 1 ? `Get ${plan.fills.length} firm quotes` : 'Get a firm quote';
 
@@ -966,9 +1133,9 @@ function updateForm() {
   refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : inbound ? R.addressHint(src) : '';
   slot(form.toCoin, `${to}|${onward.ready && ui.direction === 'L2P'}`, () => (onward.ready && ui.direction === 'L2P' ? targetButton(t) : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
-  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}`, () => (needsAddress ? [
+  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}`, () => (needsAddress ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput),
-    inbound && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
+    needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
   ]
     : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput,
       R.RECIPIENT_NOTE[t.format] && h('small', { class: 'note' }, R.RECIPIENT_NOTE[t.format]))));
@@ -977,12 +1144,14 @@ function updateForm() {
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.out}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
+  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
     h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
-    inQuote?.out && h('div', { id: 'inbound-leg' }, h('dt', {}, 'First'), h('dd', {}, legLine({ route: 'oneclick', secs: inQuote.secs, feeWei: 0n }, `: ${R.cents(inQuote.out, 6)} USDT0 to your Polygon wallet`))),
-    inQuote?.out && !refundTo && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your refund address.')),
+    inBest && h('div', { id: 'inbound-leg' }, h('dt', {}, 'First'), h('dd', {}, legLine({ ...inBest, feeWei: 0n }, `: ${R.cents(inBest.out, 6)} USDT0 to your Polygon wallet`))),
+    inQuote?.options.filter((o) => o !== inBest).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
+      h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.inRoute = o.route; updateForm(); } }, legLine({ ...o, feeWei: 0n }, `: ${R.cents(o.out, 6)}`))))),
+    inBest && needsRefund && !refundTo && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your refund address.')),
     best && h('div', { id: 'leg-best' }, h('dt', {}, 'Then'), h('dd', {}, legLine(best))),
     leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
@@ -2080,46 +2249,52 @@ async function swapOnBase(order, recipient, say) {
     saveOnward(order, { ...loadOnward(order), base: { hash, state: 'done', text: `Swapped on Aerodrome: about ${R.cents(out, 6)} EURC paid to ${short(recipient)}.` } });
     return;
   }
-  // Gasless: a permit for CoW's vault relayer, run by the solver as the order's pre-hook, and the order itself. Two signatures.
+  // Gasless: a permit and a CoW order, two signatures, which solvers settle.
+  const { uid, buyAmount } = await placeCowOrder({ dest, sellToken: dest.usdc, permitName: 'USD Coin', sellSymbol: 'USDC', buyToken: dest.eurc, buySymbol: 'EURC', amountIn, receiver: recipient, say });
+  saveOnward(order, { ...loadOnward(order), base: { uid, state: 'sent', text: `CoW order placed: ${show(amountIn)} USDC for at least ${R.cents(buyAmount, 6)} EURC. Waiting for a solver…` } });
+  onwardFollowing.delete(order);
+}
+
+// A gasless CoW Protocol order on `dest`, from the taker's wallet: a permit for CoW's vault relayer, which the solver runs as the
+// order's pre-hook, and the order itself. Two signatures, no gas. Returns its uid and the least it will buy.
+async function placeCowOrder({ dest, sellToken, permitName, sellSymbol, buyToken, buySymbol, amountIn, receiver, say }) {
+  const owner = wallet.address;
   const deadline = BigInt(now() + 3600);
-  const nonce = BigInt(await reader.call(dest.usdc, `0x7ecebe00${owner.slice(2).toLowerCase().padStart(64, '0')}`));
+  const nonce = BigInt(await readerFor(dest).call(sellToken, `0x7ecebe00${owner.slice(2).toLowerCase().padStart(64, '0')}`));
+  const domainType = [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }];
   const permit = {
-    types: {
-      EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
-      Permit: [{ name: 'owner', type: 'address' }, { name: 'spender', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'nonce', type: 'uint256' }, { name: 'deadline', type: 'uint256' }],
-    },
+    types: { EIP712Domain: domainType, Permit: [{ name: 'owner', type: 'address' }, { name: 'spender', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'nonce', type: 'uint256' }, { name: 'deadline', type: 'uint256' }] },
     primaryType: 'Permit',
-    domain: { name: 'USD Coin', version: '2', chainId: dest.chainId, verifyingContract: dest.usdc },
+    domain: { name: permitName, version: '2', chainId: dest.chainId, verifyingContract: sellToken },
     message: { owner, spender: R.COW.vaultRelayer, value: amountIn.toString(), nonce: nonce.toString(), deadline: deadline.toString() },
   };
-  say(`Signature 1 of 2, in ${wallet.name}: a permit. It lets CoW Protocol take ${show(amountIn)} USDC for this swap only. It moves nothing, and costs no gas.`);
-  const permitSig = await wallet.signTypedData(permit, dest, { title: 'Signature 1 of 2: permit', detail: `Lets CoW Protocol take ${show(amountIn)} USDC for this swap. No gas, nothing moves yet.` });
-  const appData = R.cowAppData(dest, W.build_permit_call(owner, R.COW.vaultRelayer, amountIn.toString(), deadline, permitSig));
-  const q = await R.quoteCow(dest, owner, recipient, amountIn, appData);
+  say(`Signature 1 of 2, in ${wallet.name}: a permit. It lets CoW Protocol take ${show(amountIn)} ${sellSymbol} for this swap only. It moves nothing, and costs no gas.`);
+  const permitSig = await wallet.signTypedData(permit, dest, { title: 'Signature 1 of 2: permit', detail: `Lets CoW Protocol take ${show(amountIn)} ${sellSymbol} for this swap. No gas, nothing moves yet.` });
+  const appData = R.cowAppData(dest, W.build_permit_call(owner, R.COW.vaultRelayer, amountIn.toString(), deadline, permitSig), sellToken);
+  const q = await R.quoteCow(dest, owner, receiver, amountIn, appData, sellToken, buyToken);
   const buyAmount = R.minOut(BigInt(q.quote.buyAmount));
   const orderMsg = {
-    sellToken: dest.usdc, buyToken: dest.eurc, receiver: recipient, sellAmount: amountIn.toString(), buyAmount: buyAmount.toString(),
+    sellToken, buyToken, receiver, sellAmount: amountIn.toString(), buyAmount: buyAmount.toString(),
     validTo: Math.min(q.quote.validTo, now() + 1800), appData: W.keccak_text(appData), feeAmount: '0', kind: 'sell', partiallyFillable: false, sellTokenBalance: 'erc20', buyTokenBalance: 'erc20',
   };
   const typed = {
     types: {
-      EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
+      EIP712Domain: domainType,
       Order: [{ name: 'sellToken', type: 'address' }, { name: 'buyToken', type: 'address' }, { name: 'receiver', type: 'address' }, { name: 'sellAmount', type: 'uint256' }, { name: 'buyAmount', type: 'uint256' }, { name: 'validTo', type: 'uint32' }, { name: 'appData', type: 'bytes32' }, { name: 'feeAmount', type: 'uint256' }, { name: 'kind', type: 'string' }, { name: 'partiallyFillable', type: 'bool' }, { name: 'sellTokenBalance', type: 'string' }, { name: 'buyTokenBalance', type: 'string' }],
     },
     primaryType: 'Order',
     domain: { name: 'Gnosis Protocol', version: 'v2', chainId: dest.chainId, verifyingContract: R.COW.settlement },
     message: orderMsg,
   };
-  say(`Signature 2 of 2, in ${wallet.name}: the order. ${show(amountIn)} USDC for at least ${R.cents(buyAmount, 6)} EURC, paid to ${short(recipient)}. Solvers settle it and pay the gas.`);
-  const signature = await wallet.signTypedData(typed, dest, { title: 'Signature 2 of 2: CoW order', detail: `${show(amountIn)} USDC for at least ${R.cents(buyAmount, 6)} EURC, paid to ${short(recipient)}. No gas.` });
+  say(`Signature 2 of 2, in ${wallet.name}: the order. ${show(amountIn)} ${sellSymbol} for at least ${R.cents(buyAmount, 6)} ${buySymbol}, paid to ${short(receiver)}. Solvers settle it and pay the gas.`);
+  const signature = await wallet.signTypedData(typed, dest, { title: 'Signature 2 of 2: CoW order', detail: `${show(amountIn)} ${sellSymbol} for at least ${R.cents(buyAmount, 6)} ${buySymbol}, paid to ${short(receiver)}. No gas.` });
   const res = await fetch(`${dest.cowApi}/orders`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...orderMsg, signingScheme: 'eip712', signature, from: owner, quoteId: q.id, appData, appDataHash: orderMsg.appData }),
   });
   const body = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(`CoW refused the order: ${body?.description ?? body?.errorType ?? `HTTP ${res.status}`}. Your USDC is still in your wallet on ${dest.name}.`);
-  saveOnward(order, { ...loadOnward(order), base: { uid: body, state: 'sent', text: `CoW order placed: ${show(amountIn)} USDC for at least ${R.cents(buyAmount, 6)} EURC. Waiting for a solver…` } });
-  onwardFollowing.delete(order);
+  if (!res.ok) throw new Error(`CoW refused the order: ${body?.description ?? body?.errorType ?? `HTTP ${res.status}`}. Your ${sellSymbol} is still in your wallet on ${dest.name}.`);
+  return { uid: body, buyAmount };
 }
 
 // Follow a sent leg until it is delivered or refunded, every few seconds, whatever is on screen.
