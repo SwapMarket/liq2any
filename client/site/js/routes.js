@@ -69,6 +69,18 @@ export const TARGETS = [
   ].map(([chain, name, format, id, contract, decimals]) => ({ id: `usdc-${chain}`, token: 'USDC', chain, name, format, oneclick: { id, contract, decimals } })),
 ];
 
+// Stand-in recipients, only to show an estimate before the taker enters an address: a dry quote creates nothing. Each was accepted
+// by 1Click's quote on 2026-11-28. None for Stellar, whose recipient needs a USDC trustline, so only a real one can be quoted.
+export const STAND_IN = {
+  tron: 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi',
+  solana: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
+  ton: 'EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N',
+  aptos: '0x0000000000000000000000000000000000000000000000000000000000000001',
+  near: 'near',
+  sui: '0x0000000000000000000000000000000000000000000000000000000000000005',
+};
+export const RECIPIENT_NOTE = { stellar: 'It needs a trustline for USDC, or NEAR Intents can\'t pay it.' };
+
 // The default: USDT0 on Polygon itself, which the atomic swap pays.
 export const HERE = { id: 'here', token: 'USDT0', chain: 'pol', name: 'Polygon', format: 'evm' };
 

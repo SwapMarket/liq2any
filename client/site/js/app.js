@@ -80,6 +80,8 @@ function coinPill(name) {
 
 // ---- Onward legs, beyond Polygon (design section 6.7): mainnet only, since USDT0 and NEAR Intents exist only there ----
 const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, leg: null, pending: null, timer: null };
+// The last choice, if it is still on the list.
+if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 
 // NEAR Intents' token list, checked against what routes.js pins. Without it, only USDT0's bridge is offered.
 async function loadOneclick() {
@@ -114,6 +116,9 @@ function pickTarget() {
   const choose = (id) => {
     ui.target = id;
     onward.leg = null;
+    // Kept with the settings, so a reload comes back to the same choice.
+    settings.target = id;
+    saveSettings(settings);
     dialog.close();
     dialog.remove();
     updateForm();
@@ -733,8 +738,11 @@ function updateForm() {
   const ownDefault = onwards && t.format === 'evm' && wallet ? wallet.address : '';
   const recipient = ui.recipient.trim() || ownDefault;
   const recipientProblem = onwards && recipient ? R.addressProblem(t, recipient, W.polygon_address_problem) : '';
-  if (onwards && filled && recipient && !recipientProblem) quoteLegSoon(t, plan.receive, recipient);
-  const legKey = `${t.id}|${plan.receive}|${recipient}`;
+  // With no address yet on a chain the wallet isn't on, a stand-in shows an estimate. The swap still waits for a real address.
+  const standIn = onwards && !recipient ? (R.STAND_IN[t.format] ?? '') : '';
+  const quoteTo = recipient || standIn;
+  if (onwards && filled && quoteTo && !recipientProblem) quoteLegSoon(t, plan.receive, quoteTo);
+  const legKey = `${t.id}|${plan.receive}|${quoteTo}`;
   const leg = onwards && onward.leg?.key === legKey ? onward.leg : null;
   const best = leg?.options[0];
   const legReady = !onwards || !!best;
@@ -747,25 +755,27 @@ function updateForm() {
   amountInput.setAttribute('aria-label', `You send, in ${from}`);
   form.receive.setAttribute('aria-label', `You receive, in ${to}`);
   // What arrives, rounded down to cents: after the onward leg when there is one.
-  const received = !filled ? '' : !onwards ? R.cents(plan.receive, 6) : best ? R.cents(best.out, best.decimals) : '…';
+  const received = !filled ? '' : !onwards ? R.cents(plan.receive, 6) : best ? `${standIn ? '≈ ' : ''}${R.cents(best.out, best.decimals)}` : '…';
   if (form.receive.value !== received) form.receive.value = received;
   slot(form.fromCoin, from, () => coinPill(from));
   slot(form.toCoin, `${to}|${onward.ready && ui.direction === 'L2P'}`, () => (onward.ready && ui.direction === 'L2P' ? targetButton(t) : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
   slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}`, () => (needsAddress ? h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput)
-    : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput)));
+    : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput,
+      R.RECIPIENT_NOTE[t.format] && h('small', { class: 'note' }, R.RECIPIENT_NOTE[t.format]))));
   // The main button connects, so the form only needs this once there is a wallet to show.
   slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}`, () => filled && h('dl', { class: 'facts' },
+  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}`, () => filled && h('dl', { class: 'facts' },
     h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
     best && h('div', { id: 'leg-best' }, h('dt', {}, 'Then'), h('dd', {}, legLine(best))),
     leg?.options.slice(1).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {}, legLine(o, `: ${R.cents(o.out, o.decimals)}`)))),
-    leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now'))));
+    leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
+    best && standIn && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your address. It can differ a little for yours.'))));
   const partial = filled && plan.unfilled > 0n;
   slot(form.unfilled, partial ? `${send}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(send - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
