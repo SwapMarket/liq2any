@@ -138,10 +138,24 @@ export async function quoteBridge(t, amount, recipient, { polygon, W }) {
   return { route: 'usdt0', out: amount, decimals: 6, feeWei: fee, secs: t.chain === 'eth' ? 120 : 60 };
 }
 
+// 1Click's errors give amounts in the input token's smallest units ("try at least 1827956"): in that token's own terms instead.
+function readable(e, decimals, token) {
+  const m = /try at least (\d+)/.exec(e.message);
+  if (!m) return e;
+  const v = BigInt(m[1]);
+  const scale = 10n ** BigInt(decimals);
+  const frac = (v % scale).toString().padStart(decimals, '0').slice(0, 2);
+  // Rounded up to cents, so the amount shown is enough.
+  const up = (v % (scale / 100n || 1n)) > 0n;
+  const cents = BigInt(`${v / scale}${frac}`) + (up ? 1n : 0n);
+  return new Error(`Too little for NEAR Intents: at least ${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')} ${token}`);
+}
+
 // NEAR Intents, quoted dry: nothing is created. `refundTo` is the taker's Polygon wallet, where an unfilled deposit returns.
+export { readable };
 export async function quoteOneclick(t, amount, recipient, refundTo, { oneclick }) {
   const req = oneclick.request({ origin: POLYGON_USDT0_ONECLICK, destination: t.oneclick.id, amount, recipient, refundTo, dry: true });
-  const { quote } = await oneclick.quote(req);
+  const { quote } = await oneclick.quote(req).catch((e) => { throw readable(e, 6, 'USDT0'); });
   return { route: 'oneclick', out: BigInt(quote.amountOut), decimals: t.oneclick.decimals, feeWei: 0n, secs: Number(quote.timeEstimate) || null };
 }
 
@@ -350,3 +364,18 @@ ROUTE_NAMES.cctp = 'Uniswap, then Circle\'s CCTP';
 ROUTE_NAMES.uniswap = 'Uniswap on Polygon';
 TRUST.cctp = 'Without custody: your Polygon wallet swaps USDT0 for USDC on Uniswap, then burns it with Circle\'s CCTP, and Circle mints it to the recipient on the other chain, keeping a fee. Nobody holds your funds; CCTP trusts Circle\'s attestation. The maker isn\'t involved.';
 TRUST.uniswap = 'Without custody: your Polygon wallet swaps USDT0 for USDC on Uniswap and pays it to the recipient, in one transaction with a minimum. The maker isn\'t involved.';
+
+// ---- Into Polygon, before a P→L swap (design section 6.7, decision P13) ----
+
+// What a P→L swap can start from: USDT0 on Polygon itself, or a token NEAR Intents takes in, paid to a one-time deposit address
+// from any wallet. The same pinned assets as the targets.
+export const SOURCES = TARGETS.filter((t) => t.oneclick);
+
+// A dry 1Click quote: `amount` of `src` in (its own units), USDT0 to `recipient` on Polygon, any refund to `refundTo` on src's chain.
+export async function quoteInbound(src, amount, recipient, refundTo, { oneclick }) {
+  const req = oneclick.request({ origin: src.oneclick.id, destination: POLYGON_USDT0_ONECLICK, amount, recipient, refundTo, dry: true });
+  const { quote } = await oneclick.quote(req).catch((e) => { throw readable(e, src.oneclick.decimals, src.token); });
+  return { route: 'oneclick', out: BigInt(quote.amountOut), secs: Number(quote.timeEstimate) || null };
+}
+
+TRUST.inbound = 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from any wallet on the other chain, and its solvers pay USDT0 to your Polygon wallet. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit goes back to your refund address there. Then the swap to Liquid is atomic, as always.';

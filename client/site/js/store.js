@@ -56,3 +56,12 @@ export function saveOnward(order, leg) {
   all[order] = leg;
   write(ONWARD, all);
 }
+
+// Transfers into Polygon before a P→L swap, by id: where the taker was told to pay, and how far it got. No secrets.
+const INBOUND = storageKey('liq2any.inbound');
+export const loadInbound = () => read(INBOUND, {});
+export function saveInbound(rec) {
+  const all = read(INBOUND, {});
+  all[rec.id] = rec;
+  write(INBOUND, all);
+}

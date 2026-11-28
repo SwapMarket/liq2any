@@ -7,7 +7,7 @@ import * as R from './routes.js';
 import * as OC from './oneclick.js';
 import { Relays } from './relay.js';
 import { CANCELLABLE, Engine, FINISHED, deriveSwap, phase, rulesJson } from './swap.js';
-import { loadOnward, loadSettings, loadSwaps, removeSwap, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
+import { loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
 import { makeRecovery, offerDownload, readRecovery, readRecoveryFiles, recoveryCodes } from './recovery.js';
 import { nsiteGateway, nsiteUrl, siteUrl } from './sites.js';
@@ -28,7 +28,7 @@ let polygon = null;
 const offers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null };
+const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -82,6 +82,7 @@ function coinPill(name) {
 const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, leg: null, pending: null, timer: null };
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
+if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
 
 // NEAR Intents' token list, checked against what routes.js pins. Without it, only USDT0's bridge is offered.
 async function loadOneclick() {
@@ -132,7 +133,7 @@ function pickTarget() {
   const custodial = (text) => h('span', { class: 'custodial' }, text);
   const via = (t) => (t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
     : [[t.eid && 'USDT0 bridge', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
-      t.oneclick && (t.eid || t.cctp !== undefined || t.chain === 'pol') && ' or ', t.oneclick && custodial('NEAR Intents, custodial')].filter(Boolean));
+      t.oneclick && (t.eid || t.cctp !== undefined || t.chain === 'pol') && ' or ', t.oneclick && custodial('NEAR Intents')].filter(Boolean));
   const item = (t) => h('button', { class: `pick-item${ui.target === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
@@ -163,6 +164,173 @@ function pickTarget() {
   dialog.showModal();
 }
 
+// ---- Into Polygon before a P→L swap: what is sent, and from where ----
+const sourceOf = () => (onward.ready && ui.direction === 'P2L' ? R.SOURCES.find((t) => t.id === ui.source) ?? R.HERE : R.HERE);
+const sourceReachable = (t) => t === R.HERE || (onward.oneclickUsable && !onward.oneclickBad.includes(t.id));
+
+function sourceButton(t) {
+  return h('button', { class: 'pill pick', id: 'pick-source', type: 'button', title: 'Choose what you send', onclick: pickSource },
+    h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 26, height: 26 }),
+    t === R.HERE ? NETWORK.tokenName : R.label(t), h('span', { class: 'chevron', 'aria-hidden': 'true' }, '▾'));
+}
+
+function pickSource() {
+  const dialog = h('dialog', { class: 'picker' });
+  const close = () => { dialog.close(); dialog.remove(); };
+  const choose = (id) => {
+    ui.source = id;
+    onward.inbound = null;
+    settings.source = id;
+    saveSettings(settings);
+    close();
+    updateForm();
+  };
+  const item = (t) => h('button', { class: `pick-item${ui.source === t.id ? ' on' : ''}${t !== R.HERE ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
+    h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
+    h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
+    h('small', {}, t === R.HERE ? 'Atomic, from your wallet' : sourceReachable(t) ? ['First ', h('span', { class: 'custodial' }, 'NEAR Intents')] : 'Not reachable now'));
+  const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' }, list.map(item))];
+  dialog.append(...[
+    h('h3', {}, 'You send'),
+    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, you first pay a one-time deposit address, from any wallet, and the USDT0 arrives in your Polygon wallet.'),
+    h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
+    group('On Polygon', [R.HERE]),
+    group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
+    group('USDT0 on other chains', R.SOURCES.filter((t) => t.token === 'USDT0')),
+    group('USDC, issued by Circle', R.SOURCES.filter((t) => t.token === 'USDC')),
+    h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
+  ].flat().filter(Boolean));
+  dialog.addEventListener('click', (e) => {
+    const r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) close();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+// An amount in a token's own decimals, as typed.
+function unitsIn(text, decimals) {
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(text.trim());
+  if (!m || (!m[1] && !m[2]) || (m[2] ?? '').length > decimals) return null;
+  return BigInt(m[1] || '0') * 10n ** BigInt(decimals) + BigInt((m[2] || '').padEnd(decimals, '0'));
+}
+
+// The inbound leg's dry quote: what arrives as USDT0 on Polygon, a moment after the form settles.
+function quoteInboundSoon(src, amount, refundTo) {
+  const key = `${src.id}|${amount}|${refundTo}|${wallet?.address}`;
+  if (onward.inbound?.key === key || onward.inPending === key) return;
+  clearTimeout(onward.inTimer);
+  onward.inTimer = setTimeout(async () => {
+    onward.inPending = key;
+    try {
+      onward.inbound = { key, ...(await R.quoteInbound(src, amount.toString(), wallet.address, refundTo, { oneclick: OC })) };
+    } catch (e) {
+      onward.inbound = { key, error: e.message };
+    } finally {
+      onward.inPending = null;
+    }
+    if (form.el.isConnected) updateForm();
+  }, 700);
+}
+
+// A token amount in its own decimals, trailing zeros dropped.
+function unitsText(u, decimals) {
+  const v = BigInt(u);
+  const scale = 10n ** BigInt(decimals);
+  const frac = (v % scale).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return `${(v / scale).toLocaleString('en-US')}${frac ? `.${frac}` : ''}`;
+}
+
+// A real 1Click quote for the form's inbound leg, checked against what the form showed, and stored before anything else.
+async function startInbound() {
+  const src = sourceOf();
+  const amount = unitsIn(ui.amount, src.oneclick.decimals);
+  const refundTo = ui.refund.trim() || (src.format === 'evm' ? wallet.address : '');
+  const to = ui.to.trim();
+  const shown = onward.inbound?.out ?? 0n;
+  try {
+    const req = OC.request({ origin: src.oneclick.id, destination: R.POLYGON_USDT0_ONECLICK, amount: amount.toString(), recipient: wallet.address, refundTo, dry: false });
+    const resp = await OC.quote(req);
+    // At most 1% under what the form showed, or nothing is shown to pay.
+    const q = OC.checkQuote(resp, req, { minOut: shown - shown / 100n, ours: [wallet.address, refundTo, to], depositOk: (a) => !!a && !R.addressProblem(src, a, W.polygon_address_problem) });
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), source: src.id, amount: amount.toString(), deposit: q.depositAddress, deadline: q.deadline,
+      expected: q.amountOut, min_out: q.minAmountOut, refund_to: refundTo, owner: wallet.address, to, response: resp, created_at: now(),
+      state: 'waiting', text: 'Waiting for your deposit…',
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+const inboundFollowing = new Set();
+
+function followInbound(id) {
+  if (inboundFollowing.has(id)) return;
+  inboundFollowing.add(id);
+  const step = async () => {
+    const rec = loadInbound()[id];
+    try {
+      const st = OC.statusState(await OC.status(rec.deposit), (v) => `${R.cents(BigInt(v ?? 0), 6)}`);
+      if (st.state !== rec.state || st.text !== rec.text) {
+        saveInbound({ ...rec, state: st.state, text: st.text, amount_out: st.amountOut ?? rec.amount_out ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null });
+        if (ui.inbound === id) render();
+      }
+      if (['delivered', 'refunded'].includes(st.state)) {
+        inboundFollowing.delete(id);
+        return;
+      }
+    } catch (e) {
+      log('warn', `following the deposit: ${e.message}`);
+    }
+    setTimeout(step, 8000);
+  };
+  step();
+}
+
+// The USDT0 arrived: the P→L swap, as the form makes it, from what is in the wallet, to the Liquid address given before.
+async function continueInbound(rec) {
+  const held = await polygon.tokenBalance(NETWORK.token, rec.owner);
+  const arrived = BigInt(rec.amount_out ?? rec.expected);
+  saveInbound({ ...rec, closed: true });
+  Object.assign(ui, { inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held) });
+  settings.source = 'here';
+  saveSettings(settings);
+  amountInput.value = ui.amount;
+  toInput.value = ui.to;
+  render();
+}
+
+function inboundCard(rec) {
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const decimals = src.oneclick.decimals;
+  const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
+  if (!['delivered', 'refunded'].includes(rec.state)) followInbound(rec.id);
+  const qr = h('div', { class: 'deposit-qr', 'data-live': '' });
+  qrView(rec.deposit).then((box) => qr.replaceChildren(box)).catch(() => {});
+  const amountText = unitsText(rec.amount, decimals);
+  const arrived = rec.state === 'delivered';
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, arrived ? 'Arrived on Polygon' : `Pay ${amountText} ${src.token} on ${src.name}`),
+    !arrived && rec.state !== 'refunded' && [
+      h('p', { class: 'note' }, `Send exactly ${amountText} ${src.token} on ${src.name} to this address, from any wallet or exchange, before ${new Date(rec.deadline).toLocaleString()}. NEAR Intents then pays about ${R.cents(BigInt(rec.expected), 6)} USDT0, at least ${R.cents(BigInt(rec.min_out), 6)}, to your Polygon wallet ${short(rec.owner)}.`),
+      copyable('deposit-address', rec.deposit, rec.deposit, 'Deposit address'),
+      qr,
+      copyable('deposit-amount', `${amountText} ${src.token}`, amountText, 'Amount'),
+      h('p', { class: 'warn custodial-box' }, R.TRUST.inbound),
+      h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
+    ],
+    h('p', { class: arrived ? 'good inbound-state' : rec.state === 'problem' || rec.state === 'refunded' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
+    arrived && [
+      h('p', { class: 'note' }, `Now swap it to L-USDt, to ${short(rec.to)}. The swap is atomic: it completes or refunds by itself.`),
+      h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    ],
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : 'Hide this. Paid deposits still arrive in your wallet'));
+}
+
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
 function quoteLegSoon(t, amount, recipient) {
   const key = `${t.id}|${amount}|${recipient}`;
@@ -185,7 +353,8 @@ function quoteLegSoon(t, amount, recipient) {
 }
 
 const usd = (wei) => (onward.polUsd ? ` (about $${(Number(wei) / 1e18 * onward.polUsd).toFixed(2)})` : '');
-const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '' }, `${legText(o)}${R.CUSTODIAL.has(o.route) ? ', custodial' : ''}${extra}`);
+// A custodial route shows in red, which the list's own note explains, so it needs no word for it.
+const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
 const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.route === 'eurc' || o.route === 'cctp' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
 
 function fail(e) {
@@ -687,6 +856,11 @@ const toInput = h('input', {
   class: 'input', id: 'to', placeholder: NETWORK.addressHint,
   oninput: (e) => { ui.to = e.target.value; updateForm(); },
 });
+// Where a deposit returns on its own chain, if NEAR Intents doesn't fill it.
+const refundInput = h('input', {
+  class: 'input', id: 'refund', autocomplete: 'off', spellcheck: false,
+  oninput: (e) => { ui.refund = e.target.value; updateForm(); },
+});
 // Where an onward leg pays, on the chain picked.
 const recipientInput = h('input', {
   class: 'input', id: 'recipient', autocomplete: 'off', spellcheck: false,
@@ -717,7 +891,7 @@ const form = {
   wallet: h('div'),
   facts: h('div'),
   unfilled: h('div'),
-  go: h('button', { class: 'btn', id: 'go', onclick: () => (wallet ? startQuote() : connectWallet()) }),
+  go: h('button', { class: 'btn', id: 'go', onclick: () => (!wallet ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : startQuote()) }),
   qr: h('button', { class: 'btn quiet walletconnect-qr', type: 'button', hidden: true, onclick: () => qrConnect() }, 'Or connect a phone wallet with a QR code'),
   limits: null,
   sendMin: h('button', { class: 'send-limit', id: 'send-min', type: 'button', onclick: () => { if (form.limits) setAmount(form.limits.min); } }),
@@ -741,12 +915,22 @@ form.el = h('div', { class: 'card' },
 
 function updateForm() {
   if (!form.el.isConnected) return;
-  const send = units(ui.amount);
+  // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
+  const src = sourceOf();
+  const inbound = src !== R.HERE;
+  const srcAmount = inbound ? unitsIn(ui.amount, src.oneclick.decimals) : null;
+  const ownRefund = inbound && src.format === 'evm' && wallet ? wallet.address : '';
+  const refundTo = inbound ? ui.refund.trim() || ownRefund : '';
+  const refundProblem = inbound && refundTo ? R.addressProblem(src, refundTo, W.polygon_address_problem) : '';
+  const refundQuote = refundTo || (inbound ? R.STAND_IN[src.format] ?? '' : '');
+  if (inbound && wallet && srcAmount > 0n && refundQuote && !refundProblem) quoteInboundSoon(src, srcAmount, refundQuote);
+  const inQuote = inbound && wallet && onward.inbound?.key === `${src.id}|${srcAmount}|${refundQuote}|${wallet.address}` ? onward.inbound : null;
+  const send = inbound ? (inQuote?.out ?? 0n) : units(ui.amount);
   const t = onward.ready && ui.direction === 'L2P' ? R.target(ui.target) : R.HERE;
   const onwards = t !== R.HERE;
-  const [from, to] = onwards ? ['L-USDt', R.label(t)] : names[ui.direction];
+  const [from, to] = onwards ? ['L-USDt', R.label(t)] : inbound ? [R.label(src), 'L-USDt'] : names[ui.direction];
   const plan = currentPlan(send);
-  const hasAmount = send && send > 0n;
+  const hasAmount = inbound ? srcAmount > 0n : send && send > 0n;
   const filled = hasAmount && plan.fills.length > 0;
   const needsAddress = ui.direction === 'P2L';
   const toProblem = needsAddress && ui.to.trim() ? W.address_problem(ui.to) : '';
@@ -763,9 +947,13 @@ function updateForm() {
   // The route chosen from the alternatives, or the first: one without custody, else the best payout.
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
   const legReady = !onwards || !!best;
-  const ready = !wallet || (filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady)));
-  const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount' : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
-    : onwards && !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '') : onwards && !leg ? 'Quoting the route…' : onwards && !best ? `No route to ${R.label(t)} now`
+  const ready = !wallet || (filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
+    && (!inbound || (refundTo && !refundProblem && inQuote?.out)));
+  const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
+    : inbound && inQuote?.error ? `NEAR Intents can't quote this: ${inQuote.error.replace(/^NEAR Intents: /, '')}` : inbound && !inQuote ? 'Quoting NEAR Intents…'
+      : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
+        : inbound && !refundTo ? `Enter your ${src.name} address, for a refund` : refundProblem ? refundProblem.replace(/\.$/, '') : inbound ? 'Get a deposit address'
+          : onwards && !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '') : onwards && !leg ? 'Quoting the route…' : onwards && !best ? `No route to ${R.label(t)} now`
       : plan.fills.length > 1 ? `Get ${plan.fills.length} firm quotes` : 'Get a firm quote';
 
   clearAmount.hidden = !ui.amount;
@@ -774,10 +962,14 @@ function updateForm() {
   // What arrives, rounded down to cents: after the onward leg when there is one.
   const received = !filled ? '' : !onwards ? R.cents(plan.receive, 6) : best ? `${standIn ? '≈ ' : ''}${R.cents(best.out, best.decimals)}` : '…';
   if (form.receive.value !== received) form.receive.value = received;
-  slot(form.fromCoin, from, () => coinPill(from));
+  slot(form.fromCoin, `${from}|${onward.ready && ui.direction === 'P2L'}`, () => (onward.ready && ui.direction === 'P2L' ? sourceButton(src) : coinPill(from)));
+  refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : inbound ? R.addressHint(src) : '';
   slot(form.toCoin, `${to}|${onward.ready && ui.direction === 'L2P'}`, () => (onward.ready && ui.direction === 'L2P' ? targetButton(t) : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
-  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}`, () => (needsAddress ? h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput)
+  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}`, () => (needsAddress ? [
+    h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput),
+    inbound && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
+  ]
     : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput,
       R.RECIPIENT_NOTE[t.format] && h('small', { class: 'note' }, R.RECIPIENT_NOTE[t.format]))));
   // The main button connects, so the form only needs this once there is a wallet to show.
@@ -785,10 +977,12 @@ function updateForm() {
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}`, () => filled && h('dl', { class: 'facts' },
+  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.out}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
     h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
+    inQuote?.out && h('div', { id: 'inbound-leg' }, h('dt', {}, 'First'), h('dd', {}, legLine({ route: 'oneclick', secs: inQuote.secs, feeWei: 0n }, `: ${R.cents(inQuote.out, 6)} USDT0 to your Polygon wallet`))),
+    inQuote?.out && !refundTo && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your refund address.')),
     best && h('div', { id: 'leg-best' }, h('dt', {}, 'Then'), h('dd', {}, legLine(best))),
     leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
@@ -798,7 +992,7 @@ function updateForm() {
   slot(form.unfilled, partial ? `${send}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(send - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
   form.limits = currentLimits();
-  form.links.hidden = !form.limits;
+  form.links.hidden = !form.limits || inbound;
   if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
     setText(form.sendMax, limitText(form.limits.max), form.limits.capped
@@ -2266,7 +2460,7 @@ function render() {
   document.querySelectorAll('.tab[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
   const view = $('view');
   const below = $('below');
-  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote;
+  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote && !ui.inbound;
   // A file picker or a half-typed address shouldn't vanish when the chain is polled. Going back to the form isn't a poll, so it goes ahead.
   const active = document.activeElement;
   if (!showForm && active && (active.classList?.contains('refund-to') || active.type === 'file' || active.tagName === 'TEXTAREA') && view.contains(active)) return;
@@ -2282,7 +2476,7 @@ function render() {
   below.replaceChildren();
   // In place only within one view. Switching starts afresh: patching the form's own card into a swap's had left the form element
   // on the page in disguise, so Back, finding it there, never brought the form back.
-  const which = tab === 'rescue' || tab === 'history' || (tab === 'faucet' && NETWORK.faucet) ? tab : ui.openOrder ? `order:${ui.openOrder}` : 'quote';
+  const which = tab === 'rescue' || tab === 'history' || (tab === 'faucet' && NETWORK.faucet) ? tab : ui.openOrder ? `order:${ui.openOrder}` : ui.inbound ? `inbound:${ui.inbound}` : 'quote';
   if (view.dataset.view !== which || form.el.isConnected) {
     view.replaceChildren();
     view.dataset.view = which;
@@ -2295,6 +2489,8 @@ function render() {
     patch(view, [faucetView()]);
   } else if (ui.openOrder && orderOf(ui.openOrder).length) {
     patch(view, orderView(orderOf(ui.openOrder)).flat().filter(Boolean));
+  } else if (ui.inbound && loadInbound()[ui.inbound]) {
+    patch(view, [inboundCard(loadInbound()[ui.inbound])].flat().filter(Boolean));
   } else {
     patch(view, [quoteView()]);
   }
@@ -2442,6 +2638,9 @@ async function main() {
   loadOneclick();
   const open = Object.values(loadSwaps()).filter((s) => !FINISHED.includes(s.state)).sort((a, b) => b.created_at - a.created_at)[0];
   if (open) ui.openOrder = open.order ?? open.id;
+  // A deposit not yet closed, if no swap is open.
+  const pending = Object.values(loadInbound()).filter((r) => !r.closed).sort((a, b) => b.created_at - a.created_at)[0];
+  if (!open && pending && onward.ready) ui.inbound = pending.id;
   window.addEventListener('hashchange', render);
   render();
   restoreWallet();
