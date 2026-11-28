@@ -83,8 +83,9 @@ function walletConnectClient(projectId) {
 }
 
 const METHODS = ['eth_sendTransaction', 'eth_signTypedData_v4', 'wallet_switchEthereumChain', 'wallet_addEthereumChain'];
-// Other chains a call may go to, asked for as optional, so a wallet that doesn't have them still connects. Base: the EURC swap.
-const EXTRA_CHAINS = ['eip155:8453'];
+// Other chains a call may go to, asked for as optional, so a wallet that doesn't have them still connects: where EURC is swapped,
+// Base, Avalanche and Ethereum.
+const EXTRA_CHAINS = ['eip155:8453', 'eip155:43114', 'eip155:1'];
 
 function walletConnectWallet(client, session) {
   const chain = NETWORK.walletConnectChain;

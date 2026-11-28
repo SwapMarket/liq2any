@@ -521,9 +521,16 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
     (sections 6.3–6.4);
   - or NEAR Intents 1Click (P11): the wallet sends USDT0 to a one-time deposit address from a quote, and the token arrives on the
     target chain, or the deposit returns to the wallet after the deadline.
-- **EURC on Base, without custody** (P12): the taker's Polygon wallet swaps USDT0 for USDC on Uniswap v3's 0.01% pool, burns it with
-  Circle's CCTP V2 to the same wallet on Base, with Circle's forwarding service minting it there, then swaps it for EURC: on
-  Aerodrome Slipstream when the wallet has ETH for gas, or through a gasless CoW Protocol order when it hasn't, with a USDC permit
+- **USDC without custody**: the taker's Polygon wallet swaps USDT0 for USDC on Uniswap v3, then burns it with Circle's CCTP V2,
+  whose forwarding service mints it to the recipient on any of 21 EVM chains, with no gas from anyone there; on Polygon itself the
+  swap alone pays the recipient. Circle keeps only its forwarding fee, 0.02–0.12 USDC, or 0.68 to Linea and 0.91 to Ethereum
+  (2026-11-28).
+- **Non-custodial first** (the user's decision, 2026-11-28): where a route without custody reaches a token, it is chosen and listed
+  first, even when a custodial one would pay a little more, which is shown as the alternative; in the list too, targets a
+  non-custodial route reaches come first in each group.
+- **EURC on Base, Avalanche and Ethereum, without custody** (P12): the taker's Polygon wallet swaps USDT0 for USDC on Uniswap v3's 0.01% pool, burns it with
+  Circle's CCTP V2 to the same wallet on the EURC chain, with Circle's forwarding service minting it there, then swaps it for EURC:
+  on Base on Aerodrome Slipstream when the wallet has ETH for gas, otherwise through a gasless CoW Protocol order, with a USDC permit
   as the order's pre-hook. Up to four prompts on Polygon, then one or two on Base. From eth2base and sol2base.
 - **Into Liquid** (X→L, P13): a 1Click deposit address on the source chain, paid from any wallet there, delivering USDT0 to the
   taker's Polygon wallet; then the atomic swap. Where the source is a USDT0 chain the taker's EVM wallet is connected on, its
