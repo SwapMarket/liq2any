@@ -541,7 +541,7 @@ to `refundTo` after the deadline; flagged addresses are refused, and the terms a
 | CCTP from Polygon | Circle forwards to Ethereum (0), Avalanche (1), OP (2), Arbitrum (3), Solana (5), Base (6), Unichain (10), Linea (11), Codex (12), Sonic (13), World Chain (14), Monad (15), Sei (16), XDC (18), HyperEVM (19), Ink (21), Plume (22), Arc (26), EDGE (28), Cronos (32), Plasma (33), X Layer (37); not Sui, Aptos, BNB, Starknet, Stellar, Injective, Morph or Pharos. Protocol fee 0 to each; forwarding fee 0.017–0.117 USDC, 0.68 to Linea, 0.91 to Ethereum | [Circle](https://developers.circle.com/cctp/cctp-supported-blockchains); `/v2/burn/USDC/fees/7/{domain}?forward=true` |
 | EURC on Avalanche and Ethereum | USDC `0xB97E…8a6E` and `0xA0b8…eB48`, EURC `0xC891…2ACD` and `0x1aBa…C33c` (6 decimals); USDC's permit domain "USD Coin" version 2 and CoW's "Gnosis Protocol" v2 on chains 43114 and 1, against the contracts. CoW quotes 100 USDC to 91.42 EURC on Avalanche and 91.47 on Ethereum; no liquidity on Plasma | `DOMAIN_SEPARATOR()`, `domainSeparator()`, `/api/v1/quote` |
 | Browser endpoints | Each resolves through Quad9, allows CORS and answers: Base `mainnet.base.org`, Avalanche `api.avax.network`, Ethereum `ethereum-rpc.publicnode.com`, and Pocket Network's and thirdweb's for each | `dig @9.9.9.9`, an `OPTIONS` request, `eth_chainId` |
-| A signed CoW order accepted end to end | **UNVERIFIED**: posting one was not tried here. The user tests it by hand | — |
+| A signed CoW order accepted end to end | **Verified by the user on mainnet, 2026-11-28**: 5 L-USDt swapped to 4.975 USDT0, Uniswap and CCTP to 4.903978 USDC minted on Avalanche, then a gasless CoW order with the permit pre-hook, fulfilled for 4.47 EURC | the page's onward card |
 
 ## UNVERIFIED
 
