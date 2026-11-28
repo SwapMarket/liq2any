@@ -1,0 +1,12 @@
+{
+  "network": "polygon",
+  "chain_id": 137,
+  "token": "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+  "escrow": "0x6279706fC4aA57E79b6278fc6Fc06354B151125f",
+  "escrow_tx": "0x9fb9464b9189ba21bd8598a2626593c5b02c1194dfa089bb7feafa4f7045003b",
+  "escrow_block": 98122143,
+  "max_window_blocks": 806400,
+  "max_extension_blocks": 403200,
+  "deployer": "0xdE6087417604EAf38e3e0da6499743E0Db31BD03",
+  "source_commit": "65c8a783d0e4a70c121cc9212044c8ed355ae834"
+}

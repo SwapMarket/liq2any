@@ -1,5 +1,5 @@
 // node --test client/test/network.test.mjs
-// Choosing a network: only test networks until the escrow is on mainnet, separate storage, and both chains held to the choice.
+// Choosing a network: mainnet unless test networks are chosen, separate storage, and both chains held to the choice.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -9,8 +9,9 @@ const AMOY = 80002;
 
 // A fresh copy of the module for each stored state, as a page load gives.
 let loads = 0;
-async function load(stored) {
+async function load(stored, swaps) {
   const items = new Map(stored === undefined ? [] : [['liq2any.network', stored]]);
+  if (swaps) items.set('liq2any.swaps', JSON.stringify(swaps));
   globalThis.localStorage = { getItem: (k) => items.get(k) ?? null, setItem: (k, v) => items.set(k, v) };
   let reloaded = 0;
   globalThis.location = { reload: () => { reloaded += 1; } };
@@ -18,22 +19,36 @@ async function load(stored) {
   return { ...config, items, reloaded: () => reloaded };
 }
 
-test('with no escrow on mainnet, every visit gets test networks, and mainnet can’t be chosen', async () => {
-  for (const stored of [undefined, 'mainnet', 'testnet']) {
+test('mainnet is the default, and only an exact stored choice gives test networks', async () => {
+  for (const stored of [undefined, 'mainnet', 'Testnet', 'testnet ', '', 'null']) {
     const c = await load(stored);
-    assert.equal(c.mainnetAvailable(), false);
-    assert.equal(c.NETWORK.name, 'testnet', String(stored));
-    assert.equal(c.storageKey('liq2any.swaps'), 'liq2any.swaps');
-    assert.throws(() => c.chooseNetwork('mainnet'), /not available/);
-    assert.throws(() => c.chooseNetwork('regtest'), /not available/);
-    assert.equal(c.reloaded(), 0);
+    assert.equal(c.mainnetAvailable(), true);
+    assert.equal(c.NETWORK.name, 'mainnet', String(stored));
+    assert.equal(c.storageKey('liq2any.swaps'), 'liq2any.swaps.mainnet', 'mainnet has storage of its own');
   }
+  const t = await load('testnet');
+  assert.equal(t.NETWORK.name, 'testnet');
+  assert.equal(t.storageKey('liq2any.swaps'), 'liq2any.swaps', 'testnet keeps its old storage');
+  t.chooseNetwork('mainnet');
+  assert.equal(t.items.get('liq2any.network'), 'mainnet');
+  assert.equal(t.reloaded(), 1, 'switching reloads the page');
+  assert.throws(() => t.chooseNetwork('regtest'), /not available/);
 });
 
-test('a browser with no storage still gets test networks', async () => {
+test('a browser with test swaps from before mainnet stays on test networks, and remembers it', async () => {
+  const c = await load(undefined, { abc: { id: 'abc', state: 'lock' } });
+  assert.equal(c.NETWORK.name, 'testnet');
+  assert.equal(c.items.get('liq2any.network'), 'testnet');
+  // A stored choice wins over that.
+  assert.equal((await load('mainnet', { abc: {} })).NETWORK.name, 'mainnet');
+  // An empty store of swaps doesn't count.
+  assert.equal((await load(undefined, {})).NETWORK.name, 'mainnet');
+});
+
+test('a browser with no storage gets mainnet, the default', async () => {
   globalThis.localStorage = { getItem: () => { throw new Error('blocked'); } };
   const c = await import(`../site/js/config.js?load=${loads += 1}`);
-  assert.equal(c.NETWORK.name, 'testnet');
+  assert.equal(c.NETWORK.name, 'mainnet');
 });
 
 test('test networks pin the Amoy deployment', async () => {
@@ -50,7 +65,7 @@ test('test networks pin the Amoy deployment', async () => {
   assert.notEqual(new URL(t.polygon[0]).host, new URL(t.polygon[1]).host);
 });
 
-test('mainnet pins the real ids, has no test tools, and caps a swap at 1000 USDT0', async () => {
+test('mainnet pins the real ids and the deployed escrow, has no test tools, and caps a swap at 1000 USDT0', async () => {
   const { NETWORKS } = await load();
   const { mainnet, testnet } = NETWORKS;
   assert.equal(mainnet.genesis, LIQUID_MAIN);
@@ -60,7 +75,11 @@ test('mainnet pins the real ids, has no test tools, and caps a swap at 1000 USDT
   assert.equal(mainnet.chainId, POLYGON);
   assert.equal(mainnet.walletConnectChain, `eip155:${POLYGON}`);
   assert.equal(Number(mainnet.chainParams.chainId), POLYGON);
-  assert.equal(mainnet.escrow, null, 'until the user deploys it');
+  const { readFileSync } = await import('node:fs');
+  const deployed = JSON.parse(readFileSync(new URL('../../contracts/polygon/deployments/polygon.json', import.meta.url), 'utf8'));
+  assert.equal(mainnet.escrow, deployed.escrow, 'the escrow the user deployed');
+  assert.equal(mainnet.token, deployed.token);
+  assert.equal(mainnet.chainId, deployed.chain_id);
   assert.equal(mainnet.faucet, null);
   assert.equal(mainnet.regtest, false);
   assert.equal(mainnet.maxSwapUnits, 1000000000n);
@@ -76,7 +95,7 @@ test('mainnet pins the real ids, has no test tools, and caps a swap at 1000 USDT
 
 test('both chains must agree with the network, in both directions', async () => {
   const { NETWORKS, checkGenesis } = await load();
-  const main = { ...NETWORKS.mainnet, escrow: '0x0000000000000000000000000000000000000001' };
+  const main = NETWORKS.mainnet;
   const t = NETWORKS.testnet;
   assert.doesNotThrow(() => checkGenesis(t, t.genesis, AMOY));
   assert.doesNotThrow(() => checkGenesis(main, LIQUID_MAIN, POLYGON));
@@ -86,7 +105,6 @@ test('both chains must agree with the network, in both directions', async () => 
   assert.doesNotThrow(() => checkGenesis({ ...t, regtest: true }, 'anything', 31337), 'a local chain, for the browser test');
   assert.throws(() => checkGenesis(main, LIQUID_MAIN, AMOY), /another network/);
   assert.throws(() => checkGenesis(main, t.genesis, POLYGON), /another network/);
-  assert.throws(() => checkGenesis(NETWORKS.mainnet, LIQUID_MAIN, POLYGON), /not on mainnet yet/);
 });
 
 // WalletConnect proves the page's domain to the wallet with a hidden frame from its verify server. Blocked, every wallet says

@@ -1,7 +1,8 @@
 # Running a maker on Debian
 
 For Debian 12 or later, on x86-64, or on arm64 such as a Raspberry Pi 4 or 5 with Raspberry Pi OS 64-bit (Bookworm). A 32-bit OS
-won't do. For now a maker runs on the test networks only, Liquid testnet and Polygon Amoy: mainnet waits for the mainnet escrow.
+won't do. A maker runs on mainnet or on the test networks (Liquid testnet and Polygon Amoy), as its configs say. For mainnet, read
+"A mainnet maker" below first.
 
 A maker is two programs. The signer holds the keys and checks every request against its own rules; the maker (the daemon) watches
 both chains, answers takers over Nostr, and asks the signer to sign. Each runs as a systemd service, as user `liq2any`.
@@ -17,7 +18,7 @@ wget https://raw.githubusercontent.com/SwapMarket/liq2any/main/deploy/install.sh
 sudo bash install.sh test --page-to npub1... --page-relay wss://your.dm.relay
 ```
 
-`test` is the maker's folder name. `--page-to` and `--page-relay` are optional (see "Pages on your phone"), and so is
+`test` is the maker's folder name. Add `mainnet` after it for a mainnet maker; the default is the test networks. `--page-to` and `--page-relay` are optional (see "Pages on your phone"), and so is
 `--maker-vault ADDRESS` (see "A maker vault"). With your own Elements node on the same machine, add
 `--elements-rpc USER:PASSWORD` (its `rpcuser` and `rpcpassword`), and `--elements-cli PATH` or `--elements-port N` if they aren't
 `/usr/local/bin/elements-cli` and the default port. The script checks the node answers on the right chain, points both configs at
@@ -112,6 +113,26 @@ journalctl -u liq2any-maker@test -f
 
 It is running when the log says `maker answering quotes as <key>`, followed by `maker running`.
 `/var/lib/liq2any/test/pages.log` holds what an operator needs to see, such as a rollback alarm. Watch it.
+
+## A mainnet maker
+
+Mainnet swaps move real funds. One swap is capped at 1000 USDT, and both programs refuse to start with a higher limit. The escrow is
+`0x6279706fC4aA57E79b6278fc6Fc06354B151125f`, pinned in the release.
+
+1. **A folder of its own, with new keys.** Never copy a test maker's keys or databases. Install with `sudo bash install.sh main
+   mainnet`, or by hand from `signer.mainnet.example.json` and `maker.mainnet.example.json`. Back up the whole `keys/` folder
+   somewhere safe and offline: these keys hold real funds.
+2. **Endpoints.** The examples use public Polygon and Liquid endpoints. Your own Elements node is better for Liquid, and needed
+   for `fresh_addresses` (see "Your own Elements node").
+3. **Prices and limits.** Set the `prices` of each pair in `maker.json`. `max_per_swap`, each pair's `max`, and the signer's
+   `max_per_swap` must stay at or under `1000000000` (1000 USDT). `max_open_l2p` and `max_open_p2l` limit what is locked at once.
+4. **Pages.** Set `page_to` and check it with `test-page` (see "Pages on your phone"). Also have something on another machine
+   notice if the maker stops.
+5. **Start it**, as `liq2any-signer@main` and `liq2any-maker@main`. Both check that both chains are mainnet before loading a key.
+6. **Fund it** with USDt and L-BTC on Liquid, and USDT0 and POL on Polygon. Start small. A maker vault (below) keeps the USDT0
+   away from the hot key.
+7. **Get listed.** Send SwapMarket the key from `maker answering quotes as <key>`. The page shows only vetted makers by default,
+   once anyone is vetted.
 
 ## A maker vault
 

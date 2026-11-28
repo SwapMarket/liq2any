@@ -5,7 +5,7 @@
 #                         [--elements-rpc USER:PASSWORD [--elements-cli PATH] [--elements-port N]] [--no-start]
 #
 # NAME is the maker's folder under /var/lib/liq2any, such as "main". The network defaults to testnet (Liquid testnet and
-# Polygon Amoy): mainnet needs a release with mainnet example configs, which come once the mainnet escrow is deployed.
+# Polygon Amoy); a mainnet maker says `mainnet`, and needs a release from v0.03 on, which has the mainnet example configs.
 # - Downloads the newest release for this machine, and installs it only if SwapMarket's signature checks out, against a key
 #   whose hash is written below. If the maker is already installed, it leaves the binaries alone: update.sh does updates.
 # - Makes the maker's folder from the example configs for that network, with pages and a maker vault if given.

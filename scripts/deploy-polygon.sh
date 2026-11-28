@@ -43,7 +43,15 @@ echo "Escrow($USDT0, $WINDOW_BLOCKS, $EXTENSION_BLOCKS) from commit ${COMMIT:0:1
 read -r -p "Deploy to Polygon mainnet? Type DEPLOY: " answer
 [ "$answer" = DEPLOY ] || die "Nothing sent."
 
-out="$(cd "$DIR" && forge create src/Escrow.sol:Escrow --rpc-url "$RPC" --broadcast --json "$@" --constructor-args "$USDT0" "$WINDOW_BLOCKS" "$EXTENSION_BLOCKS")"
+NONCE="$(cast nonce "$FROM" --rpc-url "$RPC")"
+# Forge can give up waiting for the receipt of a deployment that went through (it did on 2026-11-28). Then say where to look.
+if ! out="$(cd "$DIR" && forge create src/Escrow.sol:Escrow --rpc-url "$RPC" --broadcast --json "$@" --constructor-args "$USDT0" "$WINDOW_BLOCKS" "$EXTENSION_BLOCKS")"; then
+  sleep 10
+  if [ "$(cast nonce "$FROM" --rpc-url "$RPC")" != "$NONCE" ]; then
+    die "Forge reported a failure, but the deployer sent a transaction. The escrow would be at $(cast compute-address "$FROM" --nonce "$NONCE" | awk '{print $NF}'): check its code before anything else, and don't deploy again."
+  fi
+  die "The deployment failed, and nothing was sent."
+fi
 read -r ESCROW ESCROW_TX <<<"$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["deployedTo"], d["transactionHash"])' "$out")"
 [ -n "$ESCROW" ] || die "The deployment failed: $out"
 echo "Escrow $ESCROW ($ESCROW_TX)"

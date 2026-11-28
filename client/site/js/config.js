@@ -65,7 +65,7 @@ const TESTNET = {
   maxSwapUnits: null,
 };
 
-// Real funds. None until the user deploys the escrow on Polygon mainnet, so this build offers test networks only.
+// Real funds.
 const MAINNET = {
   ...TESTNET,
   name: 'mainnet',
@@ -89,7 +89,8 @@ const MAINNET = {
     blockExplorerUrls: ['https://polygonscan.com'],
   },
   walletConnectChain: 'eip155:137',
-  escrow: null,
+  // Deployed by the user on 2026-11-28 (contracts/polygon/deployments/polygon.json), immutable (decision P3).
+  escrow: '0x6279706fC4aA57E79b6278fc6Fc06354B151125f',
   // Tether's USDT0 on Polygon PoS, 6 decimals (docs/assumptions.md section 1.1).
   token: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
   tokenName: 'USDT0',
@@ -110,7 +111,13 @@ export const mainnetAvailable = () => !!MAINNET.escrow;
 function chosen() {
   if (!mainnetAvailable()) return 'testnet';
   try {
-    if (localStorage.getItem(CHOICE) === 'testnet') return 'testnet';
+    const stored = localStorage.getItem(CHOICE);
+    if (stored === 'testnet') return 'testnet';
+    // A browser with test swaps from before mainnet keeps them in view, and remembers that.
+    if (stored === null && Object.keys(JSON.parse(localStorage.getItem('liq2any.swaps')) ?? {}).length) {
+      localStorage.setItem(CHOICE, 'testnet');
+      return 'testnet';
+    }
   } catch {
     // No storage: nothing to keep, so the default.
   }

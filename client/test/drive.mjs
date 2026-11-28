@@ -1437,7 +1437,7 @@ async function sisterLinks() {
       await p.addInitScript((swaps) => {
         if (!sessionStorage.getItem('seen')) {
           sessionStorage.setItem('seen', '1');
-          localStorage.setItem('test.mainnet', '1');
+          localStorage.setItem('liq2any.network', 'mainnet');
           if (swaps) localStorage.setItem('liq2any.swaps.mainnet', swaps);
         }
       }, state && JSON.stringify({ x: { id: 'x', state } }));
@@ -1477,32 +1477,43 @@ async function refusesFrames() {
 }
 
 // The test config fills in these chains' endpoints over whichever network was chosen. On mainnet it keeps mainnet's name, so the
-// page holds these test chains to mainnet, and refuses them.
+// page holds these test chains to mainnet, and refuses them. It never reaches a real endpoint: the overlay replaces them all.
 const mainnetConfig = (p) => p.route('**/js/config.js', async (route) => {
-  const body = `${await (await route.fetch()).text()}\nif (localStorage.getItem('test.mainnet')) Object.assign(NETWORK, { name: 'mainnet', regtest: false, faucet: null, label: 'Liquid + Polygon mainnet' });\n`;
+  const body = (await (await route.fetch()).text()).replace(/\nObject\.assign\(NETWORK, /, '\nconst wasMainnet = NETWORK === NETWORKS.mainnet;$&')
+    + "\nif (wasMainnet) Object.assign(NETWORK, { name: 'mainnet', regtest: false, faucet: null, label: 'Liquid + Polygon mainnet' });\n";
   await route.fulfill({ body, contentType: 'text/javascript' });
 });
 
 async function networkSwitch() {
-  // No escrow on mainnet yet, so Settings can't switch to it.
   const page = await newPage();
   await page.locator('tbody tr').first().waitFor({ timeout: 30000 });
-  await page.locator('.star').first().click();
-  await page.locator('.star.on').first().waitFor({ timeout: 3000 });
-  await openSettings(page);
-  if (!(await page.locator('#switch-network').isDisabled())) throw new Error('mainnet can be chosen with no escrow there');
-  if (!/not available yet/.test(await page.locator('#network-note').innerText())) throw new Error('no reason given for the switch being off');
-  await page.getByRole('button', { name: 'Cancel' }).click();
   await page.context().close();
-  step('with no escrow on mainnet, Settings says so and can\'t switch to it');
-
-  // A page put on mainnet's name, against these test chains, refuses to run, and keeps its own storage.
-  const real = await newPage({ width: 1200, height: 1000 }, async (p) => {
+  // A first visit, with nothing stored, opens on mainnet. These chains aren't mainnet, so it refuses to run, and says so.
+  const first = await newPage({ width: 1200, height: 1000 }, async (p) => {
     await mainnetConfig(p);
-    await p.addInitScript(() => localStorage.setItem('test.mainnet', '1'));
+    await p.addInitScript(() => {
+      if (!sessionStorage.getItem('seen')) {
+        sessionStorage.setItem('seen', '1');
+        localStorage.removeItem('liq2any.network');
+      }
+    });
   });
+  await first.locator('html[data-network="mainnet"]').waitFor({ state: 'attached', timeout: 30000 });
+  if (await first.locator('#net').isVisible()) throw new Error('mainnet shows a network badge');
+  await first.locator('#banner:not([hidden])', { hasText: 'an endpoint is on another network' }).waitFor({ timeout: 30000 });
+  if (await first.evaluate(() => localStorage.getItem('liq2any.network')) !== null) throw new Error('a first visit stored a choice');
+  await first.context().close();
+  step('a first visit opens on mainnet');
+
+  const real = await newPage({ width: 1200, height: 1000 }, mainnetConfig);
+  await real.locator('tbody tr').first().waitFor({ timeout: 30000 });
+  await real.locator('.star').first().click();
+  await real.locator('.star.on').first().waitFor({ timeout: 3000 });
+  const testSettings = await real.evaluate(() => localStorage.getItem('liq2any.settings'));
+  await openSettings(real);
+  if (!/real funds/.test(await real.locator('#network-note').innerText())) throw new Error('no warning before switching to mainnet');
+  await real.locator('#switch-network').click();
   await real.locator('html[data-network="mainnet"]').waitFor({ state: 'attached', timeout: 30000 });
-  if (await real.locator('#net').isVisible()) throw new Error('mainnet shows a network badge');
   await real.locator('#banner:not([hidden])', { hasText: 'set to mainnet, and an endpoint is on another network' }).waitFor({ timeout: 30000 });
   if (await real.locator('.tab[data-tab="faucet"]').isVisible()) throw new Error('the faucet shows on mainnet');
   for (const name of ['', 'liq2sol/', 'sol2base/', 'eth2base/']) {
@@ -1510,11 +1521,17 @@ async function networkSwitch() {
     if (!(await link.isVisible()) || (await link.getAttribute('target')) !== '_blank') throw new Error(`no link to swapmarket.github.io/${name} on mainnet`);
   }
   if (await real.locator('tbody tr').count()) throw new Error('offers show on a page that refused to run');
-  // Its log, written at start, goes under mainnet's own name, and nothing under the test network's.
-  const kept = await real.evaluate(() => [localStorage.getItem('liq2any.logs.mainnet'), localStorage.getItem('liq2any.logs'), localStorage.getItem('liq2any.settings'), localStorage.getItem('liq2any.swaps')]);
-  if (!kept[0]?.includes('started') || kept.slice(1).some((v) => v !== null)) throw new Error(`mainnet shares storage with the test network: ${kept.map((v) => v?.slice(0, 40))}`);
+  const kept = await real.evaluate(() => [localStorage.getItem('liq2any.settings'), localStorage.getItem('liq2any.settings.mainnet'), localStorage.getItem('liq2any.swaps.mainnet')]);
+  if (kept[0] !== testSettings || (kept[1] ?? '').includes('favorites') || kept[2]) throw new Error(`mainnet shares storage with the test network: ${kept}`);
+  step('switched to mainnet, the page shows it, hides the faucet, keeps its own storage, and refuses chains that aren\'t mainnet');
+
+  await openSettings(real);
+  await real.locator('#switch-network', { hasText: 'Switch to test networks' }).click();
+  await real.locator('.star.on').first().waitFor({ timeout: 30000 });
+  if (await real.locator('html[data-network="mainnet"]').count() || !(await real.locator('#net').isVisible())) throw new Error('still on mainnet after switching back, or no test badge');
+  if (await real.locator('.mainnet-only:visible').count()) throw new Error('the sister sites\' links show on a test network');
+  step('switching back brings the test network back as it was');
   await real.context().close();
-  step('a page on mainnet\'s name refuses chains that aren\'t mainnet, hides the faucet, and keeps its own storage');
 }
 
 async function look() {

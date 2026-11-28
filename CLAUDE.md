@@ -32,6 +32,9 @@ liq2sol (`~/src/liq2sol`).
   immutable escrow with a vault per swap; both Polygon clocks on every escrow, combined by leg; a gas drop from the maker in L→P;
   the cap off-chain; liq2sol kept separate but sharing RFQ v3; the taker's wallet sends bridge legs.
 - **Phase 2 (building):** in the order of `docs/design.md` section 8, on test networks first (user's decision, 2026-11-22).
+- **Mainnet escrow (2026-11-28):** `0x6279706fC4aA57E79b6278fc6Fc06354B151125f`, deployed by the user from `65c8a78`, pinned in
+  `shared/chain/src/polygon.rs` and the page. Bridge legs are tested by the user by hand on mainnet, with no automated tests (user's
+  decision, 2026-11-25); exact approvals stay, not unlimited (user's decision, 2026-11-24).
 
 ## Environment
 

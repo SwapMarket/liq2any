@@ -19,8 +19,11 @@ pub type Res<T> = Result<T, String>;
 pub const MAINNET_TOKEN: Address = Address([
     0xc2, 0x13, 0x2d, 0x05, 0xd3, 0x1c, 0x91, 0x4a, 0x87, 0xc6, 0x61, 0x1c, 0x10, 0x74, 0x8a, 0xeb, 0x04, 0xb5, 0x8e, 0x8f,
 ]);
-/// The escrow on Polygon mainnet. None until the user deploys it, immutable, from a release (decision P3).
-pub const MAINNET_ESCROW: Option<Address> = None;
+/// The escrow on Polygon mainnet, immutable (decision P3): deployed by the user on 2026-11-28, block 98,122,143, from commit
+/// 65c8a78, with code checked against the build. contracts/polygon/deployments/polygon.json records it.
+pub const MAINNET_ESCROW: Option<Address> = Some(Address([
+    0x62, 0x79, 0x70, 0x6f, 0xc4, 0xaa, 0x57, 0xe7, 0x9b, 0x62, 0x78, 0xfc, 0x6f, 0xc0, 0x63, 0x54, 0xb1, 0x51, 0x12, 0x5f,
+]));
 
 /// The escrow and token this process deals with, and the chain it expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

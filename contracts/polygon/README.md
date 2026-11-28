@@ -74,6 +74,18 @@ of mainnet with anvil's public test key in a throwaway keystore.
 A maker vault takes the escrow, the cold owner, the hot operator, the window in seconds and the cap in token units, for example
 `MakerVault(escrow, owner, operator, 86400, 1000e6)`. The owner then funds it with a plain USDT0 transfer.
 
+## Polygon mainnet
+
+Deployed 2026-11-28 by the user, from commit `65c8a78`, with the record in `deployments/polygon.json`:
+
+- escrow: `0x6279706fC4aA57E79b6278fc6Fc06354B151125f`, in block 98,122,143, transaction `0x9fb9464b…003b`;
+- its swap-vault template: `0x4D0CB5A61Ca692fBD6a494C70f75DAF67ddD38D9`;
+- token: Tether's USDT0, `0xc2132D05D31c914a87C6611C10748AEb04B58e8F`; limits 806,400 and 403,200 blocks (14 and 7 days at 1.5 s).
+
+Forge gave up waiting for the receipt, so the deploy script stopped before its checks; they were run by hand afterwards, with the
+same commands: both contracts' code matches the build byte for byte apart from immutables, and the escrow names USDT0 and both
+limits. The deployer is a single-use key with no role in the contract.
+
 ## Amoy
 
 Deployed 2026-11-22 by `scripts/deploy-amoy.sh`, with the record in `deployments/amoy.json`:

@@ -53,7 +53,14 @@ fn mainnet_constants_are_the_real_ones() {
     assert_eq!(MAINNET_MAX_PER_SWAP, 1_000_000_000, "1000 USDT, in units of 10^-6");
     assert_eq!(POLYGON_MAINNET_CHAIN_ID, 137);
     assert_eq!(polygon::MAINNET_TOKEN.to_string(), "0xc2132D05D31c914a87C6611C10748AEb04B58e8F");
-    assert_eq!(polygon::MAINNET_ESCROW, None, "not deployed yet");
+    let escrow = polygon::MAINNET_ESCROW.expect("deployed");
+    assert_eq!(escrow.to_string(), "0x6279706fC4aA57E79b6278fc6Fc06354B151125f");
+    // The same as the deployment's record, which the deploy script wrote from the chain.
+    let record: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contracts/polygon/deployments/polygon.json")).unwrap();
+    assert_eq!(record["escrow"], escrow.to_string());
+    assert_eq!(record["token"], polygon::MAINNET_TOKEN.to_string());
+    assert_eq!(record["chain_id"], POLYGON_MAINNET_CHAIN_ID);
 }
 
 /// One process, so these run in order inside one test: the first successful selection fixes the network for good.
@@ -66,8 +73,7 @@ fn selecting_a_network() {
     assert!(polygon::enter("mainnet", true, &[1], l, p, None).unwrap_err().contains("regtest_assets"));
     assert!(polygon::enter("Mainnet", false, &[1], l, p, None).unwrap_err().contains("unknown network"));
     assert!(polygon::enter("mainnet", false, &[1], l, p, amoy_ids()).unwrap_err().contains("test escrow"));
-    // At the cap exactly, the only thing left in the way is the escrow not being deployed.
-    assert!(polygon::enter("mainnet", false, &[MAINNET_MAX_PER_SWAP], l, p, None).unwrap_err().contains("isn't on Polygon mainnet yet"));
+    // At the cap exactly, mainnet is allowed: tests/mainnet.rs checks that, in a process of its own, since choosing is for good.
     // A test network needs its ids, and never mainnet's token.
     assert!(polygon::enter("testnet", false, &[1], LIQUID_TESTNET_GENESIS, AMOY, None).unwrap_err().contains("configured"));
     let fake = Some((Address([1; 20]), polygon::MAINNET_TOKEN));
