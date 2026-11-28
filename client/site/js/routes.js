@@ -128,6 +128,7 @@ export async function quoteOneclick(t, amount, recipient, refundTo, { oneclick }
 // for equal payouts the one costing less POL. A route that can't quote now is left out, with why.
 export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   const tries = [];
+  if (t.eurc) tries.push(quoteEurc(amount, recipient, refundTo, deps));
   if (t.eid) tries.push(quoteBridge(t, amount, recipient, deps));
   if (t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(t.id)) tries.push(quoteOneclick(t, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
@@ -165,9 +166,126 @@ export function scanState(m) {
 }
 
 export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', oneclick: 'NEAR Intents' };
+// Routes where someone else holds the funds in flight. The page marks these in red wherever they appear.
+export const CUSTODIAL = new Set(['oneclick']);
+// Whether a target can be reached without anyone holding the funds.
+export const nonCustodialRoute = (t) => !!t.eid || !!t.eurc;
 
 // Who each route trusts, as the page says it before anything is sent (design section 6.2).
 export const TRUST = {
   usdt0: 'Sent through USDT0\'s bridge from your Polygon wallet. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer. Once sent it can\'t be cancelled; if it gets stuck, only USDT0\'s operators can release it. The maker isn\'t involved.',
-  oneclick: 'Sent through NEAR Intents from your Polygon wallet: you pay a one-time deposit address, and its solvers pay you on the other chain. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit comes back to your Polygon wallet. The maker isn\'t involved.',
+  oneclick: 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from your Polygon wallet, and its solvers pay you on the other chain. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit comes back to your Polygon wallet. The maker isn\'t involved.',
 };
+
+// ---- EURC on Base, without custody (design section 6.7): USDT0 to USDC on Uniswap v3 on Polygon, Circle's CCTP V2 to the taker's own
+// wallet on Base with Circle's forwarding service (eth2base, sol2base; AGPL-3.0), then USDC to EURC on Aerodrome Slipstream when that
+// wallet has ETH for gas, or a gasless CoW Protocol order when it hasn't. Checked 2026-11-28: code at every address below; CCTP's
+// Polygon domain from its own transmitter (7); fees from Circle's API; Uniswap's 0.01% pool's quotes; a fork run of swap, approve and
+// burn on Polygon; CoW's and USDC's EIP-712 domains against their contracts; EURC against Circle's list.
+export const POLYGON_DEX = {
+  usdc: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359',
+  uniRouter: '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45',
+  uniQuoter: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e',
+  // The 0.01% USDT0/USDC pool, about 360,000 USDC and 130,000 USDT0 deep.
+  fee: 100,
+};
+export const CCTP = {
+  tokenMessenger: '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+  polygonDomain: 7,
+  baseDomain: 6,
+  // Fast transfer. Circle charges no protocol fee from Polygon to Base today, only the forwarding service's.
+  finality: 1000,
+  iris: 'https://iris-api.circle.com',
+};
+export const BASE = {
+  chainId: 8453,
+  chainParams: { chainId: '0x2105', chainName: 'Base', nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: ['https://mainnet.base.org'], blockExplorerUrls: ['https://basescan.org'] },
+  walletConnectChain: 'eip155:8453',
+  rpc: 'https://mainnet.base.org',
+  explorer: (hash) => `https://basescan.org/tx/${hash}`,
+  usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  eurc: '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42',
+  aeroRouter: '0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5',
+  aeroQuoter: '0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0',
+  // USDC/EURC liquidity sits in tick spacings 1 and 50 (sol2base).
+  tickSpacings: [1, 50],
+};
+export const COW = {
+  api: 'https://api.cow.fi/base/api/v1',
+  settlement: '0x9008D19f58AAbD9eD0D60971565AA8510560ab41',
+  vaultRelayer: '0xC92E8bdf79f0507f65a392b0ab4667716BFE0110',
+};
+export const EURC_TARGET = { id: 'eurc-base', token: 'EURC', chain: 'base', name: 'Base', format: 'evm', eurc: true };
+TARGETS.push(EURC_TARGET);
+// Approve and swap on Aerodrome, about 280k gas together (sol2base): three times that at today's price, or the swap goes through CoW.
+export const SWAP_GAS = 400000n;
+export const SLIPPAGE_BPS = 50n;
+export const minOut = (amount) => amount - (amount * SLIPPAGE_BPS) / 10000n;
+
+const word0 = (hex) => BigInt(`0x${hex.slice(2, 66)}`);
+
+// USDT0 to USDC on Polygon, on the 0.01% pool.
+export async function quoteUniswap(polygon, W, amount) {
+  return word0(await polygon.call(POLYGON_DEX.uniQuoter, W.build_uni_quote_call(TOKEN_POLYGON_USDT0, POLYGON_DEX.usdc, amount.toString(), POLYGON_DEX.fee)));
+}
+const TOKEN_POLYGON_USDT0 = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F';
+export const USDT0 = TOKEN_POLYGON_USDT0;
+
+// The most Circle may keep for a transfer from Polygon to Base: its protocol fee in basis points, rounded up, and the forwarding
+// service's "high" tier, as eth2base and sol2base allow. Circle charges the full amount when it forwards.
+export async function cctpMaxFee(amount) {
+  const res = await fetch(`${CCTP.iris}/v2/burn/USDC/fees/${CCTP.polygonDomain}/${CCTP.baseDomain}?forward=true`);
+  if (!res.ok) throw new Error(`Circle's fees: HTTP ${res.status}`);
+  const f = (await res.json()).find((x) => x.finalityThreshold === CCTP.finality);
+  if (!f?.forwardFee) throw new Error('Circle gave no forwarding fee');
+  return (amount * BigInt(Math.ceil(f.minimumFee * 100)) + 999999n) / 1000000n + BigInt(f.forwardFee.high);
+}
+
+// The best Aerodrome pool for `amountIn` USDC: { out, tickSpacing }.
+export async function quoteAero(base, W, amountIn) {
+  const tries = await Promise.allSettled(BASE.tickSpacings.map(async (tickSpacing) => ({
+    out: word0(await base.call(BASE.aeroQuoter, W.build_aero_quote_call(BASE.usdc, BASE.eurc, amountIn.toString(), tickSpacing))), tickSpacing,
+  })));
+  const ok = tries.filter((x) => x.status === 'fulfilled').map((x) => x.value);
+  if (!ok.length) throw new Error('No Aerodrome pool quotes USDC to EURC now');
+  return ok.reduce((a, b) => (b.out > a.out ? b : a));
+}
+
+// CoW Protocol's quote for selling `amountIn` USDC for EURC to `receiver`, from `owner`, with `appData` (its exact JSON text).
+export async function quoteCow(owner, receiver, amountIn, appData) {
+  const res = await fetch(`${COW.api}/quote`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sellToken: BASE.usdc, buyToken: BASE.eurc, from: owner, receiver, kind: 'sell', sellAmountBeforeFee: amountIn.toString(), signingScheme: 'eip712', onchainOrder: false, appData, partiallyFillable: false }),
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`CoW: ${j?.description ?? j?.errorType ?? `HTTP ${res.status}`}`);
+  return j;
+}
+
+// Whether `owner`'s ETH on Base covers the Aerodrome swap three times over at today's gas price. If not, CoW does it gaslessly.
+export async function baseGasShort(base, owner) {
+  const [eth, price] = await Promise.all([base.balance(owner), base.rpc('eth_gasPrice').then(BigInt)]);
+  return eth < SWAP_GAS * price * 3n;
+}
+
+// The app data of a gasless CoW order: a pre-hook that runs the taker's USDC permit for CoW's vault relayer. Hook schema 0.2.0,
+// app data 1.6.0 (cowprotocol/app-data). The text is hashed as it is, so it is built the same way every time.
+export const cowAppData = (permitCall) => JSON.stringify({ appCode: 'liq2any', metadata: { hooks: { pre: [{ callData: permitCall, gasLimit: '80000', target: BASE.usdc }], version: '0.2.0' } }, version: '1.6.0' });
+// For quoting, before the permit is signed: a hook of the same shape and gas, with a stand-in call.
+const QUOTE_APP_DATA = cowAppData(`0xd505accf${'00'.repeat(224)}`);
+
+// The whole EURC route for `amount` USDT0: Uniswap, CCTP and the Base swap. `owner` is the taker's wallet, which swaps and receives
+// the USDC on Base; the EURC goes to `recipient`.
+export async function quoteEurc(amount, recipient, owner, deps) {
+  if (!owner) throw new Error('Connect your Polygon wallet to quote EURC: the same wallet swaps on Base');
+  const usdc = await quoteUniswap(deps.polygon, deps.W, amount);
+  const fee = await cctpMaxFee(usdc);
+  if (usdc <= fee + 1000000n) throw new Error('Too little for EURC: at least about 1.10 USDT0');
+  const onBase = usdc - fee;
+  const gasless = await baseGasShort(deps.base, owner);
+  const out = gasless ? BigInt((await quoteCow(owner, recipient, onBase, QUOTE_APP_DATA)).quote.buyAmount) : (await quoteAero(deps.base, deps.W, onBase)).out;
+  return { route: 'eurc', out, decimals: 6, feeWei: 0n, secs: gasless ? 120 : 90, usdc, cctpFee: fee, onBase, gasless };
+}
+
+ROUTE_NAMES.eurc = 'Uniswap, Circle\'s CCTP to Base, then a swap there';
+TRUST.eurc = 'Without custody: your Polygon wallet swaps USDT0 for USDC on Uniswap, then burns it with Circle\'s CCTP, and Circle mints it to the same wallet on Base, keeping a fee. Then that wallet swaps it for EURC, with at most 0.5% slippage: on Aerodrome if it has ETH for gas, or through a CoW Protocol order you sign, which solvers settle without your gas. Nobody holds your funds; CCTP trusts Circle\'s attestation. The maker isn\'t involved.';

@@ -527,6 +527,19 @@ a token contract as a Tron or Solana recipient (an internal error). Its trust mo
 (sol2tron `docs/assumptions.md` section 3): a quote is the operator's promise, not enforced on chain; unfilled deposits are refunded
 to `refundTo` after the deadline; flagged addresses are refused, and the terms allow holding funds.
 
+### 10.4 EURC on Base without custody (2026-11-28)
+
+| Item | Finding | Source |
+|---|---|---|
+| EURC | Base `0x60a3…db42`, Ethereum `0x1aBa…C33c`, Avalanche `0xC891…2ACD`, as Circle lists them; symbol `EURC` on Base | [Circle](https://developers.circle.com/stablecoins/eurc-contract-addresses); `symbol()` |
+| USDT0 to USDC on Polygon | Uniswap v3's 0.01% pool `0x3108…81B7`, about 360,000 USDC and 132,000 USDT0; 1,000 in gives 999.25 out. Factory `0x1F98…F984`, QuoterV2 `0x61fF…B21e`, SwapRouter02 `0x68b3…Fc45`, each with code | `getPool`, `quoteExactInputSingle` |
+| CCTP V2 on Polygon | TokenMessengerV2 `0x28b5…cf5d`; its transmitter `0x81D4…4B64` reports domain 7. Polygon to Base: protocol fee 0, forwarding fee 0.0529–0.0555 USDC | `localDomain()`; `iris-api.circle.com/v2/burn/USDC/fees/7/6?forward=true` |
+| The Polygon side, run | On an `anvil` fork: approve, swap 100 USDT0 for 99.93 USDC, approve, and `depositForBurnWithHook` to domain 6 with the forwarding hook; `DepositForBurn` names the wallet and the fee cap | the page's WASM calls, sent with `cast` |
+| Aerodrome Slipstream on Base | Router `0xBE6D…18a5`, quoter `0x254c…15b0`; 100 USDC gives 91.50 EURC (tick spacing 1) or 91.45 (50). Gas 0.006 gwei | `quoteExactInputSingle` |
+| CoW Protocol on Base | Settlement `0x9008…ab41`, vault relayer `0xC92E…0110`; its domain separator is "Gnosis Protocol" v2 on chain 8453. 100 USDC quotes 91.53 EURC, with a 0.004 USDC fee, or 0.005 with a permit pre-hook. A signed order's `feeAmount` must be 0 (its OpenAPI spec). App data 1.6.0, hooks 0.2.0 (cowprotocol/app-data); the page's keccak of the app data matches CoW's | `vaultRelayer()`, `domainSeparator()`, `/api/v1/quote` |
+| USDC's permit on Base | EIP-2612, domain "USD Coin" version 2, matching its `DOMAIN_SEPARATOR()` | `name()`, `version()` |
+| A signed CoW order accepted end to end | **UNVERIFIED**: posting one was not tried here. The user tests it by hand | — |
+
 ## UNVERIFIED
 
 Updated after the verification pass of 2026-11-22. Settled since the first draft: the Safe owners' kind, permit signing with

@@ -1427,13 +1427,13 @@ async function pinnedFiles() {
   step('the published page runs as stamped, and refuses a changed script or WebAssembly');
 }
 
-// On mainnet, the menu's sol2base and eth2base links open in this tab, except while a swap is unfinished, when they open a new one
+// On mainnet, the menu's link to BTC Swaps opens in this tab, except while a swap is unfinished, when they open a new one
 // so this tab keeps the swap going.
 async function sisterLinks() {
   for (const state of [null, 'fund', 'done']) {
     const page = await newPage({ width: 1200, height: 1000 }, async (p) => {
       await mainnetConfig(p);
-      await p.context().route('https://swapmarket.github.io/sol2base/', (r) => r.fulfill({ body: '<title>sol2base</title>', contentType: 'text/html' }));
+      await p.context().route('https://swapmarket.github.io/', (r) => r.fulfill({ body: '<title>BTC Swaps</title>', contentType: 'text/html' }));
       await p.addInitScript((swaps) => {
         if (!sessionStorage.getItem('seen')) {
           sessionStorage.setItem('seen', '1');
@@ -1444,17 +1444,17 @@ async function sisterLinks() {
     });
     await page.locator('html[data-network="mainnet"]').waitFor({ state: 'attached', timeout: 30000 });
     const opened = page.context().waitForEvent('page', { timeout: 5000 }).catch(() => null);
-    await page.locator('a.tab', { hasText: 'sol2base' }).click();
+    await page.locator('a.tab', { hasText: 'Bitcoin' }).click();
     const other = await opened;
     const unfinished = state === 'fund';
-    if (unfinished && (!other || await page.title() !== 'liq2any')) throw new Error('with a swap unfinished, sol2base did not open in a new tab');
+    if (unfinished && (!other || await page.title() !== 'liq2any')) throw new Error('with a swap unfinished, BTC Swaps did not open in a new tab');
     if (!unfinished) {
-      await page.waitForURL('https://swapmarket.github.io/sol2base/', { timeout: 10000 });
-      if (other) throw new Error(`with ${state ?? 'no'} swap, sol2base opened a new tab too`);
+      await page.waitForURL('https://swapmarket.github.io/', { timeout: 10000 });
+      if (other) throw new Error(`with ${state ?? 'no'} swap, BTC Swaps opened a new tab too`);
     }
     await page.context().close();
   }
-  step('sol2base opens in this tab, or in a new one while a swap is unfinished');
+  step('BTC Swaps opens in this tab, or in a new one while a swap is unfinished');
 }
 
 // Framed by another site, the page runs nothing and only offers itself in its own tab, so an overlay can't steer clicks on it.
@@ -1516,7 +1516,7 @@ async function networkSwitch() {
   await real.locator('html[data-network="mainnet"]').waitFor({ state: 'attached', timeout: 30000 });
   await real.locator('#banner:not([hidden])', { hasText: 'set to mainnet, and an endpoint is on another network' }).waitFor({ timeout: 30000 });
   if (await real.locator('.tab[data-tab="faucet"]').isVisible()) throw new Error('the faucet shows on mainnet');
-  for (const name of ['', 'liq2sol/', 'sol2base/', 'eth2base/']) {
+  for (const name of ['']) {
     const link = real.locator(`a.tab[href="https://swapmarket.github.io/${name}"]`);
     if (!(await link.isVisible()) || (await link.getAttribute('target')) !== '_blank') throw new Error(`no link to swapmarket.github.io/${name} on mainnet`);
   }

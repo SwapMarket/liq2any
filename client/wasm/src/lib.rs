@@ -910,3 +910,158 @@ pub fn build_oft_send_call(dst_eid: u32, to: &str, amount_units: &str, native_fe
     out.extend(one_hop_send_param(dst_eid, &bridge_recipient(to)?, amount(amount_units)?));
     Ok(data(&out))
 }
+
+// ---- EURC on Base: USDC swapped on Aerodrome Slipstream, as sol2base and eth2base do (design section 6.7) ----
+// Both calls take a tuple of static fields, encoded in place. A tick spacing is a small positive int24, so it encodes as a uint.
+
+/// `quoteExactInputSingle((tokenIn, tokenOut, amountIn, tickSpacing, 0))` on Aerodrome's QuoterV2, read with `eth_call`.
+#[wasm_bindgen]
+pub fn build_aero_quote_call(token_in: &str, token_out: &str, amount_units: &str, tick_spacing: u32) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    Ok(data(&calldata(
+        "quoteExactInputSingle((address,address,uint256,int24,uint160))",
+        &[
+            Word::Address(evm(token_in)?),
+            Word::Address(evm(token_out)?),
+            Word::Uint(amount(amount_units)?),
+            Word::Uint(u128::from(tick_spacing)),
+            Word::Uint(0),
+        ],
+    )))
+}
+
+/// `exactInputSingle((tokenIn, tokenOut, tickSpacing, recipient, deadline, amountIn, amountOutMinimum, 0))` on Aerodrome's router.
+#[wasm_bindgen]
+pub fn build_aero_swap_call(
+    token_in: &str,
+    token_out: &str,
+    tick_spacing: u32,
+    recipient: &str,
+    deadline: u64,
+    amount_in: &str,
+    min_out: &str,
+) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    let recipient = evm(recipient)?;
+    if recipient == EvmAddress::ZERO {
+        return Err("the zero address".into());
+    }
+    Ok(data(&calldata(
+        "exactInputSingle((address,address,int24,address,uint256,uint256,uint256,uint160))",
+        &[
+            Word::Address(evm(token_in)?),
+            Word::Address(evm(token_out)?),
+            Word::Uint(u128::from(tick_spacing)),
+            Word::Address(recipient),
+            Word::Uint(u128::from(deadline)),
+            Word::Uint(amount(amount_in)?),
+            Word::Uint(amount(min_out)?),
+            Word::Uint(0),
+        ],
+    )))
+}
+
+// ---- EURC without custody (design section 6.7): USDT0 to USDC on Uniswap v3 on Polygon, Circle's CCTP V2 to Base with its
+// forwarding hook, as eth2base and sol2base do, then a swap on Base. Polygon: SwapRouter02 and QuoterV2; their structs have no
+// deadline. Each call is checked against cast.
+
+/// `quoteExactInputSingle((tokenIn, tokenOut, amountIn, fee, 0))` on Uniswap's QuoterV2.
+#[wasm_bindgen]
+pub fn build_uni_quote_call(token_in: &str, token_out: &str, amount_units: &str, fee: u32) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    Ok(data(&calldata(
+        "quoteExactInputSingle((address,address,uint256,uint24,uint160))",
+        &[Word::Address(evm(token_in)?), Word::Address(evm(token_out)?), Word::Uint(amount(amount_units)?), Word::Uint(u128::from(fee)), Word::Uint(0)],
+    )))
+}
+
+/// `exactInputSingle((tokenIn, tokenOut, fee, recipient, amountIn, amountOutMinimum, 0))` on SwapRouter02.
+#[wasm_bindgen]
+pub fn build_uni_swap_call(token_in: &str, token_out: &str, fee: u32, recipient: &str, amount_in: &str, min_out: &str) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    Ok(data(&calldata(
+        "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
+        &[
+            Word::Address(evm(token_in)?),
+            Word::Address(evm(token_out)?),
+            Word::Uint(u128::from(fee)),
+            Word::Address(evm(recipient)?),
+            Word::Uint(amount(amount_in)?),
+            Word::Uint(amount(min_out)?),
+            Word::Uint(0),
+        ],
+    )))
+}
+
+/// `depositForBurnWithHook(amount, destinationDomain, mintRecipient, burnToken, 0, maxFee, minFinalityThreshold, hookData)` on
+/// TokenMessengerV2. The hook is Circle's forwarding service's: 32 bytes, "cctp-forward", version 0, nothing more (eth2base).
+#[wasm_bindgen]
+pub fn build_cctp_burn_call(
+    amount_units: &str,
+    destination_domain: u32,
+    mint_recipient: &str,
+    burn_token: &str,
+    max_fee: &str,
+    min_finality: u32,
+) -> Result<String, String> {
+    let recipient = evm(mint_recipient)?;
+    if recipient == EvmAddress::ZERO {
+        return Err("the zero address".into());
+    }
+    let mut hook = [0u8; 32];
+    hook[..12].copy_from_slice(b"cctp-forward");
+    let mut out = liq2any_chain::evm::selector(
+        "depositForBurnWithHook(uint256,uint32,bytes32,address,bytes32,uint256,uint32,bytes)",
+    )
+    .to_vec();
+    for w in [
+        abi_word(amount(amount_units)?),
+        abi_word(u128::from(destination_domain)),
+        address_word(&recipient),
+        address_word(&evm(burn_token)?),
+        [0u8; 32],
+        abi_word(amount(max_fee)?),
+        abi_word(u128::from(min_finality)),
+        abi_word(8 * 32),
+        abi_word(32),
+        hook,
+    ] {
+        out.extend_from_slice(&w);
+    }
+    Ok(data(&out))
+}
+
+/// `permit(owner, spender, value, deadline, v, r, s)` from a 65-byte signature (r, s, v), for CoW Protocol to run before its
+/// settlement, so the swap needs no approval transaction and no gas from the taker.
+#[wasm_bindgen]
+pub fn build_permit_call(owner: &str, spender: &str, value: &str, deadline: u64, signature: &str) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, from_hex, Word};
+    let sig = from_hex(signature.trim())?;
+    if sig.len() != 65 {
+        return Err("a signature is 65 bytes".into());
+    }
+    let v = match sig[64] {
+        0 | 1 => sig[64] + 27,
+        x => x,
+    };
+    let (r, s): ([u8; 32], [u8; 32]) = (sig[..32].try_into().expect("32"), sig[32..64].try_into().expect("32"));
+    Ok(data(&calldata(
+        "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+        &[
+            Word::Address(evm(owner)?),
+            Word::Address(evm(spender)?),
+            Word::Uint(amount(value)?),
+            Word::Uint(u128::from(deadline)),
+            Word::Uint(u128::from(v)),
+            Word::Bytes32(r),
+            Word::Bytes32(s),
+        ],
+    )))
+}
+
+/// keccak-256 of a text's UTF-8 bytes, as 0x-hex: the hash CoW Protocol's order signs for its app data, computed here rather than
+/// taken from CoW's quote.
+#[wasm_bindgen]
+pub fn keccak_text(text: &str) -> String {
+    data(&liq2any_chain::evm::keccak256(text.as_bytes()))
+}

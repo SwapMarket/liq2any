@@ -19,18 +19,20 @@ export function extensionWallets() {
   return list;
 }
 
-const hexChain = () => `0x${NETWORK.chainId.toString(16)}`;
+// The page's own chain, Polygon. A call can name another, such as Base for the EURC swap: { chainId, chainParams, walletConnectChain }.
+const HOME = () => ({ chainId: NETWORK.chainId, chainParams: NETWORK.chainParams, walletConnectChain: NETWORK.walletConnectChain });
+const hexChain = (chain) => `0x${chain.chainId.toString(16)}`;
 
-// Asks the wallet to use this page's chain, adding it if the wallet doesn't know it (EIP-3085, EIP-3326).
-async function onChain(provider) {
-  if ((await provider.request({ method: 'eth_chainId' })) === hexChain()) return;
+// Asks the wallet to use `chain`, adding it if the wallet doesn't know it (EIP-3085, EIP-3326).
+async function onChain(provider, chain = HOME()) {
+  if ((await provider.request({ method: 'eth_chainId' })) === hexChain(chain)) return;
   try {
-    await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: hexChain() }] });
+    await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: hexChain(chain) }] });
   } catch (e) {
     if (e?.code !== 4902 && !/unrecognized|not added|unknown chain/i.test(e?.message ?? '')) throw e;
-    await provider.request({ method: 'wallet_addEthereumChain', params: [NETWORK.chainParams] });
+    await provider.request({ method: 'wallet_addEthereumChain', params: [chain.chainParams] });
   }
-  if ((await provider.request({ method: 'eth_chainId' })) !== hexChain()) throw new Error(`Switch the wallet to ${NETWORK.chainParams.chainName}.`);
+  if ((await provider.request({ method: 'eth_chainId' })) !== hexChain(chain)) throw new Error(`Switch the wallet to ${chain.chainParams.chainName}.`);
 }
 
 // A wallet the page can use: its name, its address, and `send`, which returns the transaction's hash.
@@ -38,9 +40,14 @@ function wrap(name, address, provider) {
   return {
     name,
     address,
-    send: async ({ to, data, value = '0x0' }) => {
-      await onChain(provider);
-      return provider.request({ method: 'eth_sendTransaction', params: [{ from: address, to, data, value }] });
+    send: async ({ to, data, value = '0x0', chain = HOME() }) => {
+      await onChain(provider, chain);
+      return provider.request({ method: 'eth_sendTransaction', params: [{ from: address, to, data, value }] }, chain);
+    },
+    // An EIP-712 signature, on `chain`: wallets check the typed data's chain id against the one they are on.
+    signTypedData: async (typed, chain = HOME()) => {
+      await onChain(provider, chain);
+      return provider.request({ method: 'eth_signTypedData_v4', params: [address, JSON.stringify(typed)] }, chain);
     },
   };
 }
@@ -75,7 +82,9 @@ function walletConnectClient(projectId) {
   return clients.get(projectId);
 }
 
-const METHODS = ['eth_sendTransaction', 'wallet_switchEthereumChain', 'wallet_addEthereumChain'];
+const METHODS = ['eth_sendTransaction', 'eth_signTypedData_v4', 'wallet_switchEthereumChain', 'wallet_addEthereumChain'];
+// Other chains a call may go to, asked for as optional, so a wallet that doesn't have them still connects. Base: the EURC swap.
+const EXTRA_CHAINS = ['eip155:8453'];
 
 function walletConnectWallet(client, session) {
   const chain = NETWORK.walletConnectChain;
@@ -83,10 +92,21 @@ function walletConnectWallet(client, session) {
   // Since 2.2x WalletConnect asks for every namespace as optional, so a wallet can approve without sharing an account on this chain.
   if (!account) throw new Error(`${session.peer?.metadata?.name ?? 'The wallet'} connected without sharing an account on ${NETWORK.chainParams.chainName}.`);
   const address = account.split(':')[2];
+  // A session talks to one chain per request, named in it, so there is nothing to switch: the call's own chain is used.
+  let current = chain;
   const provider = {
-    request: ({ method, params }) => {
-      if (method === 'eth_chainId') return Promise.resolve(`0x${NETWORK.chainId.toString(16)}`);
-      return client.request({ topic: session.topic, chainId: chain, request: { method, params } });
+    request: ({ method, params }, to) => {
+      if (method === 'wallet_switchEthereumChain' || method === 'wallet_addEthereumChain') {
+        const want = params[0].chainId;
+        const caip = `eip155:${Number(want)}`;
+        if (!session.namespaces.eip155?.accounts?.some((a) => a.startsWith(`${caip}:`))) {
+          return Promise.reject(new Error(`${session.peer?.metadata?.name ?? 'The wallet'} didn't share an account on chain ${Number(want)}. Connect it again, allowing that chain.`));
+        }
+        current = caip;
+        return Promise.resolve(null);
+      }
+      if (method === 'eth_chainId') return Promise.resolve(`0x${Number(current.split(':')[1]).toString(16)}`);
+      return client.request({ topic: session.topic, chainId: to?.walletConnectChain ?? current, request: { method, params } });
     },
   };
   return wrap(session.peer.metadata.name, address, provider);
@@ -95,7 +115,7 @@ function walletConnectWallet(client, session) {
 export async function connectWalletConnect(projectId, showUri) {
   const client = await walletConnectClient(projectId);
   const { uri, approval } = await client.connect({
-    optionalNamespaces: { eip155: { chains: [NETWORK.walletConnectChain], methods: METHODS, events: ['chainChanged', 'accountsChanged'] } },
+    optionalNamespaces: { eip155: { chains: [NETWORK.walletConnectChain, ...(NETWORK.name === 'mainnet' ? EXTRA_CHAINS : [])], methods: METHODS, events: ['chainChanged', 'accountsChanged'] } },
   });
   if (uri) showUri(uri);
   const session = await approval().catch((e) => {

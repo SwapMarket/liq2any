@@ -512,14 +512,19 @@ nothing else.
 ### 6.7 Other chains and tokens (decisions P11–P14, 2026-11-28)
 
 The taker picks a token in each of the two fields, as a chip: Liquid USDt on one side, and on the other USDT0 on Polygon, USDT
-on any chain Tether issues on that a route reaches, USDT0 on its other chains, or USDC (assumptions section 10.2). EURC is left out
-until a route exists (P12).
+on any chain Tether issues on that a route reaches, USDT0 on its other chains, USDC, or EURC on Base (assumptions section 10.2).
+**Custodial routes are marked in red** wherever they appear: in the list, the form and the onward card (the user's decision,
+2026-11-28). NEAR Intents is the only custodial one.
 
 - **Out of Liquid** (L→X): the atomic swap to the taker's Polygon wallet, then one onward leg from that wallet:
   - USDT0's bridge: one hop to the USDT0 chains and Ethereum, two hops through the Legacy Mesh to Tron, Solana, TON and Celo
     (sections 6.3–6.4);
   - or NEAR Intents 1Click (P11): the wallet sends USDT0 to a one-time deposit address from a quote, and the token arrives on the
     target chain, or the deposit returns to the wallet after the deadline.
+- **EURC on Base, without custody** (P12): the taker's Polygon wallet swaps USDT0 for USDC on Uniswap v3's 0.01% pool, burns it with
+  Circle's CCTP V2 to the same wallet on Base, with Circle's forwarding service minting it there, then swaps it for EURC: on
+  Aerodrome Slipstream when the wallet has ETH for gas, or through a gasless CoW Protocol order when it hasn't, with a USDC permit
+  as the order's pre-hook. Up to four prompts on Polygon, then one or two on Base. From eth2base and sol2base.
 - **Into Liquid** (X→L, P13): a 1Click deposit address on the source chain, paid from any wallet there, delivering USDT0 to the
   taker's Polygon wallet; then the atomic swap. Where the source is a USDT0 chain the taker's EVM wallet is connected on, its
   bridge can send instead.
@@ -645,7 +650,9 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 
 ### P12. EURC
 
-Left out until a route exists (accepted). No route reaches it from USDT0 today.
+At first left out, since no ready route reached it. Then built **without custody** (the user's decisions, 2026-11-28): Uniswap,
+CCTP and a swap on Base, as eth2base and sol2base do, with a gasless CoW order when the Base wallet has no ETH. NEAR Intents still
+doesn't list EURC, and LI.FI, which does, was not chosen.
 
 ### P13. Coming back to Liquid
 
