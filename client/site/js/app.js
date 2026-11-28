@@ -712,7 +712,9 @@ function updateForm() {
   const filled = hasAmount && plan.fills.length > 0;
   const needsAddress = ui.direction === 'P2L';
   const toProblem = needsAddress && ui.to.trim() ? W.address_problem(ui.to) : '';
-  const recipient = ui.recipient.trim();
+  // On an EVM chain the connected wallet has the same address, so it is where the leg pays unless another is entered.
+  const ownDefault = onwards && t.format === 'evm' && wallet ? wallet.address : '';
+  const recipient = ui.recipient.trim() || ownDefault;
   const recipientProblem = onwards && recipient ? R.addressProblem(t, recipient, W.polygon_address_problem) : '';
   if (onwards && filled && recipient && !recipientProblem) quoteLegSoon(t, plan.receive, recipient);
   const legKey = `${t.id}|${plan.receive}|${recipient}`;
@@ -732,9 +734,9 @@ function updateForm() {
   if (form.receive.value !== received) form.receive.value = received;
   slot(form.fromCoin, from, () => coinPill(from));
   slot(form.toCoin, `${to}|${onward.ready && ui.direction === 'L2P'}`, () => (onward.ready && ui.direction === 'L2P' ? targetButton(t) : coinPill(to)));
-  recipientInput.placeholder = onwards ? R.addressHint(t) : '';
-  slot(form.address, `${needsAddress}|${onwards && t.id}`, () => (needsAddress ? h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput)
-    : onwards && h('label', { class: 'field' }, h('span', {}, `Your ${t.token} address on ${t.name}`), recipientInput)));
+  recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
+  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}`, () => (needsAddress ? h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput)
+    : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput)));
   // The main button connects, so the form only needs this once there is a wallet to show.
   slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
@@ -833,7 +835,7 @@ async function startQuote() {
     const refused = settled.filter((r) => r.status === 'rejected');
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
-    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() };
+    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : '') };
     ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner: wallet.address, wanted: send, onward: onwardPlan };
     render();
   } catch (e) {
