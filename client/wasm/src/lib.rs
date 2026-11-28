@@ -839,3 +839,74 @@ pub fn build_faucet_call(amount_units: &str) -> Result<String, String> {
     use liq2any_chain::evm::{calldata, Word};
     Ok(data(&calldata("faucet(uint256)", &[Word::Uint(amount(amount_units)?)])))
 }
+
+// ---- USDT0's bridge, from Polygon mainnet (docs/design.md section 6.3) ----
+//
+// The Polygon OFT's `quoteSend` and `send`, for one hop to another USDT0 chain: `SendParam` with the recipient as bytes32, no
+// minimum below the amount (the OFT takes no fee, docs/assumptions.md section 1.4), and empty extraOptions, composeMsg and oftCmd,
+// so the OFT's enforced options apply. The tuple is dynamic, so its three empty `bytes` follow its seven head words.
+
+const QUOTE_SEND: &str = "quoteSend((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),bool)";
+const OFT_SEND: &str = "send((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)";
+
+fn abi_word(value: u128) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[16..].copy_from_slice(&value.to_be_bytes());
+    w
+}
+
+fn address_word(a: &EvmAddress) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(&a.0);
+    w
+}
+
+fn one_hop_send_param(dst_eid: u32, to: &EvmAddress, amount: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 * 32);
+    for w in [
+        abi_word(u128::from(dst_eid)),
+        address_word(to),
+        abi_word(amount),
+        abi_word(amount),
+        abi_word(7 * 32),
+        abi_word(8 * 32),
+        abi_word(9 * 32),
+        abi_word(0),
+        abi_word(0),
+        abi_word(0),
+    ] {
+        out.extend_from_slice(&w);
+    }
+    out
+}
+
+fn bridge_recipient(to: &str) -> Res<EvmAddress> {
+    let to = evm(to)?;
+    if to == EvmAddress::ZERO {
+        return Err("the zero address".into());
+    }
+    Ok(to)
+}
+
+/// `quoteSend(sendParam, false)`: what the LayerZero fee is, in POL, for sending `amount_units` to `to` on chain `dst_eid`.
+#[wasm_bindgen]
+pub fn build_oft_quote_call(dst_eid: u32, to: &str, amount_units: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(QUOTE_SEND).to_vec();
+    out.extend_from_slice(&abi_word(2 * 32));
+    out.extend_from_slice(&abi_word(0));
+    out.extend(one_hop_send_param(dst_eid, &bridge_recipient(to)?, amount(amount_units)?));
+    Ok(data(&out))
+}
+
+/// `send(sendParam, (nativeFee, 0), refund)`, sent with `nativeFee` as its value. Any of the fee LayerZero doesn't use goes back
+/// to `refund`, the sender.
+#[wasm_bindgen]
+pub fn build_oft_send_call(dst_eid: u32, to: &str, amount_units: &str, native_fee_wei: &str, refund: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(OFT_SEND).to_vec();
+    out.extend_from_slice(&abi_word(4 * 32));
+    out.extend_from_slice(&abi_word(amount(native_fee_wei)?));
+    out.extend_from_slice(&abi_word(0));
+    out.extend_from_slice(&address_word(&evm(refund)?));
+    out.extend(one_hop_send_param(dst_eid, &bridge_recipient(to)?, amount(amount_units)?));
+    Ok(data(&out))
+}

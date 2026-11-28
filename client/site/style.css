@@ -47,6 +47,20 @@ main { max-width: 960px; margin: 0 auto; padding: 14px 16px 16px; }
 .row { position: relative; border: 1px dashed var(--dim); border-radius: 12px; background: var(--deep); padding: 10px; margin-top: 8px; display: flex; align-items: center; gap: 10px; }
 .row.to { border-color: rgb(232 203 43 / 60%); }
 .pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--edge); border-radius: 999px; padding: 6px 14px 6px 8px; color: var(--text); font-weight: 600; white-space: nowrap; font-size: .92rem; }
+/* The token on the other side, chosen from a list on mainnet. */
+.pill.pick { background: var(--deep); cursor: pointer; font: inherit; font-weight: 600; font-size: .92rem; max-width: 62%; overflow: hidden; text-overflow: ellipsis; }
+.pill.pick:hover { border-color: var(--primary); }
+.pill .chevron { color: var(--muted); font-size: .8em; margin-left: -2px; }
+dialog.picker { max-height: min(640px, calc(100vh - 48px)); overflow-y: auto; }
+dialog.picker h4 { margin: 14px 0 6px; font-size: .82rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.pick-list { display: grid; gap: 4px; }
+.pick-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 10px; background: var(--deep); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.pick-item:hover:not(:disabled), .pick-item.on { border-color: var(--primary); }
+.pick-item:disabled { opacity: .45; cursor: not-allowed; }
+.pick-item small { color: var(--muted); font-size: .78rem; }
+.card.onward .onward-to { overflow-wrap: anywhere; }
+.card.onward .onward-trust { font-size: .88rem; }
+label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 /* The chain's icon: client/site/liquid.svg or polygon.svg. */
 .coin { width: 26px; height: 26px; display: block; flex: none; }
 .amount { flex: 1; min-width: 0; text-align: right; background: none; border: 0; outline: 0; color: var(--text); font: inherit; font-size: 1.7rem; padding: 0; }

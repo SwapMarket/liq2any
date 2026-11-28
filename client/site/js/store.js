@@ -47,3 +47,12 @@ export function withSwap(id, fn) {
 
 export const loadSettings = () => read(SETTINGS, {});
 export const saveSettings = (settings) => write(SETTINGS, settings);
+
+// Onward legs, by order: what was sent where, and how far it got. No secrets: the funds are in the taker's own wallet until sent.
+const ONWARD = storageKey('liq2any.onward');
+export const loadOnward = (order) => read(ONWARD, {})[order] ?? null;
+export function saveOnward(order, leg) {
+  const all = read(ONWARD, {});
+  all[order] = leg;
+  write(ONWARD, all);
+}
