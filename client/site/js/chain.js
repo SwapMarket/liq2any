@@ -69,17 +69,34 @@ const quantity = (hex) => BigInt(hex ?? '0x0');
 
 // One Polygon JSON-RPC endpoint. Decisions are made at `finalized`, and a claim waits for two endpoints to agree.
 export class Polygon {
-  constructor(url) {
-    this.url = url;
+  // `urls`: this reader's endpoint first, then fallbacks for when it can't be reached at all, such as a name a DNS filter blocks.
+  // `avoid`: the endpoint another reader is using, never used here, so two readers that must agree stay independent.
+  constructor(urls, avoid = () => null) {
+    this.urls = [urls].flat().filter(Boolean);
+    this.url = this.urls[0];
+    this.avoid = avoid;
   }
 
   async rpc(method, params = []) {
     const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
-    const text = await http(this.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
-    const reply = JSON.parse(text);
-    // An RPC's message can repeat the URL, which may hold the user's key.
-    if (reply.error) throw new Error(`Polygon RPC: ${reply.error.message}`.split('?')[0]);
-    return reply.result;
+    const tried = [];
+    for (const url of [this.url, ...this.urls.filter((u) => u !== this.url)]) {
+      if (url === this.avoid()) continue;
+      let text;
+      try {
+        text = await http(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      } catch (e) {
+        // Unreachable, or refusing: the next endpoint. An answer, even an error, is never retried elsewhere.
+        tried.push(e.message);
+        continue;
+      }
+      this.url = url;
+      const reply = JSON.parse(text);
+      // An RPC's message can repeat the URL, which may hold the user's key.
+      if (reply.error) throw new Error(`Polygon RPC: ${reply.error.message}`.split('?')[0]);
+      return reply.result;
+    }
+    throw new Error(`No Polygon endpoint answered: ${tried[0] ?? 'none to try'}`.split('?')[0]);
   }
 
   chainId = async () => Number(quantity(await this.rpc('eth_chainId')));

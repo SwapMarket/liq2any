@@ -90,6 +90,9 @@ test('mainnet pins the real ids and the deployed escrow, has no test tools, and 
   }
   assert.ok(mainnet.esplora.every((url) => !/testnet/.test(url)));
   assert.ok(mainnet.polygon.every((url) => !/amoy/.test(url)) && !/amoy/.test(mainnet.polygonExplorer('tx', 'x')));
+  assert.ok(mainnet.polygonFallbacks.length && mainnet.polygonFallbacks.every((url) => !/amoy|80002/.test(url)), 'mainnet falls back to mainnet only');
+  assert.ok(testnet.polygonFallbacks.every((url) => /80002|amoy/.test(url)), 'and a test network to its own chain only');
+  assert.ok(mainnet.polygonFallbacks.every((url) => !mainnet.polygon.includes(url)), 'fallbacks are other providers');
   assert.notDeepEqual(mainnet.chainParams, testnet.chainParams);
 });
 

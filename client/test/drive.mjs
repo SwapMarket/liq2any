@@ -122,6 +122,8 @@ const config = {
   esplora: [`http://127.0.0.1:${shim.port}/a`, `http://127.0.0.1:${shim.port}/b`], relays: [env.RELAY_URL],
   // One endpoint, so the claim's consent box shows. Settings adds the second, which the claim then waits on.
   polygon: [RPC],
+  // Only the local chain: a fallback would reach a real network.
+  polygonFallbacks: [],
   chainId: CHAIN_ID,
   chainParams: { chainId: `0x${CHAIN_ID.toString(16)}`, chainName: 'Anvil', nativeCurrency: { name: 'POL', symbol: 'POL', decimals: 18 }, rpcUrls: [RPC], blockExplorerUrls: ['https://example.invalid'] },
   walletConnectChain: `eip155:${CHAIN_ID}`,

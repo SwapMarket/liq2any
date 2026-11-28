@@ -14,6 +14,8 @@ const TESTNET = {
   explorer: 'https://blockstream.info/liquidtestnet',
   // Two independent endpoints, both with open CORS headers (docs/design.md section 6.6). A claim waits until both agree.
   polygon: ['https://polygon-amoy-bor-rpc.publicnode.com', 'https://polygon-amoy.drpc.org'],
+  // When those can't be reached. Checked 2026-11-28: resolves through Quad9, allows a page's calls, chain 80002.
+  polygonFallbacks: ['https://80002.rpc.thirdweb.com'],
   polygonExplorer: (kind, id) => `https://amoy.polygonscan.com/${kind}/${id}`,
   chainId: 80002,
   // What a wallet is asked to add, if it doesn't know the chain.
@@ -79,6 +81,9 @@ const MAINNET = {
   esplora: ['https://blockstream.info/liquid/api', 'https://liquid.network/api'],
   explorer: 'https://blockstream.info/liquid',
   polygon: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
+  // When those can't be reached, as when a DNS filter blocks them (Quad9's does both, 2026-11-28). Each was checked to resolve
+  // through Quad9, allow a page's calls, and serve finalized blocks, old blocks and eth_call.
+  polygonFallbacks: ['https://poly.api.pocket.network', 'https://137.rpc.thirdweb.com'],
   polygonExplorer: (kind, id) => `https://polygonscan.com/${kind}/${id}`,
   chainId: 137,
   chainParams: {

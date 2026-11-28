@@ -181,13 +181,17 @@ function fail(e) {
 // ---- Connections ----
 function endpoints() {
   esplora = (settings.esplora ?? NETWORK.esplora).filter(Boolean).map((u) => new Esplora(u));
-  polygon = new Polygon(settings.polygon || NETWORK.polygon[0]);
+  polygon = new Polygon([settings.polygon || NETWORK.polygon[0], ...(NETWORK.polygonFallbacks ?? [])]);
 }
 
-// The second Polygon source, which a claim waits on to agree. An empty setting means none.
+// The second Polygon source, which a claim waits on to agree. An empty setting means none. Its fallbacks are the same, in the
+// other order, and it never uses the endpoint the first is on, so the two stay independent.
+let second = null;
 function secondPolygon() {
   const url = settings.polygon2 ?? NETWORK.polygon[1];
-  return url ? new Polygon(url) : null;
+  if (!url) return null;
+  if (second?.urls[0] !== url) second = new Polygon([url, ...[...(NETWORK.polygonFallbacks ?? [])].reverse()], () => polygon.url);
+  return second;
 }
 
 function startRelays() {
