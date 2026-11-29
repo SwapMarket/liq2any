@@ -366,7 +366,8 @@ export class Engine {
       // Gas rose since the maker's lock. A connected wallet sends the claim itself; without one, the card asks for a little POL at the
       // claim address, from anywhere, and the claim goes as soon as it arrives (tickL2P).
       const total = (gas * gasPrice * 5n) / 4n;
-      const status = this.getWallet() ? 'Gas has risen past the POL the maker sent, so the claim needs your wallet: press Claim.' : '';
+      // The card says this steadily (claim-by-wallet, claim-shortfall), so no status line flickers with each try.
+      const status = '';
       // What the card shows: what the claim needs at today's price, what the key holds, and when this was last tried.
       const need = gas * gasPrice;
       this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString(), need: need.toString(), held: held.toString(), gas_price: gasPrice.toString(), at: now() }, status });

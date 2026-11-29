@@ -2510,7 +2510,6 @@ function swapBody(s) {
             ...[walletView()].flat(),
           ] : [walletView()].flat()),
         claim,
-        s.status && h('p', { class: 'status' }, s.status),
       ];
     }
     case 'signing':
