@@ -296,7 +296,8 @@ export class Engine {
     // A claim pays a blocked address all the same, and the coins would be stuck there.
     if (await this.polygon.isBlocked(NETWORK.token, s.polygon_owner)) throw new Error('Tether has blocked the address this swap pays, so the secret stays hidden. You will be refunded on Liquid.');
     const data = W.build_claim_call(s.lock_id, W.revealed_value(s.secrets.lock_secret));
-    if (!wallet) return this.claimWithKey(s, data);
+    // The swap's own claim key sends it whenever there is one, wallet or not: no prompt to reject once the secret is out.
+    if (s.secrets.claim_key) return this.claimWithKey(s, data);
     const call = { from: wallet.address, to: NETWORK.escrow, data };
     await this.polygon.simulate(call);
     this.set(s, { status: `Waiting for ${wallet.name} to send the claim…` });
@@ -304,7 +305,7 @@ export class Engine {
     this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now() });
   }
 
-  // Without a wallet (docs/design.md section 3.2.1): the swap's own claim key sends the claim, paying gas from the maker's drop. The
+  // L→P (docs/design.md section 3.2.1): the swap's own claim key sends the claim, wallet or not, paying gas from the maker's drop. The
   // claim pays the lock's recipient whoever sends it. A resend replaces the last one at the same nonce, at a fee at least a quarter up.
   async claimWithKey(s, data) {
     const from = s.secrets.claim_address;

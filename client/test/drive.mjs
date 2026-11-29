@@ -540,7 +540,10 @@ async function l2p() {
   const claimed = await storedSwap(page);
   const gas = BigInt(await polygonRpc('eth_getBalance', [ownerAddress, 'latest']));
   if (!claimed.claim_hash || gas === 0n) throw new Error('no claim was sent, or the wallet has no POL left');
-  step('claimed on Polygon');
+  const claimTx = await polygonRpc('eth_getTransactionByHash', [claimed.claim_hash]);
+  if (!claimed.secrets.claim_address || claimTx.from.toLowerCase() !== claimed.secrets.claim_address.toLowerCase()) throw new Error(`the claim came from ${claimTx.from}, not the claim key`);
+  if (!claimed.claim_swept) throw new Error('what was left of the gas drop was not sent on to the wallet');
+  step('claimed on Polygon by the swap\'s claim key, with a wallet connected and no prompt, and the rest of the drop sent on to the wallet');
   const l2pSteps = await page.locator('.swap-card[data-state="done"] .steps li').allInnerTexts();
   const paid = l2pSteps.findIndex((t) => t.startsWith('Pay the swap address'));
   if (!l2pSteps[paid + 1]?.startsWith('Your payment confirms') || !l2pSteps[paid + 2]?.startsWith('The maker locks on Polygon')) throw new Error(`the steps were ${l2pSteps.join(' | ')}`);

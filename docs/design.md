@@ -735,6 +735,8 @@ Both quoted, the better payout picked, and the other shown (accepted), as sol2tr
 | B. The maker claims for the taker | No wallet and no gas drop, but it relies on the maker: a maker that takes the Liquid coin and never claims leaves the taker to claim with a wallet anyway. |
 | **C. A claim key per swap (accepted)** | No wallet and no reliance on the maker, with no change to the protocol or the escrow (§3.2.1). Costs: dust of POL on a throwaway key, no `release`, and onward legs still connect a wallet. |
 
-**With a wallet connected, the wallet claims, as before** (the user's decision, 2026-11-29). The claim key is used only when no wallet
-is connected, so wallet users have no throwaway key.
+**The claim key claims every L→P swap, wallet or not** (the user's decision, 2026-11-29, revising the first one, which kept the
+wallet's claim). Once the secret is out, no wallet prompt can be rejected, or stall with a phone wallet's session. The rest of the
+drop goes to the recipient, which is the wallet when one is connected, in time for an onward leg. Only when the drop is too small for
+the claim does a connected wallet claim, as before. The drop's size is the maker's, in `maker.json`.
 

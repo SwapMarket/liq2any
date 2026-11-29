@@ -1457,9 +1457,9 @@ async function startQuote() {
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
     const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : ''), route: ui.route ?? null };
-    // Without a wallet, L→P pays the address typed in, and each swap's claim key sends the claim.
+    // L→P pays the wallet, or without one the address typed in, and each swap's claim key sends the claim (design section 3.2.1).
     const owner = wallet?.address ?? ui.polygonTo.trim();
-    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner, claimKey: !wallet && direction === 'L2P', wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
+    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner, claimKey: direction === 'L2P', wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
     render();
   } catch (e) {
     clearQuote();
@@ -1502,16 +1502,16 @@ function quoteView() {
 async function acceptFill(f, q, order, tip) {
   const { n } = f;
   // The claim is sent from this wallet. Without POL from the maker, it needs its own.
-  if (q.claimKey) {
-    // The claim key has only the maker's drop to pay the claim with: about 130,000 gas, with room for the price to rise by half.
-    const drop = BigInt(f.quote.gas_drop);
-    const needed = 130000n * ((BigInt(await polygon.rpc('eth_gasPrice')) * 3n) / 2n);
-    if (drop < needed) throw new Error(`This maker sends ${drop === 0n ? 'no' : 'too little'} POL to pay for the claim, so this swap needs a wallet. Connect one, or choose another maker. Nothing was sent for that swap.`);
-  } else if (q.direction === 'L2P' && BigInt(f.quote.gas_drop) === 0n && await polygon.balance(q.owner) < NETWORK.minPolWei) {
+  // The claim key has only the maker's drop to pay the claim with: about 130,000 gas, with room for the price to rise by half. A drop
+  // too small for that leaves the claim to the wallet, and without one the swap can't go ahead.
+  const drop = BigInt(f.quote.gas_drop);
+  const keyed = q.claimKey && drop >= 130000n * ((BigInt(await polygon.rpc('eth_gasPrice')) * 3n) / 2n);
+  if (q.claimKey && !keyed && !wallet) throw new Error(`This maker sends ${drop === 0n ? 'no' : 'too little'} POL to pay for the claim, so this swap needs a wallet. Connect one, or choose another maker. Nothing was sent for that swap.`);
+  if (q.direction === 'L2P' && !keyed && drop === 0n && await polygon.balance(q.owner) < NETWORK.minPolWei) {
     throw new Error('This maker sends no POL for the claim, and this wallet has too little to pay for it, so nothing was sent for that swap.');
   }
   const secrets = JSON.parse(W.new_swap_secrets());
-  if (q.claimKey) Object.assign(secrets, JSON.parse(W.new_claim_key()));
+  if (keyed) Object.assign(secrets, JSON.parse(W.new_claim_key()));
   const answered = waitFor(n, (g) => g.body.type === 'rfq-terms', 30000, 'the final terms');
   const rumor = sendTo(n, 'rfq-accept', {
     quote_event: f.rumor, lock_point: secrets.lock_point, taker_key: secrets.taker_key, blinding_key: secrets.blinding_key, taker_polygon: q.owner,
@@ -2108,7 +2108,7 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
-        wallet || !s.secrets.claim_key ? walletView() : h('p', { class: 'note' }, `No wallet needed: this page sends the claim, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`),
+        s.secrets.claim_key ? h('p', { class: 'note' }, `No wallet prompt: this page sends the claim itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`) : walletView(),
         claim,
         s.status && h('p', { class: 'status' }, s.status),
       ];
