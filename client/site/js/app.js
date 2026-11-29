@@ -3524,7 +3524,7 @@ async function main() {
   setInterval(() => tickAll(), NETWORK.pollMs);
   // A claim the key can't pay yet is tried again every 5 seconds, between the checks above: the gas price moves, and the key claims as
   // soon as its POL covers it. Only the key: the page never asks a wallet by itself.
-  setInterval(() => {
+  const retryClaims = () => {
     for (const s of Object.values(loadSwaps())) {
       if (s.state !== 'ready_claim' || !s.claim_topup || s.claim_hash || !s.secrets.claim_key || ticking.has(s.id)) continue;
       ticking.add(s.id);
@@ -3532,7 +3532,10 @@ async function main() {
         .catch((e) => console.warn('claim retry', e.message))
         .finally(() => { ticking.delete(s.id); render(); });
     }
-  }, 5000);
+  };
+  // Once at once, so the shortfall shows as soon as the page is open, then every 5 seconds.
+  retryClaims();
+  setInterval(retryClaims, 5000);
   // The current step's timer, between redraws.
   setInterval(() => {
     for (const el of document.querySelectorAll('.step-time.live')) el.textContent = duration(now() - Number(el.dataset.since));
