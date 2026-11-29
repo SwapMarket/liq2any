@@ -46,7 +46,7 @@ esac
 (cd "$work/site" && sha256sum -c --quiet SHA256SUMS)
 
 python3 -I "$repo/scripts/nsite/files.py" "$work/site" > "$work/files.json"
-echo '{"kind": 35128, "d": "liq2any", "title": "liq2any", "description": "Swap USDt on Liquid with USDT, USDC and EURC on other chains: an atomic Liquid and Polygon core, the rest through bridges.", "source": "https://github.com/SwapMarket/liq2any"}' > "$work/site.json"
+echo '{"kind": 35128, "d": "liq2any", "title": "liq2any", "description": "Trustless, confidential atomic swaps between USDt on Liquid and stablecoins on other networks. No server, no custodian.", "source": "https://github.com/SwapMarket/liq2any"}' > "$work/site.json"
 cp "$repo/scripts/nsite/publish.html" "$work/"
 echo "open http://127.0.0.1:$port/publish.html in the browser with the key; Ctrl-C when done"
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work"
