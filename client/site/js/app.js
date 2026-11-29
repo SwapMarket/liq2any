@@ -445,7 +445,7 @@ function inboundCard(rec) {
       h('p', { class: 'note' }, `Now swap it to L-USDt, to ${short(rec.to)}. The swap is atomic: it completes or refunds by itself.`),
       h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     ],
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : 'Hide this. Paid deposits still arrive in your wallet'));
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : rec.state === 'waiting' && !rec.sent_hash ? 'Cancel. Not paid yet, so nothing to undo' : 'Hide this. Paid deposits still arrive in your wallet'));
 }
 
 // The deposit, sent by the connected wallet when it holds the token on that chain, with gas for the transfer, rather than by hand.
