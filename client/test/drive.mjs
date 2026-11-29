@@ -605,6 +605,8 @@ async function walletless() {
   await polygonRpc('anvil_setBalance', [swap.secrets.claim_address, '0x3e8']);
   if (await page.locator('.one-endpoint').count()) await page.locator('.one-endpoint').check();
   await page.locator('#claim-topup').waitFor({ timeout: 30000 });
+  const shortfall = await page.locator('#claim-shortfall').innerText();
+  if (!/claim key holds .* short\. This page tries again every 5 seconds/.test(shortfall)) throw new Error(`the shortfall reads ${shortfall}`);
   await page.locator('.swap-card').first().screenshot({ path: path.join(shots, 'claim-topup.png') });
   if (!(await page.locator('.claim-address').innerText()).toLowerCase().includes(swap.secrets.claim_address.toLowerCase().slice(2, 12))) throw new Error('the card does not show the claim address');
   if ((await storedSwap(page)).claim_hash) throw new Error('a claim was sent that the key could not pay for');

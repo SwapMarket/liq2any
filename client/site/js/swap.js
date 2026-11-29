@@ -274,8 +274,10 @@ export class Engine {
     // The claim key needs no prompt, so the claim goes by itself as soon as the lock checks out: at once, again if it hasn't been mined
     // in 90 s, or when POL asked for at the claim address has arrived. claimOnPolygon makes every check a press would.
     if (s.state === 'ready_claim' && s.secrets.claim_key) {
+      // Short of gas: tried again every 5 s (and by the page's own 5-second loop between checks), since the price moves both ways,
+      // and at once when POL arrives at the claim address.
       const due = s.claim_hash ? now() - (s.claim_sent_at ?? 0) >= 90
-        : !s.claim_topup || await this.polygon.balance(s.secrets.claim_address) >= BigInt(s.claim_topup.total);
+        : !s.claim_topup || now() - (s.claim_topup.at ?? 0) >= 5 || await this.polygon.balance(s.secrets.claim_address) >= BigInt(s.claim_topup.total);
       if (due) await this.claimOnPolygon(s, { auto: true }).catch((e) => this.set(s, { status: e.message }));
     }
     if (!['done', 'refund_wait', 'refund', 'refunding'].includes(s.state)) {
@@ -365,7 +367,9 @@ export class Engine {
       // claim address, from anywhere, and the claim goes as soon as it arrives (tickL2P).
       const total = (gas * gasPrice * 5n) / 4n;
       const status = this.getWallet() ? 'Gas has risen past the POL the maker sent, so the claim needs your wallet: press Claim.' : '';
-      this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString() }, status });
+      // What the card shows: what the claim needs at today's price, what the key holds, and when this was last tried.
+      const need = gas * gasPrice;
+      this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString(), need: need.toString(), held: held.toString(), gas_price: gasPrice.toString(), at: now() }, status });
       return false;
     }
     const priority = tip < maxFee ? tip : maxFee;

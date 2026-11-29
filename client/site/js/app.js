@@ -2498,6 +2498,8 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
+        // Short of gas: by how much, at what price, and that the page keeps trying.
+        s.claim_topup?.need && h('p', { class: 'note', id: 'claim-shortfall' }, `The claim needs about ${pol(BigInt(s.claim_topup.need))} at ${(Number(s.claim_topup.gas_price) / 1e9).toFixed(0)} gwei; the claim key holds ${pol(BigInt(s.claim_topup.held))}, ${pol(BigInt(s.claim_topup.need) - BigInt(s.claim_topup.held))} short. This page tries again every 5 seconds, and claims by itself once gas falls enough.`),
         ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: once the lock checks out, this page sends the claim by itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
           : s.claim_topup && !wallet ? [
             h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} or a little more to this swap's claim address, from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
@@ -3520,6 +3522,17 @@ async function main() {
     return;
   }
   setInterval(() => tickAll(), NETWORK.pollMs);
+  // A claim the key can't pay yet is tried again every 5 seconds, between the checks above: the gas price moves, and the key claims as
+  // soon as its POL covers it. Only the key: the page never asks a wallet by itself.
+  setInterval(() => {
+    for (const s of Object.values(loadSwaps())) {
+      if (s.state !== 'ready_claim' || !s.claim_topup || s.claim_hash || !s.secrets.claim_key || ticking.has(s.id)) continue;
+      ticking.add(s.id);
+      withSwap(s.id, (fresh) => engine.claimOnPolygon(fresh, { auto: true }))
+        .catch((e) => console.warn('claim retry', e.message))
+        .finally(() => { ticking.delete(s.id); render(); });
+    }
+  }, 5000);
   // The current step's timer, between redraws.
   setInterval(() => {
     for (const el of document.querySelectorAll('.step-time.live')) el.textContent = duration(now() - Number(el.dataset.since));
