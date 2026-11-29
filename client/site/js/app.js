@@ -228,6 +228,38 @@ function heldAt(t) {
 }
 const heldCache = new Map();
 
+// The chain a source's token is sent on by the wallet: its own (`ride`, for wallet.send) and its gas coin's symbol. Polygon itself
+// needs no ride. Null where the page knows no EVM chain for it.
+function sourceChain(t) {
+  if (t === R.HERE || t.uniIn) return { ride: {}, symbol: 'POL', name: 'Polygon' };
+  const c = t.oftIn ?? t.cctpIn;
+  return c ? { ride: { chain: c }, symbol: c.chainParams.nativeCurrency.symbol, name: c.name } : null;
+}
+
+// The wallet's gas coin on a source's chain, and the gas price there, from a read at most 20 seconds old, or undefined while it is
+// read; `then` runs when a new one arrives.
+const gasCache = new Map();
+function gasOf(t, then) {
+  const at = heldAt(t);
+  if (!wallet || !at) return undefined;
+  const key = `${t.id}|${wallet.address}`;
+  const c = gasCache.get(key);
+  if (!c || (!c.reading && Date.now() - c.at > 20_000)) {
+    const entry = { value: c?.value, at: Date.now(), reading: true };
+    gasCache.set(key, entry);
+    Promise.all([at.reader.balance(wallet.address), at.reader.rpc('eth_gasPrice').then(BigInt)])
+      .then(([wei, price]) => { Object.assign(entry, { value: { wei, price }, reading: false, at: Date.now() }); then?.(); })
+      .catch(() => { entry.reading = false; });
+  }
+  return gasCache.get(key).value;
+}
+
+// Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
+// LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
+const GAS_UNITS = { 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
+const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}`;
+
 // The wallet's balance of `t`, from a read at most 20 seconds old, or undefined while it is read; `then` runs when a new one arrives.
 function heldOf(t, then) {
   const at = heldAt(t);
@@ -403,6 +435,8 @@ function inboundCard(rec) {
       copyable('deposit-address', rec.deposit, rec.deposit, 'Deposit address'),
       qr,
       copyable('deposit-amount', `${amountText} ${src.token}`, amountText, 'Amount'),
+      ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
+      rec.sent_hash && h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in ${short(rec.sent_hash)}.`),
       h('p', { class: 'warn custodial-box' }, R.TRUST.inbound),
       h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
     ],
@@ -412,6 +446,40 @@ function inboundCard(rec) {
       h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     ],
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : 'Hide this. Paid deposits still arrive in your wallet'));
+}
+
+// The deposit, sent by the connected wallet when it holds the token on that chain, with gas for the transfer, rather than by hand.
+function sendDepositView(rec, src) {
+  const chain = sourceChain(src);
+  const at = heldAt(src);
+  if (!wallet || !chain || !at || src.format !== 'evm') return null;
+  const amount = BigInt(rec.amount);
+  const held = heldOf(src, () => render());
+  const gas = gasOf(src, () => render());
+  if (held === undefined || gas === undefined) return h('p', { class: 'note' }, `Checking this wallet on ${src.name}…`);
+  if (held < amount) return null;
+  const need = gasNeeded('transfer', gas);
+  const status = h('p', { class: 'status', id: 'deposit-status' });
+  if (gas.wei < need) {
+    return h('p', { class: 'warn', id: 'deposit-no-gas' }, `This wallet holds the ${src.token}, but ${gas.wei === 0n ? `no ${chain.symbol}` : `only ${nativeText(gas.wei, chain.symbol)}`} on ${src.name}, and sending it needs about ${nativeText(need, chain.symbol)} for gas. Add a little ${chain.symbol} there, or pay from another wallet or exchange.`);
+  }
+  const send = async (button) => {
+    button.disabled = true;
+    try {
+      const call = { to: at.token, data: W.build_transfer_call(rec.deposit, amount.toString()), ...chain.ride };
+      await at.reader.simulate({ from: wallet.address, ...call });
+      status.textContent = `In ${wallet.name}, on ${src.name}: send ${unitsText(amount, 6)} ${src.token} to NEAR Intents' deposit address.`;
+      const hash = await wallet.send(call, { title: `Pay NEAR Intents on ${src.name}`, detail: `${unitsText(amount, 6)} ${src.token} to its one-time deposit address ${short(rec.deposit)}.` });
+      saveInbound({ ...loadInbound()[rec.id], sent_hash: hash });
+      OC.submitDeposit(hash, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
+      render();
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+      button.disabled = false;
+    }
+  };
+  return [h('button', { class: 'btn', id: 'deposit-send', type: 'button', onclick: (e) => send(e.currentTarget) }, `Send ${unitsText(amount, 6)} ${src.token} from this wallet`), status];
 }
 
 // ---- In without custody: EURC sold for USDC on CoW if need be, CCTP to Polygon, Uniswap to USDT0, then the atomic swap ----
@@ -1301,6 +1369,11 @@ function updateForm() {
   const inBest = inQuote?.options.find((o) => o.route === ui.inRoute) ?? inQuote?.options[0];
   // Only NEAR Intents refunds to an address on the source chain; a route without custody stays in the taker's own wallet.
   const needsRefund = inbound && !!src.oneclick && (!inBest || inBest.route === 'oneclick');
+  // A route the wallet sends needs gas on the source's chain: said before anything is asked of the wallet.
+  const chainOfSrc = inbound ? sourceChain(src) : null;
+  const gas = inBest && inBest.route !== 'oneclick' && chainOfSrc ? gasOf(src, () => form.el.isConnected && updateForm()) : undefined;
+  const gasNeed = gas && gasNeeded(inBest.route, gas, inBest.nativeFee ?? 0n);
+  const gasShort = gas && gas.wei < gasNeed ? { need: gasNeed, have: gas.wei } : null;
   const send = inbound ? (inBest?.out ?? 0n) : units(ui.amount);
   const t = onward.ready && ui.direction === 'L2P' ? R.target(ui.target) : R.HERE;
   const onwards = t !== R.HERE;
@@ -1337,10 +1410,11 @@ function updateForm() {
   const polygonToProblem = polygonTo ? W.polygon_address_problem(polygonTo) : '';
   form.connects = !wallet && !polygonTo;
   setPolygonToNote(!!polygonTo);
-  const ready = form.connects || (!overHeld && !polygonToProblem && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
+  const ready = form.connects || (!overHeld && !gasShort && !polygonToProblem && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
   const label = form.connects ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
     : polygonToProblem ? polygonToProblem.replace(/\.$/, '')
+    : gasShort ? `Needs about ${nativeText(gasShort.need, chainOfSrc.symbol)} on ${chainOfSrc.name} for gas`
     : overHeld ? (inbound ? `This wallet holds ${R.cents(heldUnits, 6)} ${src.token} on ${src.name}` : `This wallet holds ${R.cents(holdsPolygon, 6)} ${NETWORK.tokenName}`)
     : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
