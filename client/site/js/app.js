@@ -2490,6 +2490,8 @@ function swapBody(s) {
       // The claim key claims by itself, so a button only where a press does what the page won't: the connected wallet sending it, when
       // the key's POL falls short or there is no key.
       const walletClaims = !!wallet && (!s.secrets.claim_key || !!s.claim_topup);
+      // Short of gas: by how much, at what price, and that the page keeps trying. Under the box that says what to do about it.
+      const shortfall = s.claim_topup?.need && h('p', { class: 'note', id: 'claim-shortfall' }, `The claim needs about ${pol(BigInt(s.claim_topup.need))} at ${(Number(s.claim_topup.gas_price) / 1e9).toFixed(0)} gwei; the claim key holds ${pol(BigInt(s.claim_topup.held))}, ${pol(BigInt(s.claim_topup.need) - BigInt(s.claim_topup.held))} short. This page tries again every 5 seconds, and claims by itself once gas falls enough.`);
       const claim = sent
         ? h('p', { class: 'status spin claim-sent' }, 'Claim sent. Waiting for Polygon to finalize it…')
         : walletClaims ? stepButton(s, 'claim', s.claim_hash ? 'Claim on Polygon again' : 'Claim on Polygon', !consented(), (fresh) => engine.claimOnPolygon(fresh), 'Checking the lock before the claim…') : null;
@@ -2501,15 +2503,15 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
-        // Short of gas: by how much, at what price, and that the page keeps trying.
-        s.claim_topup?.need && h('p', { class: 'note', id: 'claim-shortfall' }, `The claim needs about ${pol(BigInt(s.claim_topup.need))} at ${(Number(s.claim_topup.gas_price) / 1e9).toFixed(0)} gwei; the claim key holds ${pol(BigInt(s.claim_topup.held))}, ${pol(BigInt(s.claim_topup.need) - BigInt(s.claim_topup.held))} short. This page tries again every 5 seconds, and claims by itself once gas falls enough.`),
         ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: once the lock checks out, this page sends the claim by itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
           : s.claim_topup && !wallet ? [
             h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} to this swap's claim address (the shortfall, and a quarter of the claim's cost more, for the price to move), from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
+            shortfall,
             copyable('claim-address', s.secrets.claim_address, s.secrets.claim_address, 'Claim address'),
             ...[walletView()].flat(),
           ] : s.claim_topup && wallet ? [
             h('p', { class: 'warn', id: 'claim-by-wallet' }, `Gas has risen past the POL the maker sent for the claim, so your connected wallet sends it and pays its gas: press Claim, and approve in ${wallet.name}. What the maker sent comes back to you afterwards.`),
+            shortfall,
             ...[walletView()].flat(),
           ] : [walletView()].flat()),
         claim,
