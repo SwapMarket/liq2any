@@ -209,6 +209,31 @@ export const CUSTODIAL = new Set(['oneclick']);
 // Whether a target can be reached without anyone holding the funds.
 export const nonCustodialRoute = (t) => !!t.eid || !!t.eurc || t.cctp !== undefined || t.chain === 'pol';
 
+// The least each route without custody takes, so the form's Min is an amount some route answers, with no maker setting one. Out of
+// Polygon, in USDT0 units: USDT0's bridge and Uniswap a cent; CCTP Circle's fee and a cent; EURC that and the 1 USDC its swap needs
+// on top (quoteEurc), a hundredth more for Uniswap's price. Into Polygon, in the source token's units: CCTP Circle's fee and 0.10
+// (quoteCctpIn). Rounded up to cents, and never under 1 (the user's decision, 2026-11-29), which is also the floor where only NEAR
+// Intents reaches: its own minimum comes only in a quote's refusal.
+const ONE = 1000000n;
+const floored = (mins) => {
+  const least = mins.length ? mins.reduce((a, b) => (b < a ? b : a)) : ONE;
+  const cents = ((least + 9999n) / 10000n) * 10000n;
+  return cents < ONE ? ONE : cents;
+};
+export async function legMin(t) {
+  const mins = [];
+  if (t.eid || (t.token === 'USDC' && t.chain === 'pol')) mins.push(10000n);
+  if (t.cctp !== undefined) mins.push(((await cctpMaxFee(2000000n, t.cctp)) * 101n) / 100n + 10000n);
+  if (t.eurc) mins.push(((await cctpMaxFee(3000000n, t.eurc.domain)) + 1000000n) * 101n / 100n + 10000n);
+  return floored(mins);
+}
+export async function inboundMin(src) {
+  const mins = [];
+  if (src.oftIn || src.uniIn) mins.push(10000n);
+  if (src.cctpIn) mins.push((await cctpInFee(2000000n, src.cctpIn.domain)) + 100000n);
+  return floored(mins);
+}
+
 // Who each route trusts, as the page says it before anything is sent (design section 6.2).
 export const TRUST = {
   usdt0: 'Sent through USDT0\'s bridge from your Polygon wallet. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer. Once sent it can\'t be cancelled; if it gets stuck, only USDT0\'s operators can release it. The maker isn\'t involved.',

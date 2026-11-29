@@ -1549,9 +1549,20 @@ const form = {
 };
 // From another chain, what the wallet holds there, and Max to send all of it.
 form.held = h('div', { class: 'send-links', id: 'source-held', hidden: true });
-form.links = h('div', { class: 'send-links' },
-  h('span', {}, 'Send Min:'), form.sendMin,
-  h('span', {}, 'Max:'), form.sendMax);
+form.minLabel = h('span', {}, 'Send Min:');
+form.maxLabel = h('span', {}, 'Max:');
+form.links = h('div', { class: 'send-links' }, form.minLabel, form.sendMin, form.maxLabel, form.sendMax);
+
+// With no maker, a route's own least (routes.js legMin, inboundMin), read once per token and kept: undefined while read, null where
+// none is known.
+const routeMins = new Map();
+function routeMinOf(key, read) {
+  if (!routeMins.has(key)) {
+    routeMins.set(key, undefined);
+    read().then((v) => routeMins.set(key, v), () => routeMins.set(key, null)).then(() => form.el.isConnected && updateForm());
+  }
+  return routeMins.get(key);
+}
 // Settings opens over whatever is showing, from the gear on the swap form or on a swap's card.
 const gear = () => h('button', { class: 'gear', type: 'button', title: 'Settings', 'aria-label': 'Settings', onclick: () => settingsDialog() }, '⚙');
 
@@ -1706,12 +1717,21 @@ function updateForm() {
   slot(form.unfilled, partial ? `${planned}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(planned - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
   form.limits = currentLimits();
-  // With no maker in it, no book limits either: only what the wallet holds.
-  form.links.hidden = !form.limits || inbound || direct;
+  // With no maker in it, no book limits: the route's own least, and what the wallet holds of what it sends, each where known.
+  if (direct) {
+    const min = ui.direction === 'L2P' ? routeMinOf(`out|${t.id}`, () => R.legMin(t)) : routeMinOf(`in|${src.id}`, () => R.inboundMin(src));
+    // The exact balance, not rounded, so Max sends all of it.
+    const max = ui.direction === 'L2P' ? holdsPolygon : heldUnits;
+    form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true } : null;
+  }
+  form.links.hidden = !form.limits || (inbound && !direct);
+  form.minLabel.hidden = form.sendMin.hidden = !form.limits?.min;
+  form.maxLabel.hidden = form.sendMax.hidden = form.limits?.max === null || form.limits?.max === undefined;
   // The balance line: of the token sent from another chain, or of USDT0 sent from Polygon with no Liquid step.
   const heldSrc = inbound ? src : direct ? R.HERE : null;
   const heldShown = inbound ? heldUnits : direct ? heldOf(R.HERE, () => form.el.isConnected && updateForm()) : undefined;
-  form.held.hidden = heldShown === undefined;
+  // In the Send Min / Max line instead, when there is no maker.
+  form.held.hidden = heldShown === undefined || direct;
   // Max: what the wallet holds there, but no more than the book can fill once it arrives as USDT0. USDT, USDT0 and USDC arrive at
   // about one for one, a little less after fees, so the book's largest fill caps them as it is; EURC at the route's quoted rate, once
   // there is a quote. With no Liquid step there is no book, so nothing but the wallet caps it.
@@ -1729,7 +1749,10 @@ function updateForm() {
       onclick: () => { ui.amount = unitsText(fill, 6).replaceAll(',', ''); amountInput.value = ui.amount; updateForm(); },
     }, 'Max'),
   ]);
-  if (form.limits) {
+  if (form.limits?.direct) {
+    if (form.limits.min) setText(form.sendMin, limitText(form.limits.min), 'The least the routes without custody take');
+    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
+  } else if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
     setText(form.sendMax, limitText(form.limits.max), form.limits.capped
       ? `All the ${NETWORK.tokenName} this wallet holds. The makers shown below could fill more.`
