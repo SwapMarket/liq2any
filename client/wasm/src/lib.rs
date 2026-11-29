@@ -142,6 +142,48 @@ pub fn new_swap_secrets() -> Result<String, String> {
     .to_string())
 }
 
+/// L→P without a wallet (docs/design.md section 3.2.1): a fresh key that sends one swap's claim, and its address, where the maker's
+/// gas drop goes. It never holds the USDT0: the claim pays the lock's recipient, whoever sends it.
+#[wasm_bindgen]
+pub fn new_claim_key() -> Result<String, String> {
+    let bytes = random32()?;
+    let key = liq2any_chain::evm::SecretKeyEvm::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok(json!({ "claim_key": hex(&bytes), "claim_address": liq2any_chain::evm::address_of(&key).checksummed() }).to_string())
+}
+
+#[derive(Deserialize)]
+struct TxArgs {
+    key: String,
+    chain_id: u64,
+    nonce: u64,
+    max_priority_fee_per_gas: String,
+    max_fee_per_gas: String,
+    gas: u64,
+    to: String,
+    value: String,
+    data: String,
+}
+
+/// A claim key's transaction, signed (EIP-1559) and ready for `eth_sendRawTransaction`: the claim itself, or the sweep of what is left
+/// of the drop. Amounts are decimal strings. Returns the raw transaction as 0x-hex.
+#[wasm_bindgen]
+pub fn sign_polygon_tx(args: &str) -> Result<String, String> {
+    let a: TxArgs = serde_json::from_str(args).map_err(|e| e.to_string())?;
+    let amount = |name: &str, v: &str| v.parse::<u128>().map_err(|_| format!("{name} is not a whole number"));
+    let key = liq2any_chain::evm::SecretKeyEvm::from_slice(&from_hex(&a.key)?).map_err(|e| e.to_string())?;
+    let tx = liq2any_chain::evm::Tx {
+        chain_id: a.chain_id,
+        nonce: a.nonce,
+        max_priority_fee_per_gas: amount("max_priority_fee_per_gas", &a.max_priority_fee_per_gas)?,
+        max_fee_per_gas: amount("max_fee_per_gas", &a.max_fee_per_gas)?,
+        gas: a.gas,
+        to: EvmAddress::parse(&a.to)?,
+        value: amount("value", &a.value)?,
+        data: from_hex(&a.data)?,
+    };
+    Ok(format!("0x{}", to_hex(&tx.sign(&key)?)))
+}
+
 /// What a claim reveals on Polygon for this secret.
 #[wasm_bindgen]
 pub fn revealed_value(lock_secret: &str) -> Result<String, String> {

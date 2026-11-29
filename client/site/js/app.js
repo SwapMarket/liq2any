@@ -28,7 +28,7 @@ let polygon = null;
 const offers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null };
+const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null, polygonTo: '' };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -644,7 +644,8 @@ function usdt0InCard(rec) {
 
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
 function quoteLegSoon(t, amount, recipient) {
-  const key = `${t.id}|${amount}|${recipient}`;
+  // The wallet is part of it: NEAR Intents needs its address for a refund, so connecting one quotes again.
+  const key = `${t.id}|${amount}|${recipient}|${wallet?.address ?? ''}`;
   if (onward.leg?.key === key || onward.pending === key) return;
   clearTimeout(onward.timer);
   onward.timer = setTimeout(async () => {
@@ -1183,6 +1184,11 @@ const refundInput = h('input', {
   class: 'input', id: 'refund', autocomplete: 'off', spellcheck: false,
   oninput: (e) => { ui.refund = e.target.value; updateForm(); },
 });
+// L→P without a wallet: the Polygon address the USDT0 goes to (docs/design.md section 3.2.1).
+const polygonToInput = h('input', {
+  class: 'input', id: 'polygon-to', autocomplete: 'off', spellcheck: false, placeholder: '0x…',
+  oninput: (e) => { ui.polygonTo = e.target.value; updateForm(); },
+});
 // Where an onward leg pays, on the chain picked.
 const recipientInput = h('input', {
   class: 'input', id: 'recipient', autocomplete: 'off', spellcheck: false,
@@ -1234,7 +1240,8 @@ const form = {
   wallet: h('div'),
   facts: h('div'),
   unfilled: h('div'),
-  go: h('button', { class: 'btn', id: 'go', onclick: () => (!wallet ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : startQuote()) }),
+  go: h('button', { class: 'btn', id: 'go', onclick: () => (form.connects ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : startQuote()) }),
+  connects: true,
   qr: h('button', { class: 'btn quiet walletconnect-qr', type: 'button', hidden: true, onclick: () => qrConnect() }, 'Or connect a phone wallet with a QR code'),
   limits: null,
   sendMin: h('button', { class: 'send-limit', id: 'send-min', type: 'button', onclick: () => { if (form.limits) setAmount(form.limits.min); } }),
@@ -1295,7 +1302,7 @@ function updateForm() {
   const standIn = onwards && !recipient ? (R.STAND_IN[t.format] ?? '') : '';
   const quoteTo = recipient || standIn;
   if (onwards && filled && quoteTo && !recipientProblem) quoteLegSoon(t, plan.receive, quoteTo);
-  const legKey = `${t.id}|${plan.receive}|${quoteTo}`;
+  const legKey = `${t.id}|${plan.receive}|${quoteTo}|${wallet?.address ?? ''}`;
   const leg = onwards && onward.leg?.key === legKey ? onward.leg : null;
   // The route chosen from the alternatives, or the first: one without custody, else the best payout.
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
@@ -1305,9 +1312,15 @@ function updateForm() {
   const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
   const overHeld = inbound ? heldUnits !== undefined && srcAmount > heldUnits && inBest && inBest.route !== 'oneclick'
     : holdsPolygon !== null && send > holdsPolygon;
-  const ready = !wallet || (!overHeld && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
+  // L→P to Polygon itself needs no wallet: an address is enough, and the page sends the claim itself.
+  const walletless = ui.direction === 'L2P' && !onwards && !wallet;
+  const polygonTo = walletless ? ui.polygonTo.trim() : '';
+  const polygonToProblem = polygonTo ? W.polygon_address_problem(polygonTo) : '';
+  form.connects = !wallet && !polygonTo;
+  const ready = form.connects || (!overHeld && !polygonToProblem && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
-  const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
+  const label = form.connects ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
+    : polygonToProblem ? polygonToProblem.replace(/\.$/, '')
     : overHeld ? (inbound ? `This wallet holds ${R.cents(heldUnits, 6)} ${src.token} on ${src.name}` : `This wallet holds ${R.cents(holdsPolygon, 6)} ${NETWORK.tokenName}`)
     : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
@@ -1325,7 +1338,10 @@ function updateForm() {
   refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : inbound ? R.addressHint(src) : '';
   slot(form.toCoin, `${to}|${onward.ready && ui.direction === 'L2P'}`, () => (onward.ready && ui.direction === 'L2P' ? targetButton(t) : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
-  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}`, () => (needsAddress ? [
+  slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}|${walletless}`, () => (walletless ? [
+    h('label', { class: 'field' }, h('span', {}, 'Your Polygon address, where the USDT0 goes'), polygonToInput),
+    h('small', { class: 'note' }, 'No wallet needed: this page sends the claim itself, with the POL the maker sends for it. Or ', h('a', { href: '#', id: 'connect-instead', onclick: (e) => { e.preventDefault(); connectWallet(); } }, 'connect a wallet'), '.'),
+  ] : needsAddress ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput),
     needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
   ]
@@ -1441,7 +1457,9 @@ async function startQuote() {
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
     const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : ''), route: ui.route ?? null };
-    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner: wallet.address, wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
+    // Without a wallet, L→P pays the address typed in, and each swap's claim key sends the claim.
+    const owner = wallet?.address ?? ui.polygonTo.trim();
+    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner, claimKey: !wallet && direction === 'L2P', wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
     render();
   } catch (e) {
     clearQuote();
@@ -1484,15 +1502,21 @@ function quoteView() {
 async function acceptFill(f, q, order, tip) {
   const { n } = f;
   // The claim is sent from this wallet. Without POL from the maker, it needs its own.
-  if (q.direction === 'L2P' && BigInt(f.quote.gas_drop) === 0n && await polygon.balance(q.owner) < NETWORK.minPolWei) {
+  if (q.claimKey) {
+    // The claim key has only the maker's drop to pay the claim with: about 130,000 gas, with room for the price to rise by half.
+    const drop = BigInt(f.quote.gas_drop);
+    const needed = 130000n * ((BigInt(await polygon.rpc('eth_gasPrice')) * 3n) / 2n);
+    if (drop < needed) throw new Error(`This maker sends ${drop === 0n ? 'no' : 'too little'} POL to pay for the claim, so this swap needs a wallet. Connect one, or choose another maker. Nothing was sent for that swap.`);
+  } else if (q.direction === 'L2P' && BigInt(f.quote.gas_drop) === 0n && await polygon.balance(q.owner) < NETWORK.minPolWei) {
     throw new Error('This maker sends no POL for the claim, and this wallet has too little to pay for it, so nothing was sent for that swap.');
   }
   const secrets = JSON.parse(W.new_swap_secrets());
+  if (q.claimKey) Object.assign(secrets, JSON.parse(W.new_claim_key()));
   const answered = waitFor(n, (g) => g.body.type === 'rfq-terms', 30000, 'the final terms');
   const rumor = sendTo(n, 'rfq-accept', {
     quote_event: f.rumor, lock_point: secrets.lock_point, taker_key: secrets.taker_key, blinding_key: secrets.blinding_key, taker_polygon: q.owner,
-    // L→P: the maker's lock forwards its POL to the wallet that will send the claim.
-    gas_to: q.direction === 'L2P' ? q.owner : null,
+    // L→P: the maker's lock forwards its POL to whatever sends the claim: the wallet, or this swap's claim key.
+    gas_to: q.direction === 'L2P' ? (secrets.claim_address ?? q.owner) : null,
   });
   const got = await answered;
   const terms = got.body.body;
@@ -2075,7 +2099,7 @@ function swapBody(s) {
       const sent = s.claim_hash && now() - (s.claim_sent_at ?? 0) < 90;
       const claim = sent
         ? h('p', { class: 'status spin claim-sent' }, 'Claim sent. Waiting for Polygon to finalize it…')
-        : stepButton(s, 'claim', s.claim_hash ? 'Claim on Polygon again' : 'Claim on Polygon', !wallet || !consented(), (fresh) => engine.claimOnPolygon(fresh), 'Checking the lock before the claim…');
+        : stepButton(s, 'claim', s.claim_hash ? 'Claim on Polygon again' : 'Claim on Polygon', (!wallet && !s.secrets.claim_key) || !consented(), (fresh) => engine.claimOnPolygon(fresh), 'Checking the lock before the claim…');
       return [
         h('p', { class: 'good' }, `The maker locked ${show(s.terms.polygon_amount)} ${to} for you.`),
         !secondPolygon() && h('label', { class: 'check' },
@@ -2084,7 +2108,7 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
-        walletView(),
+        wallet || !s.secrets.claim_key ? walletView() : h('p', { class: 'note' }, `No wallet needed: this page sends the claim, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`),
         claim,
         s.status && h('p', { class: 'status' }, s.status),
       ];

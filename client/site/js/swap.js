@@ -213,6 +213,7 @@ export class Engine {
     const lock = await this.lock(s);
     if (lock?.state === 'claimed' && s.state !== 'done') {
       this.set(s, { state: 'done', status: 'You were paid on Polygon. The maker can now collect the Liquid coin.' });
+      await this.sweepClaimKey(s).catch((e) => console.warn(`the claim key's leftover POL stays there: ${e.message}`));
       return;
     }
     // The maker locked first, so it won't agree now, and the swap carries on as normal.
@@ -285,7 +286,7 @@ export class Engine {
 
   async claimOnPolygon(s) {
     const wallet = this.getWallet();
-    if (!wallet) throw new Error('Connect a Polygon wallet to send the claim.');
+    if (!wallet && !s.secrets.claim_key) throw new Error('Connect a Polygon wallet to send the claim.');
     const blockMs = await this.blockMs();
     const lock = await this.lock(s);
     const problem = this.checkLock(lock, s, await this.polygon.block('finalized'), blockMs);
@@ -294,11 +295,65 @@ export class Engine {
     if (second) throw new Error(second === 'one-endpoint' ? 'Add a second Polygon endpoint in Settings, or allow one endpoint there.' : `The second endpoint disagrees: ${second}.`);
     // A claim pays a blocked address all the same, and the coins would be stuck there.
     if (await this.polygon.isBlocked(NETWORK.token, s.polygon_owner)) throw new Error('Tether has blocked the address this swap pays, so the secret stays hidden. You will be refunded on Liquid.');
-    const call = { from: wallet.address, to: NETWORK.escrow, data: W.build_claim_call(s.lock_id, W.revealed_value(s.secrets.lock_secret)) };
+    const data = W.build_claim_call(s.lock_id, W.revealed_value(s.secrets.lock_secret));
+    if (!wallet) return this.claimWithKey(s, data);
+    const call = { from: wallet.address, to: NETWORK.escrow, data };
     await this.polygon.simulate(call);
     this.set(s, { status: `Waiting for ${wallet.name} to send the claim…` });
     const hash = await wallet.send(call);
     this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now() });
+  }
+
+  // Without a wallet (docs/design.md section 3.2.1): the swap's own claim key sends the claim, paying gas from the maker's drop. The
+  // claim pays the lock's recipient whoever sends it. A resend replaces the last one at the same nonce, at a fee at least a quarter up.
+  async claimWithKey(s, data) {
+    const from = s.secrets.claim_address;
+    const call = { from, to: NETWORK.escrow, data };
+    await this.polygon.simulate(call);
+    const [held, nonce, gasPrice, tip] = await Promise.all([
+      this.polygon.balance(from),
+      this.polygon.rpc('eth_getTransactionCount', [from, 'latest']).then((n) => Number(BigInt(n))),
+      this.polygon.rpc('eth_gasPrice').then(BigInt),
+      this.polygon.rpc('eth_maxPriorityFeePerGas').then(BigInt),
+    ]);
+    const gas = (BigInt(await this.polygon.rpc('eth_estimateGas', [call])) * 13n) / 10n;
+    // Room to rise with the base fee, and never less than a replacement needs, but no more than the drop can pay for.
+    let maxFee = gasPrice * 2n;
+    if (s.claim_fee && maxFee < (BigInt(s.claim_fee) * 5n) / 4n) maxFee = (BigInt(s.claim_fee) * 5n) / 4n;
+    if (maxFee * gas > held) maxFee = held / gas;
+    if (maxFee < gasPrice) {
+      throw new Error(`The POL the maker sent for the claim no longer covers it at today's gas price. Send a little POL to ${from}, this swap's claim address, or connect any Polygon wallet: anyone may send the claim, and it pays only you.`);
+    }
+    const priority = tip < maxFee ? tip : maxFee;
+    const raw = W.sign_polygon_tx(JSON.stringify({
+      key: s.secrets.claim_key, chain_id: NETWORK.chainId, nonce, max_priority_fee_per_gas: priority.toString(), max_fee_per_gas: maxFee.toString(),
+      gas: Number(gas), to: NETWORK.escrow, value: '0', data,
+    }));
+    this.set(s, { status: 'Sending the claim…' });
+    const hash = await this.polygon.rpc('eth_sendRawTransaction', [raw]);
+    this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now(), claim_fee: maxFee.toString() });
+  }
+
+  // After the claim, what is left of the drop goes to the recipient, if it is worth more than twice the transfer's gas. Otherwise it is
+  // dust, and stays.
+  async sweepClaimKey(s) {
+    if (!s.secrets.claim_key || s.claim_swept) return;
+    const from = s.secrets.claim_address;
+    const [held, nonce, gasPrice, tip] = await Promise.all([
+      this.polygon.balance(from),
+      this.polygon.rpc('eth_getTransactionCount', [from, 'latest']).then((n) => Number(BigInt(n))),
+      this.polygon.rpc('eth_gasPrice').then(BigInt),
+      this.polygon.rpc('eth_maxPriorityFeePerGas').then(BigInt),
+    ]);
+    const maxFee = (gasPrice * 3n) / 2n;
+    const cost = 21000n * maxFee;
+    if (held <= 2n * cost) return;
+    const raw = W.sign_polygon_tx(JSON.stringify({
+      key: s.secrets.claim_key, chain_id: NETWORK.chainId, nonce, max_priority_fee_per_gas: (tip < maxFee ? tip : maxFee).toString(),
+      max_fee_per_gas: maxFee.toString(), gas: 21000, to: s.polygon_owner, value: (held - cost).toString(), data: '0x',
+    }));
+    const hash = await this.polygon.rpc('eth_sendRawTransaction', [raw]);
+    this.set(s, { claim_swept: hash });
   }
 
   // ---- P to L ----

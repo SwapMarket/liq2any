@@ -735,8 +735,6 @@ Both quoted, the better payout picked, and the other shown (accepted), as sol2tr
 | B. The maker claims for the taker | No wallet and no gas drop, but it relies on the maker: a maker that takes the Liquid coin and never claims leaves the taker to claim with a wallet anyway. |
 | **C. A claim key per swap (accepted)** | No wallet and no reliance on the maker, with no change to the protocol or the escrow (§3.2.1). Costs: dust of POL on a throwaway key, no `release`, and onward legs still connect a wallet. |
 
-Open for the user's review:
-- **With a wallet connected anyway:** should the page still claim with the claim key? That means one code path, and no wallet
-  prompt to claim. Or should it keep the wallet's own claim, which leaves no throwaway key?
-- **Recommendation:** the claim key whenever the maker sends a drop, and the wallet only as the fallback.
+**With a wallet connected, the wallet claims, as before** (the user's decision, 2026-11-29). The claim key is used only when no wallet
+is connected, so wallet users have no throwaway key.
 

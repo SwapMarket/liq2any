@@ -570,6 +570,52 @@ async function l2p() {
   await page.context().close();
 }
 
+// L→P with no wallet at all (docs/design.md section 3.2.1): only a Polygon address is given, and the page claims with the swap's own
+// claim key, paid from the maker's gas drop. The USDT0 reaches the address typed in, which never signs anything.
+async function walletless() {
+  const page = await newPage();
+  await page.locator('tbody tr').first().waitFor({ timeout: 30000 });
+  await page.locator('#amount').fill(env.AMOUNT);
+  await page.locator('#go:not(:disabled)', { hasText: 'Connect a Polygon wallet' }).waitFor({ timeout: 10000 });
+  await page.locator('#polygon-to').fill('0x1234');
+  await page.locator('#go:disabled').waitFor({ timeout: 10000 });
+  step('without a wallet, the form asks for a wallet or a Polygon address, and refuses a malformed one');
+  const to = `0x${randomBytes(20).toString('hex')}`;
+  await page.locator('#polygon-to').fill(to);
+  await page.locator('#go:not(:disabled)', { hasText: /firm quote/ }).click();
+  await page.locator('#accept').waitFor({ timeout: 30000 });
+  await page.locator('#accept').click();
+  await page.locator('#download').waitFor({ timeout: 30000 });
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#download').click()]);
+  const file = path.join(shots, `recovery-walletless-${Date.now()}.json`);
+  await download.saveAs(file);
+  await page.locator('#recovery-file').setInputFiles(file);
+  const swap = await storedSwap(page);
+  if (!swap.secrets.claim_key || !swap.secrets.claim_address || swap.polygon_owner.toLowerCase() !== to) throw new Error('no claim key, or the swap pays another address');
+  if (!JSON.parse(readFileSync(file, 'utf8')).swaps[0].secrets.claim_key) throw new Error('the recovery file lacks the claim key');
+  step('the swap pays the address typed in, and its claim key is in the recovery file');
+  await page.locator('.pay-address').waitFor();
+  await pay(await page.locator('.pay-address').innerText(), amountSats(env.AMOUNT), env.USDT);
+  await waitState(page, 'ready_claim');
+  const drop = BigInt(await polygonRpc('eth_getBalance', [swap.secrets.claim_address, 'latest']));
+  if (drop === 0n) throw new Error('the gas drop did not reach the claim key');
+  step('the maker locked, and its gas drop went to the claim key');
+  if (await page.locator('.one-endpoint').count()) await page.locator('.one-endpoint').check();
+  const before = await tokenBalance(to);
+  await page.locator('.claim:not([disabled])').click({ timeout: 10000 });
+  await waitState(page, 'done');
+  const got = await tokenBalance(to) - before;
+  if (got !== BigInt(swap.terms.polygon_amount)) throw new Error(`the address received ${got}, not ${swap.terms.polygon_amount}`);
+  const claimed = await storedSwap(page);
+  const tx = await polygonRpc('eth_getTransactionByHash', [claimed.claim_hash]);
+  if (tx.from.toLowerCase() !== swap.secrets.claim_address.toLowerCase()) throw new Error(`the claim came from ${tx.from}`);
+  step('the page sent the claim from the claim key, with no wallet, and the address typed in received the USDT0');
+  await page.screenshot({ path: path.join(shots, 'walletless-done.png') });
+  await checkLogs(page);
+  await checkNoErrors(page);
+  await page.context().close();
+}
+
 async function p2l() {
   const page = await newPage();
   const to = await walletCli('getnewaddress');
@@ -1576,9 +1622,9 @@ async function look() {
 
 let code = 0;
 try {
-  for (const name of ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')]) {
+  for (const name of ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,walletless,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')]) {
     console.log(`  == browser: ${name}`);
-    await { vetting, look, cancelling, faucet, l2p, p2l, rescue, split, early, release, wrong, wrongEarly }[name]();
+    await { vetting, look, cancelling, faucet, l2p, walletless, p2l, rescue, split, early, release, wrong, wrongEarly }[name]();
   }
   console.log('BROWSER OK');
 } catch (e) {

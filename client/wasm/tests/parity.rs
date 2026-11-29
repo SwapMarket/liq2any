@@ -117,3 +117,43 @@ fn polygon_addresses_are_checked() {
     assert_eq!(polygon_address_problem("tlq1qq"), "This isn't a Polygon address.");
     assert_eq!(checksummed(&TAKER.to_lowercase()).unwrap(), TAKER);
 }
+
+/// L→P without a wallet: the claim key's address, and a transaction it signs, byte for byte as `cast` makes them from the same key.
+#[test]
+fn claim_key_signs_as_cast_does() {
+    let Some(_) = cast(&["--version"]) else {
+        println!("skipped: no cast on the PATH");
+        return;
+    };
+    let made: serde_json::Value = serde_json::from_str(&new_claim_key().unwrap()).unwrap();
+    let key = format!("0x{}", made["claim_key"].as_str().unwrap());
+    let address = made["claim_address"].as_str().unwrap();
+    assert_eq!(cast(&["wallet", "address", "--private-key", &key]).unwrap(), address);
+
+    let revealed = "22".repeat(32);
+    let claim = build_claim_call(ID, &revealed).unwrap();
+    let args = serde_json::json!({
+        "key": key, "chain_id": 137, "nonce": 0, "max_priority_fee_per_gas": "30000000000", "max_fee_per_gas": "400000000000",
+        "gas": 150000, "to": ESCROW, "value": "0", "data": claim,
+    });
+    let raw = sign_polygon_tx(&args.to_string()).unwrap();
+    let want = cast(&[
+        "mktx", "--private-key", &key, "--chain", "137", "--nonce", "0", "--gas-limit", "150000", "--gas-price", "400000000000",
+        "--priority-gas-price", "30000000000", "--value", "0", ESCROW, &claim,
+    ])
+    .unwrap();
+    assert_eq!(raw, want, "the claim, signed");
+    // A sweep: value and no data.
+    let args = serde_json::json!({
+        "key": key, "chain_id": 137, "nonce": 1, "max_priority_fee_per_gas": "30000000000", "max_fee_per_gas": "400000000000",
+        "gas": 21000, "to": TAKER, "value": "123456789012345678", "data": "0x",
+    });
+    let want = cast(&[
+        "mktx", "--private-key", &key, "--chain", "137", "--nonce", "1", "--gas-limit", "21000", "--gas-price", "400000000000",
+        "--priority-gas-price", "30000000000", "--value", "123456789012345678", TAKER,
+    ])
+    .unwrap();
+    assert_eq!(sign_polygon_tx(&args.to_string()).unwrap(), want, "the sweep, signed");
+    assert!(sign_polygon_tx(&args.to_string().replace("123456789012345678", "-1")).is_err(), "no negative amounts");
+    assert!(sign_polygon_tx(&args.to_string().replace(&key, "0x00")).is_err(), "no short key");
+}
