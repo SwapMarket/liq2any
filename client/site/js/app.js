@@ -1700,15 +1700,15 @@ function updateForm() {
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
+  slot(form.facts, `${direct}|${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
     !direct && h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     !direct && h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && !direct && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
-    inBest && h('div', { id: 'inbound-leg' }, h('dt', {}, 'First'), h('dd', {}, legLine({ ...inBest, feeWei: 0n }, `: ${R.cents(inBest.out, 6)} USDT0 to your Polygon wallet`))),
+    inBest && h('div', { id: 'inbound-leg' }, h('dt', {}, direct ? 'Route' : 'First'), h('dd', {}, legLine({ ...inBest, feeWei: 0n }, `: ${R.cents(inBest.out, 6)} USDT0 to your Polygon wallet`))),
     inQuote?.options.filter((o) => o !== inBest).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.inRoute = o.route; updateForm(); } }, legLine({ ...o, feeWei: 0n }, `: ${R.cents(o.out, 6)}`))))),
     inBest && needsRefund && !refundTo && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your refund address.')),
-    best && h('div', { id: 'leg-best' }, h('dt', {}, 'Then'), h('dd', {}, legLine(best))),
+    best && h('div', { id: 'leg-best' }, h('dt', {}, direct ? 'Route' : 'Then'), h('dd', {}, legLine(best))),
     leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
@@ -1719,7 +1719,11 @@ function updateForm() {
   form.limits = currentLimits();
   // With no maker in it, no book limits: the route's own least, and what the wallet holds of what it sends, each where known.
   if (direct) {
-    const min = ui.direction === 'L2P' ? routeMinOf(`out|${t.id}`, () => R.legMin(t)) : routeMinOf(`in|${src.id}`, () => R.inboundMin(src));
+    const known = ui.direction === 'L2P' ? routeMinOf(`out|${t.id}`, () => R.legMin(t)) : routeMinOf(`in|${src.id}`, () => R.inboundMin(src));
+    // Where every route refused the amount and one named its least (NEAR Intents' does only that way), that is the Min.
+    const quoted = ui.direction === 'L2P' ? leg : inQuote;
+    const named = quoted && !quoted.options.length && quoted.mins?.length ? quoted.mins.reduce((a, b) => (b < a ? b : a)) : null;
+    const min = named && (!known || named > known) ? named : known;
     // The exact balance, not rounded, so Max sends all of it.
     const max = ui.direction === 'L2P' ? holdsPolygon : heldUnits;
     form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true } : null;

@@ -148,7 +148,8 @@ function readable(e, decimals, token) {
   // Rounded up to cents, so the amount shown is enough.
   const up = (v % (scale / 100n || 1n)) > 0n;
   const cents = BigInt(`${v / scale}${frac}`) + (up ? 1n : 0n);
-  return new Error(`Too little for NEAR Intents: at least ${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')} ${token}`);
+  // The minimum also as an amount (`min`, in the token's own units), for the form's Min.
+  return Object.assign(new Error(`Too little for NEAR Intents: at least ${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')} ${token}`), { min: cents * (scale / 100n) });
 }
 
 // NEAR Intents, quoted dry: nothing is created. `refundTo` is the taker's Polygon wallet, where an unfilled deposit returns.
@@ -172,11 +173,13 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   const ok = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
   if (t.oneclick && !refundTo) errors.push('Connect your Polygon wallet to quote NEAR Intents: it needs your address for a refund');
+  // The least a refusing route named, if any did: the form shows it as Min.
+  const mins = settled.filter((r) => r.status === 'rejected' && r.reason?.min).map((r) => r.reason.min);
   // Compared as dollars: amounts in their own decimals, POL at `polUsd` when known, else ignored beyond breaking ties.
   const worth = (o) => Number(o.out) / 10 ** o.decimals - (deps.polUsd ? Number(o.feeWei) / 1e18 * deps.polUsd : 0);
   // A route without custody first, whatever a custodial one would pay more; then the most arriving.
   ok.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || worth(b) - worth(a) || Number(a.feeWei - b.feeWei));
-  return { options: ok, errors };
+  return { options: ok, errors, mins };
 }
 
 // ---- Following a bridge leg: LayerZero Scan, from sol2tron's mesh.js (AGPL-3.0) ----
@@ -468,7 +471,7 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
   options.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || Number(b.out - a.out));
-  return { options, errors };
+  return { options, errors, mins: settled.filter((r) => r.status === 'rejected' && r.reason?.min).map((r) => r.reason.min) };
 }
 
 ROUTE_NAMES['cctp-in'] = 'Circle\'s CCTP, then Uniswap';
