@@ -4,9 +4,9 @@
  "signer_socket": "run/signer.sock",
  "pages": "pages.log",
  "engine": {
-  "confirmations": 2,
-  "large_above": 1000000000,
-  "confirmations_large": 10,
+  "confirmations": 1,
+  "large_above": 100000000,
+  "confirmations_large": 2,
   "max_per_swap": 1000000000,
   "max_open_l2p": 5000000000,
   "max_open_p2l": 5000000000,

@@ -122,14 +122,14 @@ test('the page lets WalletConnect prove its domain, and allows no other frames',
   for (const host of bundle.match(/https:\/\/verify\.walletconnect\.[a-z]+/g)) assert.ok(frames.includes(host), host);
 });
 
-test('Liquid confirmations: on mainnet 1 up to 100 USDT0 and 2 above it; on test networks always 2', async () => {
+test('Liquid confirmations: 1 up to 100 USDT0 and 2 above it, on mainnet and test networks alike', async () => {
   const { NETWORKS, confirmationsFor } = await load();
-  const main = NETWORKS.mainnet, t = NETWORKS.testnet;
   const terms = (units) => ({ polygon_amount: String(units) });
-  assert.equal(confirmationsFor(terms(1000000), main), 1);
-  assert.equal(confirmationsFor(terms(100000000), main), 1, 'exactly 100 is not above it');
-  assert.equal(confirmationsFor(terms(100000001), main), 2);
-  assert.equal(confirmationsFor(terms(1000000000), main), 2);
-  for (const units of [1000000, 100000001, 1000000000]) assert.equal(confirmationsFor(terms(units), t), 2);
-  assert.equal(confirmationsFor(undefined, main), 1);
+  for (const net of [NETWORKS.mainnet, NETWORKS.testnet]) {
+    assert.equal(confirmationsFor(terms(1000000), net), 1);
+    assert.equal(confirmationsFor(terms(100000000), net), 1, 'exactly 100 is not above it');
+    assert.equal(confirmationsFor(terms(100000001), net), 2);
+    assert.equal(confirmationsFor(terms(1000000000), net), 2);
+    assert.equal(confirmationsFor(undefined, net), 1);
+  }
 });

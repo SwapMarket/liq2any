@@ -43,9 +43,9 @@ const TESTNET = {
   pollMs: 15000,
   // Liquid confirmations a swap's coin needs before the page acts on it: `liquidConfirmations`, or `liquidConfirmationsLarge` for a
   // swap above `largeAboveUnits` (USDT units of 10^-6; null means one rule for every size). See confirmationsFor.
-  liquidConfirmations: 2,
+  liquidConfirmations: 1,
   liquidConfirmationsLarge: 2,
-  largeAboveUnits: null,
+  largeAboveUnits: 100000000n,
   // docs/design.md section 3.4. L→P: the taker's Liquid lock runs about 8 h, and the maker's Polygon lock about 3 h, longer than
   // one span of Polygon's block producer. P→L: the maker may ask the taker's lock to leave up to 7 h when it checks it.
   rules: {
