@@ -179,6 +179,8 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   const worth = (o) => Number(o.out) / 10 ** o.decimals - (deps.polUsd ? Number(o.feeWei) / 1e18 * deps.polUsd : 0);
   // A route without custody first, whatever a custodial one would pay more; then the most arriving.
   ok.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || worth(b) - worth(a) || Number(a.feeWei - b.feeWei));
+  // What each route keeps of the amount, in USDT0, where what arrives is a dollar coin too (not EURC): the amount less what arrives.
+  if (t.token !== 'EURC') for (const o of ok) if ((o.decimals ?? 6) === 6 && BigInt(amount) > o.out) o.kept = { units: BigInt(amount) - o.out, token: 'USDT0' };
   return { options: ok, errors, mins };
 }
 
@@ -471,6 +473,8 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
   options.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || Number(b.out - a.out));
+  // What each route keeps, in the token sent, where it is a dollar coin (not EURC) with USDT0's six decimals.
+  if (src.token !== 'EURC' && (src.oneclick?.decimals ?? 6) === 6) for (const o of options) if (BigInt(amount) > o.out) o.kept = { units: BigInt(amount) - o.out, token: src.token };
   return { options, errors, mins: settled.filter((r) => r.status === 'rejected' && r.reason?.min).map((r) => r.reason.min) };
 }
 

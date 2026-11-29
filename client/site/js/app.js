@@ -954,7 +954,7 @@ const usd = (wei) => {
 };
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
-const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
+const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}` : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
 
 function fail(e) {
   // Closing a dialog to stop is the person's own choice, not a failure.
