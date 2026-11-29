@@ -122,14 +122,36 @@ test('the page lets WalletConnect prove its domain, and allows no other frames',
   for (const host of bundle.match(/https:\/\/verify\.walletconnect\.[a-z]+/g)) assert.ok(frames.includes(host), host);
 });
 
-test('Liquid confirmations: 1 up to 100 USDT0 and 2 above it, on mainnet and test networks alike', async () => {
+test('Liquid confirmations: on mainnet 1 up to 100 USDT0 and 2 above it; on test networks 0 and 1', async () => {
   const { NETWORKS, confirmationsFor } = await load();
   const terms = (units) => ({ polygon_amount: String(units) });
-  for (const net of [NETWORKS.mainnet, NETWORKS.testnet]) {
-    assert.equal(confirmationsFor(terms(1000000), net), 1);
-    assert.equal(confirmationsFor(terms(100000000), net), 1, 'exactly 100 is not above it');
-    assert.equal(confirmationsFor(terms(100000001), net), 2);
-    assert.equal(confirmationsFor(terms(1000000000), net), 2);
-    assert.equal(confirmationsFor(undefined, net), 1);
+  for (const [net, small, large] of [[NETWORKS.mainnet, 1, 2], [NETWORKS.testnet, 0, 1]]) {
+    for (const direction of ['L2P', 'P2L']) {
+      const swap = (units) => ({ direction, terms: terms(units) });
+      assert.equal(confirmationsFor(swap(1000000), net), small);
+      assert.equal(confirmationsFor(swap(100000000), net), small, 'exactly 100 is not above it');
+      assert.equal(confirmationsFor(swap(100000001), net), large);
+      assert.equal(confirmationsFor(swap(1000000000), net), large);
+    }
+    assert.equal(confirmationsFor(undefined, net), small);
   }
+});
+
+test("the maker's confirmations: what L→P shows under the threshold, and never below the page's rule P→L", async () => {
+  const { NETWORKS, confirmationsFor } = await load();
+  const main = NETWORKS.mainnet;
+  const swap = (direction, units, maker) => ({ direction, terms: { polygon_amount: String(units) }, maker_liquid_confirmations: maker });
+  // L→P, what the maker waits for, more or less than the page's rule.
+  assert.equal(confirmationsFor(swap('L2P', 1000000, 0), main), 0);
+  assert.equal(confirmationsFor(swap('L2P', 1000000, 3), main), 3);
+  // Above the threshold the offer doesn't say, so the page's rule, or the maker's if higher.
+  assert.equal(confirmationsFor(swap('L2P', 200000000, 0), main), 2);
+  assert.equal(confirmationsFor(swap('L2P', 200000000, 5), main), 5);
+  // P→L, the taker's protection: never below the page's rule.
+  assert.equal(confirmationsFor(swap('P2L', 1000000, 0), main), 1);
+  assert.equal(confirmationsFor(swap('P2L', 1000000, 4), main), 4);
+  assert.equal(confirmationsFor(swap('P2L', 200000000, 0), main), 2);
+  // Nothing usable from the maker: the page's rule.
+  for (const bad of [undefined, null, -1, 1.5, '3']) assert.equal(confirmationsFor(swap('P2L', 1000000, bad), main), 1, String(bad));
+  assert.equal(confirmationsFor(swap('L2P', 1000000, null), NETWORKS.testnet), 0);
 });

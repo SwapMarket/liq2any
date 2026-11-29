@@ -501,7 +501,7 @@ async function l2p() {
   step('the payment QR code fills the screen when tapped, and a tap closes it');
   await pay(address, amountSats(env.AMOUNT), env.USDT);
   step(`paid ${env.AMOUNT} from the node's wallet to the address the page derived`);
-  await page.locator('.confirmations', { hasText: /Your payment has [01]\/1 confirmation/ }).waitFor({ timeout: 60000 });
+  await page.locator('.confirmations', { hasText: /Your payment is seen\. Waiting for the maker|Your payment has [0-2]\/2 confirmations/ }).waitFor({ timeout: 60000 });
   step('while the maker waits, the page counts the payment\'s confirmations');
   await waitState(page, 'ready_claim');
   await page.screenshot({ path: path.join(shots, 'claim.png') });
@@ -630,7 +630,7 @@ async function p2l() {
   await page.screenshot({ path: path.join(shots, 'lock-lock.png') });
   if (await page.locator('.status', { hasText: 'Checking before the lock' }).count()) throw new Error('the checking line still shows while the wallet asks');
   await page.evaluate(() => localStorage.removeItem('test.signDelay'));
-  await page.locator('.confirmations', { hasText: /Locked\. Waiting for the maker|The maker locked on Liquid: [01]\/1 confirmation/ }).waitFor({ timeout: 60000 });
+  await page.locator('.confirmations', { hasText: /Locked\. Waiting for the maker|The maker locked on Liquid\./ }).waitFor({ timeout: 60000 });
   step('approved the escrow, then locked on Polygon, with one line saying what each prompt does');
   loseBroadcastReply = true;
   await waitState(page, 'done');
@@ -642,8 +642,8 @@ async function p2l() {
   if (!p2lSteps[makerLocked + 1]?.startsWith('The maker\'s lock confirms') || !p2lSteps[makerLocked + 2]?.startsWith('Sign the claim together')) throw new Error(`the steps were ${p2lSteps.join(' | ')}`);
   step('waiting for the maker\'s lock to confirm is a step of its own, before signing the claim');
   const swap = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('liq2any.swaps')))[0]);
-  // A small swap: 1 confirmation, as on mainnet (config.js).
-  if (!(swap.maker_confirmations >= 1)) throw new Error(`the maker's lock was counted at ${swap.maker_confirmations} confirmations`);
+  // A small swap on a test network needs no confirmation (config.js), so only that the lock was seen.
+  if (!(swap.maker_confirmations >= 0)) throw new Error(`the maker's lock was counted at ${swap.maker_confirmations} confirmations`);
   const tx = JSON.parse(await cli('getrawtransaction', swap.claim_txid, '1'));
   const coinInput = tx.vin[0].txinwitness;
   if (coinInput.length !== 1) throw new Error(`a claim's witness has ${coinInput.length} items`);

@@ -43,8 +43,10 @@ const TESTNET = {
   pollMs: 15000,
   // Liquid confirmations a swap's coin needs before the page acts on it: `liquidConfirmations`, or `liquidConfirmationsLarge` for a
   // swap above `largeAboveUnits` (USDT units of 10^-6; null means one rule for every size). See confirmationsFor.
-  liquidConfirmations: 1,
-  liquidConfirmationsLarge: 2,
+  // The test networks' coins have no value, so a swap goes ahead on a payment seen in the mempool, and waits for 1 above 100 (the
+  // user's decision, 2026-11-29). Mainnet's are below.
+  liquidConfirmations: 0,
+  liquidConfirmationsLarge: 1,
   largeAboveUnits: 100000000n,
   // docs/design.md section 3.4. L→P: the taker's Liquid lock runs about 8 h, and the maker's Polygon lock about 3 h, longer than
   // one span of Polygon's block producer. P→L: the maker may ask the taker's lock to leave up to 7 h when it checks it.
@@ -131,10 +133,17 @@ function chosen() {
 
 export const NETWORK = NETWORKS[chosen()];
 
-// The Liquid confirmations a swap's coin needs: more for a swap above `largeAboveUnits`, the size the agreed terms say it is.
-export function confirmationsFor(terms, net = NETWORK) {
-  const large = net.largeAboveUnits !== null && terms && BigInt(terms.polygon_amount) > net.largeAboveUnits;
-  return large ? net.liquidConfirmationsLarge : net.liquidConfirmations;
+// The Liquid confirmations a swap's coin needs. The page's own rule, per network: more for a swap above `largeAboveUnits`, the size the
+// agreed terms say it is. The maker's number, from its offer (`maker_liquid_confirmations`, kept with the swap), is what it waits for
+// before locking, so L→P shows that for a swap under the threshold; above it, the offer doesn't say, so the page's rule. P→L, the
+// number is the taker's own protection, how deep the maker's lock must be, so never less than the page's rule (the user's decision,
+// 2026-11-29).
+export function confirmationsFor(s, net = NETWORK) {
+  const large = net.largeAboveUnits !== null && !!s?.terms && BigInt(s.terms.polygon_amount) > net.largeAboveUnits;
+  const own = large ? net.liquidConfirmationsLarge : net.liquidConfirmations;
+  const maker = s?.maker_liquid_confirmations;
+  if (!Number.isInteger(maker) || maker < 0) return own;
+  return s.direction === 'L2P' && !large ? maker : Math.max(maker, own);
 }
 
 // Switching reloads the page, so nothing built for one network is ever used on the other.

@@ -27,7 +27,7 @@ export const CANCELLABLE = ['recovery', 'fund', 'lock'];
 // for the payment's before the maker locks, and P→L for the maker's lock's before signing the claim.
 export function phase(s) {
   if (s.state !== 'await_maker') return s.state;
-  if (s.direction === 'L2P') return (s.coin?.confirmations ?? 0) < confirmationsFor(s.terms) ? 'confirming' : 'await_maker';
+  if (s.direction === 'L2P') return (s.coin?.confirmations ?? 0) < confirmationsFor(s) ? 'confirming' : 'await_maker';
   return s.maker_locked ? 'maker_confirms' : 'await_maker';
 }
 
@@ -431,7 +431,7 @@ export class Engine {
       // Once the maker has locked it won't release, so the page stops offering to ask.
       s.maker_locked = coins.length > 0;
       s.maker_confirmations = coins.length ? Math.max(...coins.map((c) => c.confirmations)) : 0;
-      const deep = coins.find((c) => c.confirmations >= confirmationsFor(s.terms));
+      const deep = coins.find((c) => c.confirmations >= confirmationsFor(s));
       if (pastClaim || (lock && !claimable(lock, block))) {
         s.state = 'refund_wait';
       } else if (deep) {
@@ -450,7 +450,7 @@ export class Engine {
     const second = this.esplora[1];
     if (second) {
       const other = await this.exactCoins(second, s).catch(() => []);
-      if (!other.some((c) => c.txid === coin.txid && c.vout === coin.vout && c.confirmations >= confirmationsFor(s.terms))) {
+      if (!other.some((c) => c.txid === coin.txid && c.vout === coin.vout && c.confirmations >= confirmationsFor(s))) {
         s.status = 'Waiting for the second Liquid source to see the maker’s coin.';
         return undefined;
       }

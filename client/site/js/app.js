@@ -1194,6 +1194,18 @@ const polygonToInput = h('input', {
   class: 'input', id: 'polygon-to', autocomplete: 'off', spellcheck: false, placeholder: '0x…',
   oninput: (e) => { ui.polygonTo = e.target.value; updateForm(); },
 });
+// Under it: while it is empty the main button connects a wallet, so the note just says so; once an address is typed that button
+// quotes, and the note offers the connection instead. Changed in place, so typing in the field above is never interrupted.
+const polygonToNote = h('small', { class: 'note' });
+function setPolygonToNote(typed) {
+  const mode = typed ? 'link' : 'text';
+  if (polygonToNote.dataset.mode === mode) return;
+  polygonToNote.dataset.mode = mode;
+  const intro = 'No wallet needed: this page sends the claim itself, with the POL the maker sends for it. Or ';
+  polygonToNote.replaceChildren(intro, typed
+    ? h('a', { href: '#', id: 'connect-instead', onclick: (e) => { e.preventDefault(); connectWallet(); } }, 'connect a wallet')
+    : 'connect a wallet', '.');
+}
 // Where an onward leg pays, on the chain picked.
 const recipientInput = h('input', {
   class: 'input', id: 'recipient', autocomplete: 'off', spellcheck: false,
@@ -1322,6 +1334,7 @@ function updateForm() {
   const polygonTo = walletless ? ui.polygonTo.trim() : '';
   const polygonToProblem = polygonTo ? W.polygon_address_problem(polygonTo) : '';
   form.connects = !wallet && !polygonTo;
+  setPolygonToNote(!!polygonTo);
   const ready = form.connects || (!overHeld && !polygonToProblem && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
   const label = form.connects ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
@@ -1345,7 +1358,7 @@ function updateForm() {
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
   slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}|${walletless}`, () => (walletless ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Polygon address, where the USDT0 goes'), polygonToInput),
-    h('small', { class: 'note' }, 'No wallet needed: this page sends the claim itself, with the POL the maker sends for it. Or ', h('a', { href: '#', id: 'connect-instead', onclick: (e) => { e.preventDefault(); connectWallet(); } }, 'connect a wallet'), '.'),
+    polygonToNote,
   ] : needsAddress ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toInput),
     needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
@@ -1532,7 +1545,7 @@ async function acceptFill(f, q, order, tip) {
   if (overCap(terms)) throw new Error('A maker\'s terms are above this network\'s limit for one swap, so nothing was sent for that swap.');
   return deriveSwap({
     id: n.id, order, created_at: now(), direction: q.direction, maker: n.maker, nostr: n.nostr, secrets, terms,
-    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null, inbound: q.inbound ?? null,
+    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, maker_liquid_confirmations: n.offer?.offer.chains.liquid.confirmations ?? null, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null, inbound: q.inbound ?? null,
   });
 }
 
@@ -1926,7 +1939,7 @@ function act(id, fn, label) {
 
 // A step's button, or what it is doing once pressed.
 // "1/2 confirmations", counting to the number a step waits for.
-const confirmations = (n, terms) => { const need = confirmationsFor(terms); return `${Math.min(n ?? 0, need)}/${need} confirmation${need === 1 ? '' : 's'}`; };
+const confirmations = (n, s) => { const need = confirmationsFor(s); return `${Math.min(n ?? 0, need)}/${need} confirmation${need === 1 ? '' : 's'}`; };
 
 function stepButton(s, cls, text, disabled, fn, label) {
   if (pressed.has(s.id)) return h('p', { class: `status spin pressed` }, pressed.get(s.id));
@@ -2077,9 +2090,11 @@ function swapBody(s) {
     case 'await_maker':
       return [
         s.escrow_problem && h('p', { class: 'warn escrow-problem' }, `The maker locked, but the secret stays hidden: ${s.escrow_problem}. Your funds are safe, and can come back with a refund.`),
+        // With no confirmation to wait for (test networks), a count of 0/0 would say nothing: it says what was seen instead.
         h('p', { class: 'status spin confirmations' }, s.direction === 'L2P'
-          ? `Your payment has ${confirmations(s.coin?.confirmations, s.terms)}.`
-          : s.maker_locked ? `The maker locked on Liquid: ${confirmations(s.maker_confirmations, s.terms)}.` : 'Locked. Waiting for the maker to lock on Liquid.'),
+          ? (confirmationsFor(s) ? `Your payment has ${confirmations(s.coin?.confirmations, s)}.` : 'Your payment is seen. Waiting for the maker to lock on Polygon.')
+          : !s.maker_locked ? 'Locked. Waiting for the maker to lock on Liquid.'
+            : confirmationsFor(s) ? `The maker locked on Liquid: ${confirmations(s.maker_confirmations, s)}.` : 'The maker locked on Liquid.'),
         (s.direction === 'L2P' || s.maker_locked) && s.status && h('p', { class: 'note early-status' }, s.status),
         s.direction === 'L2P' && s.coin && h('button', {
           class: 'btn quiet early-refund', title: 'If the maker hasn’t locked, it can cancel now, and you get your coin back without waiting. If it says no, nothing changes.',
