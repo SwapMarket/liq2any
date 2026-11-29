@@ -664,7 +664,12 @@ function quoteLegSoon(t, amount, recipient) {
   }, 700);
 }
 
-const usd = (wei) => (onward.polUsd ? ` (about $${(Number(wei) / 1e18 * onward.polUsd).toFixed(2)})` : '');
+// POL in dollars, from NEAR Intents' price list, to a tenth of a cent when it is under a cent, as a gas drop usually is.
+const usd = (wei) => {
+  if (!onward.polUsd) return '';
+  const v = Number(wei) / 1e18 * onward.polUsd;
+  return ` (about $${v < 0.01 ? v.toFixed(3) : v.toFixed(2)})`;
+};
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
 const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}` : ''}`;
@@ -1486,7 +1491,7 @@ function quoteView() {
       h('div', {}, h('dt', {}, 'You receive'), h('dd', {}, `${show(sum('receive'))} ${to}`)),
       many ? q.fills.map((f) => h('div', {}, h('dt', { class: 'mono' }, short(f.n.maker)), h('dd', {}, `${show(f.quote.send)} → ${show(f.quote.receive)}`)))
         : h('div', {}, h('dt', {}, 'Maker'), h('dd', { class: 'mono' }, short(q.fills[0].n.maker))),
-      q.direction === 'L2P' && sum('gas_drop') > 0n && h('div', {}, h('dt', {}, 'POL for your claim'), h('dd', { id: 'gas-drop' }, `${pol(sum('gas_drop'))}, sent by the maker`)),
+      q.direction === 'L2P' && sum('gas_drop') > 0n && h('div', {}, h('dt', {}, 'POL for your claim'), h('dd', { id: 'gas-drop' }, `${pol(sum('gas_drop'))}${usd(sum('gas_drop'))} from the maker; what the claim leaves comes back to you`)),
       q.onward && h('div', { id: 'quote-onward' }, h('dt', {}, 'Then'), h('dd', {}, `Send on as ${R.label(R.target(q.onward.target))} to ${short(q.onward.recipient)}, once the swap is done`)),
       h('div', {}, h('dt', {}, 'If a maker never locks'), h('dd', {}, 'Refund after about 8 hours')),
       h('div', {}, h('dt', {}, 'Price holds for'), h('dd', { id: 'quote-left', 'data-until': until }, left ? `${left} s` : 'Expired'))),

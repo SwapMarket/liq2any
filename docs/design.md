@@ -400,6 +400,10 @@ that a retried lock sends the same bytes.
 - Two balances: L-USDt on Liquid and USDT0 on Polygon, plus small L-BTC and POL for fees and gas drops.
 - `available_l2p` and `available_p2l` are published as liq2sol's `available_*`.
 - Prices per pair and per size step, as liq2sol. The quote covers the gas drop and Polygon gas, which are cents.
+- The L→P gas drop can follow the network (`gas_drop_auto`, the user's decision, 2026-11-29): each quote sizes it to the taker's
+  claim, 130,000 gas at Polygon's fee then, half again, and at most the pair's `gas_drop`. A failed fee read gives the most. The
+  quote shows the drop in POL and dollars. A taker can't ask for no drop: that would change RFQ v3's messages, which refuse unknown
+  fields, for a saving under a cent.
 - **Rebalancing stays manual** (liq2sol's D9). A maker moves coins between Liquid and Polygon itself, for example through Bitfinex,
   which handles both (§7), and the daemon only alerts. The daemon never holds an exchange key.
 

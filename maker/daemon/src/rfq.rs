@@ -40,9 +40,24 @@ pub struct PairConfig {
     /// The Liquid lock height, this many blocks ahead of acceptance.
     pub lock_blocks: u32,
     /// L→P only: the POL our lock forwards to the taker's `gas_to`, in wei, as a decimal string. At most the engine's
-    /// `max_gas_drop`.
+    /// `max_gas_drop`. With `gas_drop_auto`, the most a drop may be.
     #[serde(default)]
     pub gas_drop: Wei,
+    /// L→P only: size each quote's drop to what the taker's claim costs at Polygon's gas price now, half again for the time until
+    /// it is sent, and at most `gas_drop`. The page claims with the drop (docs/design.md section 3.2.1), so it needs no more.
+    #[serde(default)]
+    pub gas_drop_auto: bool,
+}
+
+/// What a taker's claim costs in gas: 110–128k measured on Amoy, rounded up.
+pub const CLAIM_GAS: u128 = 130_000;
+
+/// A drop sized to the claim at this base and priority fee, half again for the price to rise before the claim is sent, rounded up to
+/// a millionth of a POL, and at most `cap`.
+pub fn sized_gas_drop(cap: u128, base_fee: u128, priority_fee: u128) -> u128 {
+    let wanted = CLAIM_GAS.saturating_mul(base_fee.saturating_add(priority_fee)).saturating_mul(3) / 2;
+    let step = 1_000_000_000_000;
+    wanted.div_ceil(step).saturating_mul(step).min(cap)
 }
 
 impl PairConfig {
@@ -99,8 +114,11 @@ pub(crate) fn pairs_problem(pairs: &[PairConfig], engine: &engine::Config) -> Op
         if p.pair().taker_pays_liquid() && p.gas_drop.0 > engine.max_gas_drop {
             return Some(format!("{:?}: the gas drop is above the engine's max_gas_drop", p.pair()));
         }
-        if !p.pair().taker_pays_liquid() && p.gas_drop.0 != 0 {
+        if !p.pair().taker_pays_liquid() && (p.gas_drop.0 != 0 || p.gas_drop_auto) {
             return Some(format!("{:?}: only L→P has a gas drop", p.pair()));
+        }
+        if p.gas_drop_auto && p.gas_drop.0 == 0 {
+            return Some(format!("{:?}: gas_drop_auto needs gas_drop, the most a drop may be", p.pair()));
         }
     }
     None
@@ -140,7 +158,12 @@ pub struct Handler {
     polygon: PolygonRpc,
     second_polygon: Option<PolygonRpc>,
     ids: polygon::Ids,
+    /// Polygon's (base, priority) fee, and when it was read, for `gas_drop_auto`.
+    fees: Option<((u128, u128), u64)>,
 }
+
+/// How long a fee reading serves quotes: about 15 Polygon blocks.
+const FEES_FOR_SECS: u64 = 30;
 
 /// Often enough for an offer, and rarely enough for a public API's rate limit.
 const BALANCES_EVERY: Duration = Duration::from_secs(120);
@@ -192,6 +215,7 @@ impl Handler {
             second_polygon: maker.polygon.second_rpc.as_deref().map(PolygonRpc::new),
             // Set by the main loop's start, which runs first and checks the chains.
             ids: polygon::ids(),
+            fees: None,
         })
     }
 
@@ -224,6 +248,23 @@ impl Handler {
         }
     }
 
+    /// `gas_drop_auto`'s drop, from a fee reading at most `FEES_FOR_SECS` old. Without one, the most allowed, so a taker is never
+    /// left short for a failed read.
+    fn auto_gas_drop(&mut self, cap: u128) -> u128 {
+        let now = now_secs();
+        if !self.fees.is_some_and(|(_, at)| now.saturating_sub(at) < FEES_FOR_SECS) {
+            match self.polygon.fees() {
+                Ok(f) => self.fees = Some((f, now)),
+                Err(e) => {
+                    eprintln!("gas drop: Polygon's fees unread ({e}), so the drop is the most allowed");
+                    return cap;
+                }
+            }
+        }
+        let ((base, priority), _) = self.fees.expect("read above");
+        sized_gas_drop(cap, base, priority)
+    }
+
     fn rules(&mut self) -> MakerRules {
         let pairs = self.cfg.pairs.clone();
         MakerRules {
@@ -238,7 +279,7 @@ impl Handler {
                     prices: p.prices.clone(),
                     lock_blocks: p.lock_blocks,
                     polygon_window_secs: self.window_secs(p.pair()),
-                    gas_drop: p.gas_drop.0,
+                    gas_drop: if p.gas_drop_auto { self.auto_gas_drop(p.gas_drop.0) } else { p.gas_drop.0 },
                 })
                 .collect(),
             quote_secs: self.cfg.quote_secs,
@@ -771,4 +812,40 @@ pub fn start(cfg: RfqConfig, maker: &crate::Config) -> Result<(PublicKey, Outbox
         std::thread::spawn(move || run_relay(url, h, pubkey, every, changed, receive));
     }
     Ok((pubkey, outbox))
+}
+
+#[cfg(test)]
+mod gas_drop_tests {
+    use super::*;
+
+    const GWEI: u128 = 1_000_000_000;
+
+    #[test]
+    fn a_drop_covers_the_claim_with_half_again_and_no_more_than_the_cap() {
+        // 288 gwei, as on 2026-11-29: 130k gas is 0.03744 POL, half again 0.05616.
+        assert_eq!(sized_gas_drop(10u128.pow(17), 280 * GWEI, 8 * GWEI), 56_160_000_000_000_000);
+        assert_eq!(sized_gas_drop(10u128.pow(16), 280 * GWEI, 8 * GWEI), 10u128.pow(16), "never above the cap");
+        // Rounded up, never down, to a millionth of a POL.
+        assert_eq!(sized_gas_drop(10u128.pow(18), 1, 0), 1_000_000_000_000);
+        assert_eq!(sized_gas_drop(10u128.pow(18), 0, 0), 0);
+        assert_eq!(sized_gas_drop(10u128.pow(17), u128::MAX, u128::MAX), 10u128.pow(17), "no overflow");
+    }
+
+    #[test]
+    fn auto_needs_a_cap_and_l2p() {
+        let engine = engine::Config { max_gas_drop: 10u128.pow(18), ..engine::Config::default() };
+        let pair = |from: Chain, to: Chain, gas_drop: u128, gas_drop_auto: bool| PairConfig {
+            from,
+            to,
+            min: 1_000_000,
+            max: 10_000_000,
+            prices: vec![PriceTier { up_to: Units(10_000_000), bps: 50 }],
+            lock_blocks: 480,
+            gas_drop: Wei(gas_drop),
+            gas_drop_auto,
+        };
+        assert!(pairs_problem(&[pair(Chain::Liquid, Chain::Polygon, 10u128.pow(17), true)], &engine).is_none());
+        assert!(pairs_problem(&[pair(Chain::Liquid, Chain::Polygon, 0, true)], &engine).unwrap().contains("needs gas_drop"));
+        assert!(pairs_problem(&[pair(Chain::Polygon, Chain::Liquid, 0, true)], &engine).unwrap().contains("only L→P"));
+    }
 }

@@ -61,7 +61,8 @@
      { "up_to": "25000000", "bps": 40 }
     ],
     "lock_blocks": 480,
-    "gas_drop": "100000000000000000"
+    "gas_drop": "100000000000000000",
+    "gas_drop_auto": true
    },
    {
     "from": "polygon",

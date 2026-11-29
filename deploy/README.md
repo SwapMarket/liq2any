@@ -126,6 +126,9 @@ Mainnet swaps move real funds. One swap is capped at 1000 USDT, and both program
    for `fresh_addresses` (see "Your own Elements node").
 3. **Prices and limits.** Set the `prices` of each pair in `maker.json`. `max_per_swap`, each pair's `max`, and the signer's
    `max_per_swap` must stay at or under `1000000000` (1000 USDT). `max_open_l2p` and `max_open_p2l` limit what is locked at once.
+   The L→P pair's `gas_drop` is the POL your lock sends the taker for the claim. With `"gas_drop_auto": true`, as in the
+   examples, each quote sizes it to the claim at Polygon's gas price then, half again, and `gas_drop` is only the most it may be. The
+   taker's page claims with it, and what the claim doesn't use goes on to the taker.
 4. **Pages.** Set `page_to` and check it with `test-page` (see "Pages on your phone"). Also have something on another machine
    notice if the maker stops.
 5. **Start it**, as `liq2any-signer@main` and `liq2any-maker@main`. Both check that both chains are mainnet before loading a key.

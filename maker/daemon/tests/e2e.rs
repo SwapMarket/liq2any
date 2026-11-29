@@ -1476,7 +1476,7 @@ fn build_world(root: &Path) -> World {
     let public_relay = std::env::var("RFQ_RELAY").ok();
     let relay_url = public_relay.clone().unwrap_or_else(|| relay.url());
     let operator = nostr::prelude::Keys::generate();
-    let pair = |from, to, prices, lock_blocks, gas_drop| PairConfig { from, to, min: 1, max: RFQ_MAX, prices, lock_blocks, gas_drop: Wei(gas_drop) };
+    let pair = |from, to, prices, lock_blocks, gas_drop| PairConfig { from, to, min: 1, max: RFQ_MAX, prices, lock_blocks, gas_drop: Wei(gas_drop), gas_drop_auto: false };
     let cfg = Config {
         network: "testnet".into(),
         // More gas than any test wallet holds, so the alarm always fires, and the check below sees it arrive.
