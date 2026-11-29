@@ -23,6 +23,8 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font: 16px/1.45 "Noto Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 a { color: var(--link); }
+/* A button that reads as a link, for an action in running text. */
+button.link { background: none; border: 0; padding: 0; font: inherit; color: var(--link); text-decoration: underline; cursor: pointer; text-align: left; }
 [hidden] { display: none !important; }
 
 nav { background: var(--card); border-bottom: 1px solid rgb(255 255 255 / 8%); }
@@ -264,6 +266,7 @@ body.menu-open { overflow: hidden; }
 #wallet-wait .btn { grid-column: 1 / -1; margin-top: 8px; }
 #wallet-wait p { margin: 0; color: var(--muted); font-size: .9rem; }
 #wallet-wait strong, #wallet-wait p { grid-column: 2; }
+body { padding-bottom: var(--wallet-wait, 0px); }
 #wallet-wait p.wallet-what { color: var(--text); }
 .step-time { margin-left: .6em; font-size: .82em; color: var(--muted); font-variant-numeric: tabular-nums; }
 .step-time.live { color: var(--primary); }

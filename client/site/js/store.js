@@ -57,6 +57,16 @@ export function saveOnward(order, leg) {
   write(ONWARD, all);
 }
 
+// Legs from the Polygon wallet with no swap before them, by id, shaped as a swap so the onward card serves both: owner, target,
+// recipient and amount. No secrets.
+const DIRECT = storageKey('liq2any.direct');
+export const loadDirect = () => read(DIRECT, {});
+export function saveDirect(rec) {
+  const all = read(DIRECT, {});
+  all[rec.id] = rec;
+  write(DIRECT, all);
+}
+
 // Transfers into Polygon before a P→L swap, by id: where the taker was told to pay, and how far it got. No secrets.
 const INBOUND = storageKey('liq2any.inbound');
 export const loadInbound = () => read(INBOUND, {});

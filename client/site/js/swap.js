@@ -23,6 +23,13 @@ export const FINISHED = ['done', 'refunded', 'expired', 'cancelled'];
 // Nothing has been paid or locked in these, as far as this page knows. cancelProblem asks the chains.
 export const CANCELLABLE = ['recovery', 'fund', 'lock'];
 
+// What an L→P claim costs in gas, for the swap's claim key (docs/design.md section 3.2.1). Measured: 110,000–128,000 on Amoy, and
+// 119,029 and 119,048 on mainnet (2026-11-29). Before the maker locks there is nothing to estimate a claim against, so a quote is
+// judged by a fixed figure; once it has locked, the claim is estimated, with a tenth of headroom. The maker sizes its drop from its
+// own figure, CLAIM_GAS (130,000) in maker/daemon/src/rfq.rs, half again: above this one, so a drop it sizes passes here.
+export const CLAIM_GAS_FOR_QUOTE = 135000n;
+export const CLAIM_GAS_HEADROOM = (estimate) => (estimate * 11n) / 10n;
+
 // L→P: the last Liquid block to pay in. The maker locks only for a payment it sees within the quote's window after acceptance
 // (`taker_lock_window`, kept with the swap; 30 blocks, the maker's default, for a swap from before it was kept), so the page stops
 // offering the address early enough for the payment to confirm and be seen, with three blocks to spare.
@@ -327,7 +334,12 @@ export class Engine {
     const call = { from: wallet.address, to: NETWORK.escrow, data };
     await this.polygon.simulate(call);
     this.set(s, { status: `Waiting for ${wallet.name} to send the claim…` });
-    const hash = await wallet.send(call);
+    // Said plainly, when it is because the maker's POL fell short: the wallet pays the claim's gas, and what the maker sent comes back.
+    const short = !!s.secrets.claim_key || !!s.drop_short;
+    const hash = await wallet.send(call, {
+      title: 'Claim on Polygon',
+      detail: short ? `The POL the maker sent doesn't cover the claim at today's gas price, so this wallet sends it and pays its gas. It pays ${s.polygon_owner.slice(0, 8)}…; what the maker sent comes back to you afterwards.` : 'Pays this swap\'s USDT0 to this wallet.',
+    });
     this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now() });
   }
 
@@ -343,7 +355,7 @@ export class Engine {
       this.polygon.rpc('eth_gasPrice').then(BigInt),
       this.polygon.rpc('eth_maxPriorityFeePerGas').then(BigInt),
     ]);
-    const gas = (BigInt(await this.polygon.rpc('eth_estimateGas', [call])) * 13n) / 10n;
+    const gas = CLAIM_GAS_HEADROOM(BigInt(await this.polygon.rpc('eth_estimateGas', [call])));
     // Room to rise with the base fee, and never less than a replacement needs, but no more than the drop can pay for.
     let maxFee = gasPrice * 2n;
     if (s.claim_fee && maxFee < (BigInt(s.claim_fee) * 5n) / 4n) maxFee = (BigInt(s.claim_fee) * 5n) / 4n;

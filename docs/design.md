@@ -596,6 +596,18 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   The reverse button keeps the token, as a source or a target, where the other side can take it. Where the page can read it,
   the source list and the form show what the connected wallet holds of the token, and Max fills it in (the user's request,
   2026-11-29).
+- **No Liquid step** (the user's decision, 2026-11-29): either side of the form can be any token, L-USDt or USDT0 on Polygon
+  included, and picking what is on the other side swaps them. One side is always L-USDt or USDT0 on Polygon. USDT0 on Polygon to
+  anything else is the onward leg alone, from the wallet; anything to USDT0 on Polygon is the way in alone. No maker or book is
+  involved, so nothing caps the amount but the wallet, and the hero and the atomic-swap wording step aside.
+- **Solana and Tron from the wallet** (2026-11-29): on mainnet the WalletConnect session also asks, as optional, for a Solana and a
+  Tron account. Where shared, the page reads USDT and USDC there, uses that address for a refund or an onward recipient, and sends a
+  NEAR Intents deposit from it: on Solana a transaction built here and checked byte for byte against @solana/web3.js, simulated,
+  sent to two endpoints, and followed until it lands or its blockhash expires; on Tron, TronGrid's transaction, decoded and checked
+  field by field before the wallet signs (sol2tron).
+- **A custodial route is acknowledged** before it starts, on the form as on the onward card, and while one is chosen the footer
+  says NEAR Intents' operator holds the funds in flight. Its cards link its explorer and Telegram, and copy its signed quote for a
+  dispute, until it is delivered.
 - **Two routes to one token** (P14): both are quoted; the page picks the one that pays more after every fee and shows the other.
 - **The expected payout**: what arrives on the target chain, from the maker's quote for the atomic swap and the onward leg's quote,
   less every fee taken from the amount, rounded down to cents. Fees paid in POL from the wallet are shown beside it, in POL and

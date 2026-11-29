@@ -286,3 +286,18 @@ export async function tronApi(path, body, fetcher = fetch) {
   if (!res.ok) throw new Error(`TronGrid: HTTP ${res.status}`);
   return res.json();
 }
+
+// Where a signed Solana transaction is sent: Pocket Network and publicnode, both of which take one from a page (checked 2026-11-29),
+// so one that drops it doesn't lose it. The signature is the transaction's id either way.
+export const SOLANA_SEND = [SOLANA_RPC, 'https://solana-rpc.publicnode.com'];
+export async function solanaSend(signedB64, fetcher = fetch) {
+  const tries = await Promise.allSettled(SOLANA_SEND.map(async (url) => {
+    const res = await fetcher(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [signedB64, { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 10 }] }) });
+    const j = await res.json();
+    if (j?.error || !res.ok) throw new Error(j?.error?.message ?? `HTTP ${res.status}`);
+    return j.result;
+  }));
+  const ok = tries.find((t) => t.status === 'fulfilled');
+  if (!ok) throw new Error(`Solana refused the transaction: ${tries[0].reason?.message}`);
+  return ok.value;
+}

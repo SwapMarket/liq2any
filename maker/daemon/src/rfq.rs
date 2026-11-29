@@ -49,7 +49,8 @@ pub struct PairConfig {
     pub gas_drop_auto: bool,
 }
 
-/// What a taker's claim costs in gas: 110–128k measured on Amoy, rounded up.
+/// What a taker's claim costs in gas: 110–128k measured on Amoy, 119k on mainnet (2026-11-29), rounded up. The page judges a quote's
+/// drop by 135,000 at the gas price then (CLAIM_GAS_FOR_QUOTE in client/site/js/swap.js); half again on this stays above that.
 pub const CLAIM_GAS: u128 = 130_000;
 
 /// A drop sized to the claim at this base and priority fee, half again for the price to rise before the claim is sent, rounded up to
