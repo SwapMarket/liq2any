@@ -1279,7 +1279,10 @@ function updateForm() {
   const t = onward.ready && ui.direction === 'L2P' ? R.target(ui.target) : R.HERE;
   const onwards = t !== R.HERE;
   const [from, to] = onwards ? ['L-USDt', R.label(t)] : inbound ? [R.label(src), 'L-USDt'] : names[ui.direction];
-  const plan = currentPlan(send);
+  // From Polygon, the order is planned, priced and shown in the book only as far as the wallet can pay; more than that can't start.
+  const holdsPolygon = !inbound && ui.direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const planned = holdsPolygon !== null && send > holdsPolygon ? holdsPolygon : send;
+  const plan = currentPlan(planned);
   const hasAmount = inbound ? srcAmount > 0n : send && send > 0n;
   const filled = hasAmount && plan.fills.length > 0;
   const needsAddress = ui.direction === 'P2L';
@@ -1300,7 +1303,6 @@ function updateForm() {
   // No more than the wallet holds: on Polygon for an atomic swap, or on the other chain when the wallet itself sends from there. A
   // deposit address can be paid from anywhere, so NEAR Intents' route isn't held to it.
   const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
-  const holdsPolygon = !inbound && ui.direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
   const overHeld = inbound ? heldUnits !== undefined && srcAmount > heldUnits && inBest && inBest.route !== 'oneclick'
     : holdsPolygon !== null && send > holdsPolygon;
   const ready = !wallet || (!overHeld && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
@@ -1348,7 +1350,7 @@ function updateForm() {
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
     best && standIn && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your address. It can differ a little for yours.'))));
   const partial = filled && plan.unfilled > 0n;
-  slot(form.unfilled, partial ? `${send}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(send - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
+  slot(form.unfilled, partial ? `${planned}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(planned - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
   form.limits = currentLimits();
   form.links.hidden = !form.limits || inbound;
@@ -1368,7 +1370,7 @@ function updateForm() {
   setText(form.go, label);
   form.go.disabled = !ready;
   form.qr.hidden = !offerQr();
-  updateBook(send);
+  updateBook(planned);
 }
 
 
