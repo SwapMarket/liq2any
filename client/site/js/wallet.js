@@ -1,7 +1,7 @@
 // The Polygon wallet: extensions announced through EIP-6963 (or the one at window.ethereum), or a phone through WalletConnect. The
 // page holds no Polygon key. It asks the wallet to send a call it built, `{to, data}`, after checking it would succeed.
 import { NETWORK } from './config.js';
-import { WC_SOLANA, WC_TRON } from './nonevm.js';
+import { WC_SOLANA, WC_TRON, b64 } from './nonevm.js';
 
 const found = new Map();
 
@@ -89,8 +89,7 @@ const METHODS = ['eth_sendTransaction', 'eth_signTypedData_v4', 'wallet_switchEt
 const EXTRA_CHAINS = ['eip155:8453', 'eip155:43114', 'eip155:1', ...[42161, 10, 9745, 80094, 143, 196, 5000, 57073, 130, 999, 1329, 14, 30, 2818, 4326].map((id) => `eip155:${id}`)];
 
 // On mainnet the session also asks, as optional, for the other chains a swap can start from that WalletConnect reaches: Solana and
-// Tron (CAIP-2 ids as sol2tron uses them). Their accounts are read for balances and a refund address; signing there isn't wired yet,
-// so the methods are asked for now only so the session needn't change when it is.
+// Tron (CAIP-2 ids as sol2tron uses them). Their accounts are read for balances and a refund address, and sign a deposit there.
 const OTHER_NAMESPACES = {
   solana: { chains: [WC_SOLANA], methods: ['solana_signTransaction'], events: [] },
   tron: { chains: [WC_TRON], methods: ['tron_signTransaction'], events: [] },
@@ -124,6 +123,18 @@ function walletConnectWallet(client, session) {
   };
   const w = wrap(session.peer.metadata.name, address, provider);
   w.accounts = { solana: accountOn(session, 'solana', WC_SOLANA), tron: accountOn(session, 'tron', WC_TRON) };
+  const ask = (chainId, method, params) => client.request({ topic: session.topic, chainId, request: { method, params } });
+  // Solana: the unsigned transaction's bytes in; the wallet answers with the signed transaction, or the signature alone.
+  w.signSolana = w.accounts.solana && (async (txBytes) => ask(WC_SOLANA, 'solana_signTransaction', { transaction: b64(txBytes) }));
+  // Tron: wallets that set tron_method_version "v1" take the transaction itself, older ones expect it nested (sol2tron). Returns the
+  // signed transaction, wherever the wallet put it.
+  const v1 = session.sessionProperties?.tron_method_version === 'v1';
+  w.signTron = w.accounts.tron && (async (tx) => {
+    const res = await ask(WC_TRON, 'tron_signTransaction', { address: w.accounts.tron, transaction: v1 ? tx : { transaction: tx } });
+    const signed = res?.signature ? res : res?.result?.signature ? res.result : res?.transaction?.signature ? res.transaction : null;
+    if (!signed) throw new Error('The wallet returned no signature.');
+    return signed;
+  });
   return w;
 }
 

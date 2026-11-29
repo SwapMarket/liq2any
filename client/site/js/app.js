@@ -448,7 +448,7 @@ function inboundCard(rec) {
       qr,
       copyable('deposit-amount', `${amountText} ${src.token}`, amountText, 'Amount'),
       ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
-      rec.sent_hash && h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in ${short(rec.sent_hash)}.`),
+      rec.sent_hash && h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in ${rec.sent_hash.length > 20 ? `${rec.sent_hash.slice(0, 8)}…${rec.sent_hash.slice(-6)}` : rec.sent_hash}.`),
       h('p', { class: 'warn custodial-box' }, R.TRUST.inbound),
       h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
     ],
@@ -462,6 +462,7 @@ function inboundCard(rec) {
 
 // The deposit, sent by the connected wallet when it holds the token on that chain, with gas for the transfer, rather than by hand.
 function sendDepositView(rec, src) {
+  if (src.format === 'solana' || src.format === 'tron') return nonEvmDepositView(rec, src);
   const chain = sourceChain(src);
   const at = heldAt(src);
   if (!wallet || !chain || !at || src.format !== 'evm') return null;
@@ -492,6 +493,117 @@ function sendDepositView(rec, src) {
     }
   };
   return [h('button', { class: 'btn', id: 'deposit-send', type: 'button', onclick: (e) => send(e.currentTarget) }, `Send ${unitsText(amount, 6)} ${src.token} from this wallet`), status];
+}
+
+// ---- The deposit from Solana or Tron, when the WalletConnect session shared an account there ----
+
+// What sending costs there, and what the wallet has to pay it with, read at most every 20 seconds: { have, need, symbol, decimals }.
+// Solana: the fee, and the rent of the deposit address's token account if it has none. Tron: the energy and bandwidth the transfer
+// burns beyond what the account has free, at the chain's prices, with the energy as the node estimates it.
+const nonEvmCosts = new Map();
+async function nonEvmCost(rec, src) {
+  const owner = wallet.accounts[src.format];
+  const amount = BigInt(rec.amount);
+  if (src.format === 'solana') {
+    const { fee, to } = await NE.depositMessage({ owner, depositOwner: rec.deposit, mint: src.oneclick.contract, decimals: src.oneclick.decimals, amount, blockhash: '11111111111111111111111111111111' });
+    const [lamports, existing] = await Promise.all([NE.solanaRpc('getBalance', [owner]), NE.solanaRpc('getAccountInfo', [to, { encoding: 'base64' }])]);
+    return { have: BigInt(lamports.value), need: fee + (existing.value ? 0n : NE.TOKEN_ACCOUNT_RENT), symbol: 'SOL', decimals: 9 };
+  }
+  const data = await NE.trc20Transfer(rec.deposit, amount);
+  const [est, account, resources, params] = await Promise.all([
+    NE.tronApi('/wallet/triggerconstantcontract', { owner_address: owner, contract_address: src.oneclick.contract, data, visible: true }),
+    NE.tronApi('/wallet/getaccount', { address: owner, visible: true }),
+    NE.tronApi('/wallet/getaccountresource', { address: owner, visible: true }),
+    NE.tronApi('/wallet/getchainparameters', {}),
+  ]);
+  if (est?.result?.result !== true) throw new Error('Tron says the transfer would fail.');
+  const p = Object.fromEntries((params.chainParameter ?? []).map(({ key, value }) => [key, BigInt(value ?? 0)]));
+  const n = (k) => BigInt(resources?.[k] ?? 0);
+  const energy = BigInt(est.energy_used ?? 0);
+  const freeEnergy = n('EnergyLimit') > n('EnergyUsed') ? n('EnergyLimit') - n('EnergyUsed') : 0n;
+  const freeBandwidth = [n('NetLimit') - n('NetUsed'), n('freeNetLimit') - n('freeNetUsed')].reduce((a, b) => (b > a ? b : a), 0n);
+  const bytes = 350n;
+  const need = (energy > freeEnergy ? energy - freeEnergy : 0n) * p.getEnergyFee + (bytes > freeBandwidth ? bytes * p.getTransactionFee : 0n);
+  return { have: BigInt(account?.balance ?? 0), need, symbol: 'TRX', decimals: 6, energy, energyFee: p.getEnergyFee, data };
+}
+
+function nonEvmDepositView(rec, src) {
+  const owner = wallet?.accounts?.[src.format];
+  const sign = src.format === 'solana' ? wallet?.signSolana : wallet?.signTron;
+  if (!owner || !sign) return null;
+  const amount = BigInt(rec.amount);
+  const held = heldOf(src, () => render());
+  const c = nonEvmCosts.get(rec.id);
+  if (!c || (!c.reading && Date.now() - c.at > 20_000)) {
+    const entry = { value: c?.value, error: null, at: Date.now(), reading: true };
+    nonEvmCosts.set(rec.id, entry);
+    nonEvmCost(rec, src).then((value) => Object.assign(entry, { value, reading: false, at: Date.now() }), (e) => Object.assign(entry, { error: e.message, reading: false }))
+      .then(() => { if (ui.inbound === rec.id) render(); });
+  }
+  const cost = nonEvmCosts.get(rec.id);
+  if (held === undefined || (!cost.value && !cost.error)) return h('p', { class: 'note' }, `Checking this wallet on ${src.name}…`);
+  if (held < amount) return null;
+  if (cost.error) return h('p', { class: 'note' }, `Couldn't check the cost of sending from this wallet on ${src.name}: ${cost.error}`);
+  const { have, need, symbol, decimals } = cost.value;
+  const coins = (v) => `${(Number(v) / 10 ** decimals).toPrecision(2)} ${symbol}`;
+  if (have < need) {
+    return h('p', { class: 'warn', id: 'deposit-no-gas' }, `This wallet holds the ${src.token}, but ${have === 0n ? `no ${symbol}` : `only ${coins(have)}`} on ${src.name}, and sending it needs about ${coins(need)}. Add a little ${symbol} there, or pay from another wallet or exchange.`);
+  }
+  const status = h('p', { class: 'status', id: 'deposit-status' });
+  const send = async (button) => {
+    button.disabled = true;
+    try {
+      const id = src.format === 'solana' ? await sendSolanaDeposit(rec, src, owner, amount, status) : await sendTronDeposit(rec, src, owner, amount, cost.value, status);
+      saveInbound({ ...loadInbound()[rec.id], sent_hash: id });
+      OC.submitDeposit(id, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
+      render();
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+      button.disabled = false;
+    }
+  };
+  return [h('button', { class: 'btn', id: 'deposit-send', type: 'button', onclick: (e) => send(e.currentTarget) }, `Send ${unitsText(amount, src.oneclick.decimals)} ${src.token} from this wallet`),
+    h('small', { class: 'note' }, `Costs about ${coins(need)} on ${src.name}.`), status];
+}
+
+// Built here, simulated, signed by the wallet, which must return exactly this message, and sent. Returns the signature.
+async function sendSolanaDeposit(rec, src, owner, amount, status) {
+  const { value: { blockhash } } = await NE.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  const { message } = await NE.depositMessage({ owner, depositOwner: rec.deposit, mint: src.oneclick.contract, decimals: src.oneclick.decimals, amount, blockhash });
+  const unsigned = NE.withSignature(message);
+  const sim = await NE.solanaRpc('simulateTransaction', [NE.b64(unsigned), { encoding: 'base64', sigVerify: false, commitment: 'confirmed' }]);
+  if (sim.value?.err) throw new Error(`Solana says the transfer would fail (${JSON.stringify(sim.value.err)}). Nothing was signed.`);
+  status.textContent = `In ${wallet.name}, on Solana: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to NEAR Intents' deposit address.`;
+  const res = await wallet.signSolana(unsigned);
+  let signed;
+  if (res?.transaction) {
+    signed = NE.unb64(res.transaction);
+    const back = signed.slice(signed.length - message.length);
+    if (signed.length !== unsigned.length || !back.every((b, i) => b === message[i])) throw new Error('The wallet changed the transaction. Nothing was sent.');
+  } else if (res?.signature) {
+    signed = NE.withSignature(message, NE.base58Decode(res.signature));
+  } else throw new Error('The wallet returned no signature.');
+  status.textContent = 'Sending on Solana…';
+  return NE.solanaRpc('sendTransaction', [NE.b64(signed), { encoding: 'base64', preflightCommitment: 'confirmed' }]);
+}
+
+// Built by TronGrid, checked field by field before the wallet sees it, signed, and broadcast. Returns the transaction id.
+async function sendTronDeposit(rec, src, owner, amount, cost, status) {
+  const data = await NE.trc20Transfer(rec.deposit, amount);
+  const feeLimit = [((cost.energy * 13n) / 10n) * cost.energyFee, 10_000_000n].reduce((a, b) => (b > a ? b : a));
+  if (feeLimit > 100_000_000n) throw new Error('The transfer would burn more than 100 TRX of energy. Nothing was sent.');
+  const built = await NE.tronApi('/wallet/triggersmartcontract', { owner_address: owner, contract_address: src.oneclick.contract, data, call_value: 0, fee_limit: Number(feeLimit), visible: true });
+  if (built?.result?.result !== true) throw new Error('TronGrid refused to build the transfer.');
+  const tx = built.transaction;
+  await NE.checkTronTx(tx, { owner, contract: src.oneclick.contract, data, maxFeeLimit: feeLimit, now: Date.now() });
+  status.textContent = `In ${wallet.name}, on Tron: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to NEAR Intents' deposit address.`;
+  const signed = await wallet.signTron(tx);
+  if (signed.txID !== tx.txID || signed.raw_data_hex !== tx.raw_data_hex) throw new Error('The wallet changed the transaction. Nothing was sent.');
+  status.textContent = 'Sending on Tron…';
+  const sent = await NE.tronApi('/wallet/broadcasttransaction', signed);
+  if (sent?.result !== true && !/DUP_TRANSACTION/.test(sent?.code ?? '')) throw new Error(`Tron refused the transaction: ${sent?.code ?? 'no reason given'}.`);
+  return tx.txID;
 }
 
 // ---- In without custody: EURC sold for USDC on CoW if need be, CCTP to Polygon, Uniswap to USDT0, then the atomic swap ----
