@@ -224,7 +224,51 @@ claim and choose its moment. The protections that matter remain:
 - the claim is permissionless, so the page can rebroadcast the same `claim(id, s)` through its own endpoints, or through anyone, if
   the wallet's one stalls.
 
-### 3.3 Polygon → Liquid (P→L)
+### 3.2.1 L→P without a wallet: a claim key (decision P15, 2026-11-29)
+
+The taker only has to give a Polygon address. The page claims with a key of its own, so no wallet is connected and none is asked to
+sign. The protocol, the maker and the escrow stay as they are:
+
+- `claim(id, s)` is permissionless and always pays the lock's `recipient` (§2);
+- the accept already names the gas drop's destination, `gas_to`, apart from `taker_polygon`, and the maker checks only that it is a
+  plausible, non-zero address (`shared/rfq/src/rules.rs`, `check_accept`).
+
+**The claim key.**
+- **What it is:** a fresh secp256k1 key per swap, made by the page.
+- **Where it is kept:** with the swap's other secrets, in browser storage and in the recovery file, which is saved before anything is
+  paid.
+- **What the accept carries:** `taker_polygon` is the address typed in, and `gas_to` is the claim key's address.
+
+**Step 5, with the key.** The checks stay the same: two endpoints at `finalized`, a simulation, and the cutoff. Then:
+1. the page signs `claim(id, s)` with the claim key (EIP-1559, through `shared/chain`'s `Tx::sign`), paying gas from the drop;
+2. it sends the claim through its own endpoints, and can resend the same signed bytes until the claim is mined.
+
+This brings back what EVM wallets took away in §3.2: the page holds a signed claim and chooses when to send it.
+
+**After the claim.** What is left of the drop stays on the claim key. The page sweeps it to the recipient only when the leftover is
+worth more than twice the transfer's gas; otherwise it is dust.
+
+**When it can't be used.**
+- **The maker sends no gas drop:** the claim key would have nothing to pay gas with. The page then needs a wallet, as today, or
+  another maker.
+- **The drop doesn't cover the claim:** the page checks this before accepting, at the gas price then. If gas later rises past it,
+  the swap isn't lost:
+  - the claim is permissionless, so any wallet with POL can send it, and the rescue page offers that;
+  - so does the recovery file, which holds both the claim key and `s`.
+- **Onward legs:** they are sent from the taker's Polygon wallet (P10), so they still connect one.
+
+**What the taker gives up.**
+- **`release`:** the early refund to the maker, a courtesy. It needs `msg.sender == recipient`.
+- **`extend`:** also recipient-only, but it applies only to the long leg. The L→P lock is the short leg (§2.4), so nothing is lost.
+
+**Risks.**
+- **Someone else with the claim key:** they can't redirect the USDT0, since the claim pays the recipient. They can only spend the
+  drop, which would make the page's claim fail for want of gas. The key lives where `s` does, and anyone holding `s` can claim
+  anyway.
+- **One throwaway address per swap:** it is publicly linked to the maker's lock and to the recipient. That is what the gas drop to a
+  wallet does today too.
+
+
 
 The same as liq2sol's S→L (`liq2sol/docs/protocol.md` section 5):
 
@@ -682,4 +726,17 @@ doesn't list EURC, and LI.FI, which does, was not chosen.
 ### P14. Two routes to one token
 
 Both quoted, the better payout picked, and the other shown (accepted), as sol2tron does.
+
+### P15. L→P without a wallet (2026-11-29)
+
+| Option | Trade-off |
+|---|---|
+| A. The taker's wallet claims (until now) | Simple and tested, but a wallet connection just to receive. |
+| B. The maker claims for the taker | No wallet and no gas drop, but it relies on the maker: a maker that takes the Liquid coin and never claims leaves the taker to claim with a wallet anyway. |
+| **C. A claim key per swap (accepted)** | No wallet and no reliance on the maker, with no change to the protocol or the escrow (§3.2.1). Costs: dust of POL on a throwaway key, no `release`, and onward legs still connect a wallet. |
+
+Open for the user's review:
+- **With a wallet connected anyway:** should the page still claim with the claim key? That means one code path, and no wallet
+  prompt to claim. Or should it keep the wallet's own claim, which leaves no throwaway key?
+- **Recommendation:** the claim key whenever the maker sends a drop, and the wallet only as the fallback.
 
