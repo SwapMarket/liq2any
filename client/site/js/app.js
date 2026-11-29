@@ -2637,6 +2637,24 @@ const onwardFollowing = new Set();
 const polygonTx = (hash) => h('a', { href: NETWORK.polygonExplorer('tx', hash), target: '_blank', rel: 'noopener noreferrer' }, 'Polygonscan');
 const scanTx = (hash) => h('a', { href: `https://layerzeroscan.com/tx/${hash}`, target: '_blank', rel: 'noopener noreferrer' }, 'LayerZero Scan');
 
+// An onward leg's steps by route, each [text, done, when], as the swap's own checklist draws them: before sending, the plan;
+// after, how far it got. Times are kept from when each step was done; a leg from before they were kept shows the ticks alone.
+function onwardSteps(route, leg, t, recipient) {
+  const l = leg ?? {};
+  const toUsdc = ['Swap USDT0 for USDC on Uniswap', !!l.usdc, l.usdc_at];
+  const burn = ['Burn the USDC with Circle\'s CCTP', !!l.burn_hash, l.burn_at];
+  const dest = t.eurc ?? null;
+  switch (route) {
+    case 'usdt0': return [['Send through USDT0\'s bridge from Polygon', !!l.hash, l.sent_at], [`LayerZero delivers it on ${t.name}`, l.state === 'delivered', l.done_at]];
+    case 'oneclick': return [['Pay NEAR Intents\' deposit address from Polygon', !!l.hash, l.sent_at], [`NEAR Intents pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
+    case 'uniswap': return [[`Swap USDT0 for USDC on Uniswap, paid to ${short(recipient)}`, !!l.usdc, l.usdc_at]];
+    case 'cctp': return [toUsdc, burn, [`Circle mints it on ${t.name}, to ${short(recipient)}`, l.cctp?.state === 'minted', l.cctp?.minted_at]];
+    case 'eurc': return [toUsdc, burn, [`Circle mints it to your wallet on ${dest?.name ?? t.name}`, l.cctp?.state === 'minted', l.cctp?.minted_at],
+      [`Swap it for EURC on ${dest?.name ?? t.name}, paid to ${short(recipient)}`, l.base?.state === 'done', l.base?.done_at]];
+    default: return [];
+  }
+}
+
 const onwardAgreed = new Set();
 // The form's tick for a custodial way in, by source and route, kept apart from the box, which a redraw rebuilds.
 const formAgreed = new Set();
@@ -2650,12 +2668,13 @@ function onwardCard(swaps) {
   const head = [h('h3', {}, `Then: ${R.label(t)}`), h('p', { class: 'note mono onward-to' }, `To ${recipient}`)];
   if (['eurc', 'cctp'].includes(sent?.route) && sent.burn_hash) return eurcCard(order, sent, head, recipient);
   if (sent?.route === 'uniswap' && sent.usdc) {
-    return h('div', { class: 'card onward', id: 'onward' }, head, h('p', { class: 'good onward-state' }, `Swapped on Uniswap: ${show(BigInt(sent.usdc))} USDC paid to ${short(recipient)}. `, polygonTx(sent.swap_hash)));
+    return h('div', { class: 'card onward', id: 'onward' }, head, checklist(sent.at, onwardSteps('uniswap', sent, t, recipient)), h('p', { class: 'good onward-state' }, `Swapped on Uniswap: ${show(BigInt(sent.usdc))} USDC paid to ${short(recipient)}. `, polygonTx(sent.swap_hash)));
   }
   if (sent?.hash) {
     if (!['delivered', 'refunded'].includes(sent.state)) followOnward(order, t);
     const cls = sent.state === 'delivered' ? 'good' : sent.state === 'problem' ? 'warn' : sent.state === 'refunded' ? 'note' : 'status spin';
     return h('div', { class: 'card onward', id: 'onward' }, head,
+      checklist(sent.at, onwardSteps(sent.route, sent, t, recipient)),
       h('p', { class: `${cls} onward-state` }, sent.text ?? 'Sent. Waiting for it to be seen…'),
       h('p', { class: 'note' }, `${R.ROUTE_NAMES[sent.route]}, ${show(BigInt(sent.amount))} USDT0 sent: `, polygonTx(sent.hash), sent.route === 'usdt0' && [' · ', scanTx(sent.hash)]),
       sent.route === 'oneclick' && sent.state !== 'delivered' && nearStatusLink(sent.deposit),
@@ -2671,6 +2690,8 @@ function onwardCard(swaps) {
   const agreeKey = `${order}|${best?.route}`;
   if (best && R.CUSTODIAL.has(best.route)) setTrustClaim(true);
   const agree = h('input', { type: 'checkbox', id: 'onward-agree', checked: onwardAgreed.has(agreeKey), onchange: (e) => { if (e.target.checked) onwardAgreed.add(agreeKey); else onwardAgreed.delete(agreeKey); } });
+  // Only a custodial route asks for a tick: one without custody has its terms shown, and nothing to agree to.
+  const needsAgree = !!best && R.CUSTODIAL.has(best.route);
   const quote = async () => {
     status.textContent = 'Quoting…';
     try {
@@ -2683,7 +2704,7 @@ function onwardCard(swaps) {
     render();
   };
   const sendIt = async (button) => {
-    if (!onwardAgreed.has(agreeKey)) return fail(new Error('Tick the box once you have read what this route trusts.'));
+    if (needsAgree && !onwardAgreed.has(agreeKey)) return fail(new Error('Tick the box once you have read what this route trusts.'));
     button.disabled = true;
     try {
       await sendOnward(order, t, recipient, amount, best, (text) => { status.textContent = text; });
@@ -2703,6 +2724,7 @@ function onwardCard(swaps) {
       status);
   }
   return h('div', { class: 'card onward', id: 'onward' }, head,
+    checklist(undefined, onwardSteps(best.route, null, t, recipient)),
     h('dl', { class: 'facts' },
       h('div', {}, h('dt', {}, 'You send'), h('dd', {}, `${show(amount)} USDT0 from Polygon`)),
       h('div', {}, h('dt', {}, 'You receive'), h('dd', { id: 'onward-receive' }, `${R.cents(best.out, best.decimals)} ${R.label(t)}`)),
@@ -2710,7 +2732,7 @@ function onwardCard(swaps) {
       quoted.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
         h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { onwardRoute.set(order, o.route); render(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`)))))),
     h('p', { class: `warn onward-trust${R.CUSTODIAL.has(best.route) ? ' custodial-box' : ''}` }, R.TRUST[best.route]),
-    h('label', { class: 'check' }, agree, ' I have read this'),
+    needsAgree && h('label', { class: 'check' }, agree, ' I have read this'),
     walletView(),
     h('button', { class: 'btn', id: 'onward-send', disabled: !wallet, onclick: (e) => sendIt(e.currentTarget) }, `Send through ${R.ROUTE_NAMES[best.route]}`),
     h('button', { class: 'btn quiet', id: 'onward-requote', onclick: quote }, 'Quote again'),
@@ -2738,7 +2760,7 @@ async function sendOnward(order, t, recipient, amount, best, say) {
     await polygon.simulate(call);
     say(`Waiting for ${wallet.name}…`);
     const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge', detail: `${show(amount)} USDT0 to ${R.label(t)}, with ${pol(fresh.feeWei)} for the bridge.` });
-    saveOnward(order, { route: 'usdt0', hash, amount: amount.toString(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now() });
+    saveOnward(order, { route: 'usdt0', hash, amount: amount.toString(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
     return;
   }
   say('Asking NEAR Intents for a deposit address…');
@@ -2752,7 +2774,7 @@ async function sendOnward(order, t, recipient, amount, best, say) {
   await polygon.simulate(call);
   say(`Waiting for ${wallet.name}…`);
   const hash = await wallet.send(call, { title: 'Send to NEAR Intents', detail: `${show(amount)} USDT0 to its deposit address ${short(q.depositAddress)}, for ${R.cents(BigInt(q.amountOut), best.decimals)} ${R.label(t)}.` });
-  saveOnward(order, { ...loadOnward(order), hash, state: 'sent', text: 'Sent. Waiting for NEAR Intents to see the deposit…' });
+  saveOnward(order, { ...loadOnward(order), hash, state: 'sent', text: 'Sent. Waiting for NEAR Intents to see the deposit…', sent_at: now() });
   OC.submitDeposit(hash, q.depositAddress).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
 }
 
@@ -2813,7 +2835,7 @@ async function sendViaUsdc(order, amount, best, say, { domain, mintTo, where, pa
     const hash = await wallet.send(call, { title: `Step 2 of ${n}: swap to USDC`, detail: `${show(amount)} USDT0 for about ${R.cents(quoted, 6)} USDC on Uniswap, at least ${R.cents(R.minOut(quoted), 6)}${payTo ? `, paid to ${short(payTo)}` : ''}.` });
     save({ swap_hash: hash });
     await polygonMined(hash, 'swap');
-    save({ usdc: (await polygon.tokenBalance(R.POLYGON_DEX.usdc, to) - before).toString() });
+    save({ usdc: (await polygon.tokenBalance(R.POLYGON_DEX.usdc, to) - before).toString(), usdc_at: now() });
   }
   if (payTo) return;
   const usdc = BigInt(leg.usdc);
@@ -2825,7 +2847,7 @@ async function sendViaUsdc(order, amount, best, say, { domain, mintTo, where, pa
   await polygon.simulate({ from: wallet.address, ...burn });
   say(`Step 4 of 4, in ${wallet.name}: send ${show(usdc)} USDC to ${where} through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
   const hash = await wallet.send(burn, { title: 'Step 4 of 4: Circle\'s CCTP', detail: `${show(usdc)} USDC to ${where}; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
-  save({ burn_hash: hash, max_fee: maxFee.toString(), where, cctp: { state: 'sent', text: 'Burned on Polygon. Waiting for Circle to mint…' } });
+  save({ burn_hash: hash, burn_at: now(), max_fee: maxFee.toString(), where, cctp: { state: 'sent', text: 'Burned on Polygon. Waiting for Circle to mint…' } });
 }
 
 function eurcCard(order, leg, head, recipient) {
@@ -2847,6 +2869,7 @@ function eurcCard(order, leg, head, recipient) {
   };
   const cctp = leg.cctp ?? {};
   return h('div', { class: 'card onward', id: 'onward' }, head,
+    checklist(leg.at, onwardSteps(leg.route, leg, R.target(orderOf(order)[0].onward.target), recipient)),
     h('p', { class: cctp.state === 'minted' ? 'good' : 'status spin' }, cctp.text ?? 'Waiting for Circle…', ' ', polygonTx(leg.burn_hash), cctp.mint_tx && [' · ', leg.route === 'eurc' ? h('a', { href: dest.explorer(cctp.mint_tx), target: '_blank', rel: 'noopener noreferrer' }, dest.explorerName) : h('span', { class: 'mono', title: cctp.mint_tx }, `minted in ${short(cctp.mint_tx)}`)]),
     leg.base?.text && h('p', { class: done ? 'good onward-state' : leg.base.state === 'problem' ? 'warn' : 'status spin onward-state' }, leg.base.text, leg.base.hash && [' ', h('a', { href: dest.explorer(leg.base.hash), target: '_blank', rel: 'noopener noreferrer' }, dest.explorerName)]),
     leg.route === 'eurc' && cctp.state === 'minted' && !leg.base?.hash && !leg.base?.uid && [
@@ -2870,7 +2893,7 @@ function followCctp(order) {
         if (m?.forwardTxHash) {
           const body = m.decodedMessage?.decodedMessageBody ?? {};
           const minted = BigInt(body.amount ?? leg.usdc) - BigInt(body.feeExecuted ?? 0);
-          saveOnward(order, { ...leg, cctp: { state: 'minted', mint_tx: m.forwardTxHash, minted: minted.toString(), text: `Circle minted ${show(minted)} USDC to ${leg.where ?? 'your wallet on Base'}.` } });
+          saveOnward(order, { ...leg, cctp: { state: 'minted', minted_at: now(), mint_tx: m.forwardTxHash, minted: minted.toString(), text: `Circle minted ${show(minted)} USDC to ${leg.where ?? 'your wallet on Base'}.` } });
           if (ui.openOrder === order) render();
         } else if (m?.status) {
           const text = m.status === 'complete' ? 'Attested. Waiting for Circle to mint…' : 'Burned on Polygon. Waiting for Circle\'s attestation…';
@@ -2883,7 +2906,7 @@ function followCctp(order) {
         const res = await fetch(`${(R.target(orderOf(order)[0].onward.target).eurc ?? R.BASE).cowApi}/orders/${leg.base.uid}`);
         const o = res.ok ? await res.json() : null;
         if (o?.status === 'fulfilled') {
-          saveOnward(order, { ...leg, base: { ...leg.base, state: 'done', text: `Swapped on CoW: ${R.cents(BigInt(o.executedBuyAmount), 6)} EURC paid to ${short(orderOf(order)[0].onward.recipient)}.` } });
+          saveOnward(order, { ...leg, base: { ...leg.base, state: 'done', done_at: now(), text: `Swapped on CoW: ${R.cents(BigInt(o.executedBuyAmount), 6)} EURC paid to ${short(orderOf(order)[0].onward.recipient)}.` } });
           if (ui.openOrder === order) render();
         } else if (o && ['expired', 'cancelled'].includes(o.status)) {
           saveOnward(order, { ...leg, base: { state: 'problem', text: `The CoW order ${o.status}. Your USDC is still in your wallet there; swap it again.` } });
@@ -2924,7 +2947,7 @@ async function swapOnBase(order, recipient, say) {
     saveOnward(order, { ...loadOnward(order), base: { hash, state: 'sent', text: `Swapping ${show(amountIn)} USDC for about ${R.cents(out, 6)} EURC…` } });
     render();
     await destMined(dest, hash, 'swap');
-    saveOnward(order, { ...loadOnward(order), base: { hash, state: 'done', text: `Swapped on Aerodrome: about ${R.cents(out, 6)} EURC paid to ${short(recipient)}.` } });
+    saveOnward(order, { ...loadOnward(order), base: { hash, state: 'done', done_at: now(), text: `Swapped on Aerodrome: about ${R.cents(out, 6)} EURC paid to ${short(recipient)}.` } });
     return;
   }
   // Gasless: a permit and a CoW order, two signatures, which solvers settle.
@@ -2989,7 +3012,7 @@ function followOnward(order, t) {
       log('warn', `following the onward leg: ${e.message}`);
     }
     if (st && (st.state !== leg.state || st.text !== leg.text)) {
-      saveOnward(order, { ...leg, state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null });
+      saveOnward(order, { ...leg, state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null, ...(st.state === 'delivered' && !leg.done_at ? { done_at: now() } : {}) });
       if (ui.openOrder === order) render();
     }
     if (st && ['delivered', 'refunded'].includes(st.state)) onwardFollowing.delete(order);
