@@ -28,7 +28,7 @@ let polygon = null;
 const offers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null };
+const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -182,6 +182,7 @@ function pickSource() {
   const choose = (id) => {
     ui.source = id;
     ui.inRoute = null;
+    ui.inboundFrom = null;
     onward.inbound = null;
     settings.source = id;
     saveSettings(settings);
@@ -361,7 +362,8 @@ async function continueInbound(rec) {
   const held = await polygon.tokenBalance(NETWORK.token, rec.owner);
   const arrived = BigInt(rec.amount_out ?? rec.expected);
   saveInbound({ ...rec, closed: true });
-  Object.assign(ui, { inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held) });
+  // Kept with the swap, so its history shows what it came from.
+  Object.assign(ui, { inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held), inboundFrom: { source: rec.source, amount: rec.amount } });
   settings.source = 'here';
   settings.direction = 'P2L';
   saveSettings(settings);
@@ -1196,6 +1198,7 @@ function flipDirection() {
   settings.direction = ui.direction;
   saveSettings(settings);
   ui.selected = null;
+  ui.inboundFrom = null;
   onward.leg = null;
   onward.inbound = null;
   updateForm();
@@ -1409,7 +1412,7 @@ async function startQuote() {
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
     const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : ''), route: ui.route ?? null };
-    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner: wallet.address, wanted: send, onward: onwardPlan };
+    ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner: wallet.address, wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
     render();
   } catch (e) {
     clearQuote();
@@ -1470,7 +1473,7 @@ async function acceptFill(f, q, order, tip) {
   if (overCap(terms)) throw new Error('A maker\'s terms are above this network\'s limit for one swap, so nothing was sent for that swap.');
   return deriveSwap({
     id: n.id, order, created_at: now(), direction: q.direction, maker: n.maker, nostr: n.nostr, secrets, terms,
-    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null,
+    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null, inbound: q.inbound ?? null,
   });
 }
 
@@ -2596,8 +2599,14 @@ function historyView() {
   const items = all.map((s) => {
     const [from, to] = names[s.direction];
     const vetted = vettedMaker(NETWORK.name, s.maker);
+    // Where it really began and ended: the token brought in before a P→L swap, or sent on after an L→P one.
+    const src = s.inbound && R.SOURCES.find((t) => t.id === s.inbound.source);
+    const dest = s.onward && R.target(s.onward.target);
+    const leg = dest && loadOnward(s.order ?? s.id);
     const details = h('dl', { class: 'facts history-details', hidden: !expanded.has(s.id) },
       fact('Created', new Date(s.created_at * 1000).toLocaleString()),
+      src && fact('First', `${unitsText(s.inbound.amount, 6)} ${R.label(src)}, brought in to your Polygon wallet`),
+      dest && fact('Then', [`${R.label(dest)} to ${short(s.onward.recipient)}`, leg?.text ? ` · ${leg.text}` : leg ? '' : ' · not sent yet']),
       fact('Price', h('span', { class: 'history-price', title: `${from} paid for each ${to} received` }, swapPrice(s))),
       fact('Maker', h('span', { class: 'mono history-maker', title: s.maker }, short(s.maker),
         vetted && h('span', { class: 'vetted', title: 'Vetted by SwapMarket', 'aria-label': 'Vetted by SwapMarket' }, ' ✓'))),
@@ -2615,8 +2624,10 @@ function historyView() {
       },
     },
     h('span', { class: 'history-swap' },
+      src && [h('span', { class: 'nowrap' }, `${R.label(src)} →`), ' '],
       h('span', { class: 'nowrap' }, `${show(s.direction === 'L2P' ? BigInt(s.terms.liquid_amount) / 100n : s.terms.polygon_amount)} ${from}`), ' ',
-      h('span', { class: 'nowrap' }, `→ ${to}`)),
+      h('span', { class: 'nowrap' }, `→ ${to}`),
+      dest && [' ', h('span', { class: 'nowrap' }, `→ ${R.label(dest)}`)]),
     h('span', { class: 'mono history-state' }, s.state),
     h('span', { class: 'history-date' }, new Date(s.created_at * 1000).toLocaleDateString(undefined, { dateStyle: 'short' })));
     return h('div', { class: 'history-item' }, summary, details);
