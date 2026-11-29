@@ -1510,8 +1510,8 @@ function updateForm() {
   const filled = hasAmount && plan.fills.length > 0;
   const needsAddress = ui.direction === 'P2L';
   const toProblem = needsAddress && ui.to.trim() ? W.address_problem(ui.to) : '';
-  // On an EVM chain the connected wallet has the same address, so it is where the leg pays unless another is entered.
-  const ownDefault = onwards && t.format === 'evm' && wallet ? wallet.address : '';
+  // The connected wallet's own address on the target's chain: its EVM one, or the Solana or Tron account its session shared.
+  const ownDefault = onwards ? ownAddressOn(t) : '';
   const recipient = ui.recipient.trim() || ownDefault;
   const recipientProblem = onwards && recipient ? R.addressProblem(t, recipient, W.polygon_address_problem) : '';
   // With no address yet on a chain the wallet isn't on, a stand-in shows an estimate. The swap still waits for a real address.
@@ -1685,7 +1685,7 @@ async function startQuote() {
     const refused = settled.filter((r) => r.status === 'rejected');
     if (!fills.length) throw refused[0].reason;
     const t = onward.ready && direction === 'L2P' ? R.target(ui.target) : R.HERE;
-    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || (t.format === 'evm' ? wallet.address : ''), route: ui.route ?? null };
+    const onwardPlan = t === R.HERE ? null : { target: t.id, recipient: ui.recipient.trim() || ownAddressOn(t), route: ui.route ?? null };
     // L→P pays the wallet, or without one the address typed in, and each swap's claim key sends the claim (design section 3.2.1).
     const owner = wallet?.address ?? ui.polygonTo.trim();
     ui.quote = { fills, refused: refused.map((r) => r.reason.message), direction, to: ui.to.trim(), owner, claimKey: direction === 'L2P', wanted: send, onward: onwardPlan, inbound: direction === 'P2L' ? ui.inboundFrom : null };
