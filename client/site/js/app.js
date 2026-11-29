@@ -806,7 +806,9 @@ function currentPlan(send) {
 }
 
 // The smallest and largest orders the shown makers can fill, at two places when that still fills, or else exact.
-function currentLimits() {
+// `ownWallet`: P→L from Polygon is also capped at the USDT0 the connected wallet holds there. From another chain it isn't: what
+// arrives there comes from elsewhere.
+function currentLimits(ownWallet = true) {
   const limits = sendLimits(planMakers(), ui.selected, settings.maxSpreadBps ?? NETWORK.maxSpreadBps, favorites());
   if (!limits) return null;
   const whole = (send) => {
@@ -817,7 +819,7 @@ function currentLimits() {
   const max = sizeDown(limits.max);
   const out = { min: whole(min) ? min : limits.min, max: whole(max) ? max : limits.max };
   // P→L can't send more than the connected wallet holds.
-  const holds = ui.direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const holds = ownWallet && ui.direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
   if (holds !== null && holds < out.max) {
     // In whole cents too, so it reads like the rest: the most the wallet holds that still fills.
     const cents = sizeDown(holds);
@@ -882,7 +884,7 @@ function bookCells(o, direction, send, fills) {
   // Only the prices this taker can reach: a tier that starts above what the connected wallet holds isn't one they can pay for. Only
   // a P→L swap's wallet is known; the Liquid side's isn't.
   const all = tiersOf(o, direction);
-  const afford = direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const afford = direction === 'P2L' && sourceOf() === R.HERE && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
   const tiers = afford === null ? all : all.filter((t, i) => i === 0 || all[i - 1].up_to < afford);
   const ladder = tiers.map((t) => `up to ${size(sizeDown(t.up_to))}: ${price(t.bps)}`).join('\n');
   const max = BigInt(pairOf(o, direction).max);
@@ -1389,9 +1391,20 @@ function updateForm() {
   form.limits = currentLimits();
   form.links.hidden = !form.limits || inbound;
   form.held.hidden = heldUnits === undefined;
-  slot(form.held, `${src.id}|${heldUnits}`, () => heldUnits !== undefined && [
+  // Max: what the wallet holds there, but no more than the book can fill once it arrives as USDT0. USDT, USDT0 and USDC arrive at
+  // about one for one, a little less after fees, so the book's largest fill caps them as it is; EURC at the route's quoted rate, once
+  // there is a quote.
+  const bookMax = inbound ? currentLimits(false)?.max : undefined;
+  const srcMax = bookMax === undefined ? undefined : src.token !== 'EURC' ? bookMax : inBest && srcAmount > 0n ? (bookMax * srcAmount) / inBest.out : undefined;
+  // Down to whole cents when capped, as the book's own Max is.
+  const fill = heldUnits !== undefined && srcMax !== undefined && srcMax < heldUnits ? (srcMax / 10000n) * 10000n : heldUnits;
+  slot(form.held, `${src.id}|${heldUnits}|${fill}`, () => heldUnits !== undefined && [
     h('span', {}, `In this wallet on ${src.name}: ${R.cents(heldUnits, 6)} ${src.token}`),
-    heldUnits > 0n && h('button', { class: 'send-limit', id: 'send-held', type: 'button', title: `Send all the ${src.token} this wallet holds on ${src.name}`, onclick: () => { ui.amount = unitsText(heldUnits, 6).replaceAll(',', ''); amountInput.value = ui.amount; updateForm(); } }, 'Max'),
+    heldUnits > 0n && h('button', {
+      class: 'send-limit', id: 'send-held', type: 'button',
+      title: fill < heldUnits ? `The most the makers shown below can fill, of the ${src.token} this wallet holds on ${src.name}` : `Send all the ${src.token} this wallet holds on ${src.name}`,
+      onclick: () => { ui.amount = unitsText(fill, 6).replaceAll(',', ''); amountInput.value = ui.amount; updateForm(); },
+    }, 'Max'),
   ]);
   if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
