@@ -2665,7 +2665,7 @@ function onwardCard(swaps) {
   const t = R.target(swaps[0].onward.target);
   const amount = swaps.reduce((n, s) => n + BigInt(s.terms.polygon_amount), 0n);
   const sent = loadOnward(order);
-  const head = [h('h3', {}, `Then: ${R.label(t)}`), h('p', { class: 'note mono onward-to' }, `To ${recipient}`)];
+  const head = [h('h3', {}, swaps[0].direct ? `To ${R.label(t)}` : `Then: ${R.label(t)}`), h('p', { class: 'note mono onward-to' }, `To ${recipient}`)];
   if (['eurc', 'cctp'].includes(sent?.route) && sent.burn_hash) return eurcCard(order, sent, head, recipient);
   if (sent?.route === 'uniswap' && sent.usdc) {
     return h('div', { class: 'card onward', id: 'onward' }, head, checklist(sent.at, onwardSteps('uniswap', sent, t, recipient)), h('p', { class: 'good onward-state' }, `Swapped on Uniswap: ${show(BigInt(sent.usdc))} USDC paid to ${short(recipient)}. `, polygonTx(sent.swap_hash)));
