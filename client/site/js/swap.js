@@ -221,6 +221,15 @@ export class Engine {
       await this.sweepClaimKey(s).catch((e) => console.warn(`the claim key's leftover POL stays there: ${e.message}`));
       return;
     }
+    // The coin already went, from another browser or device with the recovery file. With no lock of the maker's on Polygon, or one it
+    // promised never to make, only a refund could have spent it: the maker can take it only with the secret a claim reveals.
+    if (s.coin && !['refunding', 'refunded', 'done'].includes(s.state) && (s.maker_cancelled || !(await this.lock(s, 'latest')))) {
+      const spend = await this.esplora[0].outspend(s.coin.txid, s.coin.vout).catch(() => null);
+      if (spend?.spent) {
+        this.set(s, { state: 'refunded', refund_txid: spend.txid, status: 'Your coin came back: the refund was sent from another browser or device.' });
+        return;
+      }
+    }
     // The maker locked first, so it won't agree now, and the swap carries on as normal.
     if (['early_form', 'early_asked', 'early_signing'].includes(s.state) && lock) s.state = 'await_maker';
     if (s.state === 'early_asked' && now() - s.early_asked_at > EARLY_REFUND_WAIT_SECS) {

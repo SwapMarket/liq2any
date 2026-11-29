@@ -62,6 +62,20 @@ async function esplora(pathname, method, body) {
     }
     return JSON.stringify(txsByAddress.get(x[1]) ?? []);
   }
+  // As Esplora answers it: whether an output is spent, and by which transaction, from the blocks and the mempool.
+  if ((x = m(/^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/))) {
+    const spends = (t) => t.vin?.some((i) => i.txid === x[1] && i.vout === Number(x[2]));
+    for (const txid of JSON.parse(await cli('getrawmempool'))) {
+      if (spends(JSON.parse(await cli('getrawtransaction', txid, '1')))) return JSON.stringify({ spent: true, txid });
+    }
+    const tip = Number(await cli('getblockcount'));
+    for (let h = tip; h >= 0; h--) {
+      const block = JSON.parse(await cli('getblock', await cli('getblockhash', String(h)), '2'));
+      const t = block.tx.find(spends);
+      if (t) return JSON.stringify({ spent: true, txid: t.txid });
+    }
+    return JSON.stringify({ spent: false });
+  }
   if (pathname === '/tx' && method === 'POST') return cli('sendrawtransaction', body);
   throw new Error(`no such path ${pathname}`);
 }
@@ -1183,7 +1197,6 @@ async function early() {
   await elsewhere.locator('.restored-ask').waitFor({ timeout: 60000 });
   await elsewhere.locator('.early-refund').click();
   await elsewhere.locator('.swap-card[data-state="early_form"] .maker-cancelled').waitFor({ timeout: 60000 });
-  await elsewhere.context().close();
   step('restored in another browser, the swap says a refund asked for elsewhere can be asked again, and the maker answers the same');
   if (!(await page.locator('.early-go').isDisabled())) throw new Error('the refund can be asked for with no fee coin');
   const fee = await page.locator('.fee-address').innerText();
@@ -1211,6 +1224,11 @@ async function early() {
   const got = await receivedAt(to);
   if (got !== Number(swap.terms.liquid_amount)) throw new Error(`refunded ${got} units, expected ${swap.terms.liquid_amount}`);
   step('the maker agreed, and the refund paid it all back, as one signature, long before the lock height');
+  // The other browser, still at the refund form, sees the coin go and says it came back, rather than asking for a fee coin again.
+  await elsewhere.locator('.swap-card[data-state="refunded"]').waitFor({ timeout: 120000 });
+  if ((await storedSwap(elsewhere)).refund_txid !== swap.refund_txid) throw new Error('the other browser links another refund');
+  await elsewhere.context().close();
+  step('the other browser, still at its refund form, sees the refund sent from the first, and stops asking for a fee coin');
   await checkNoErrors(page);
   await page.context().close();
 }
