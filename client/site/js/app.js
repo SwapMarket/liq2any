@@ -243,10 +243,10 @@ function heldOf(t, then) {
   return heldCache.get(key).units;
 }
 
-// The picker's line under a source: what this wallet holds of it, filled in when read.
+// The picker's line under a source: what this wallet holds of it, filled in when read, and only if it holds some.
 function heldLine(t) {
   const el = h('small', { class: 'pick-held' });
-  const put = (units) => { el.textContent = units === undefined ? '' : `${R.cents(units, 6)} in this wallet`; };
+  const put = (units) => { el.textContent = units === undefined || units === 0n ? '' : `${R.cents(units, 6)} in this wallet`; };
   put(heldOf(t, put));
   return el;
 }
@@ -860,7 +860,11 @@ function sizeRange(o, direction, tiers) {
 
 // What to show for one maker: with an order typed in, the price and size of that order, and otherwise what the maker quotes.
 function bookCells(o, direction, send, fills) {
-  const tiers = tiersOf(o, direction);
+  // Only the prices this taker can reach: a tier that starts above what the connected wallet holds isn't one they can pay for. Only
+  // a P→L swap's wallet is known; the Liquid side's isn't.
+  const all = tiersOf(o, direction);
+  const afford = direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const tiers = afford === null ? all : all.filter((t, i) => i === 0 || all[i - 1].up_to < afford);
   const ladder = tiers.map((t) => `up to ${size(sizeDown(t.up_to))}: ${price(t.bps)}`).join('\n');
   const max = BigInt(pairOf(o, direction).max);
   if (fills.length) {
@@ -869,11 +873,15 @@ function bookCells(o, direction, send, fills) {
     const sent = fills.reduce((sum, f) => sum + f.send, 0n);
     return { rate: effectivePrice(fills).toFixed(4), ladder, size: size(sizeDown(sent) > 0n ? sizeDown(sent) : sizeUp(sent)) };
   }
-  if (send && send > 0n) return { rate: price(bpsAt(tiers, send < max ? send : max) ?? tiers[0].bps), ladder, size: '–' };
+  if (send && send > 0n) {
+    // What can be swapped of it: no more than the maker takes, nor than the wallet holds.
+    const reach = [max, afford].filter((v) => v !== null).reduce((a, b) => (b < a ? b : a), send);
+    return { rate: price(bpsAt(tiers, reach) ?? tiers[0].bps), ladder, size: '–' };
+  }
   return {
     rate: tiers.length > 1 ? tiers.map((t, i) => (i ? `>${size(sizeDown(tiers[i - 1].up_to))}` : `≤${size(sizeDown(t.up_to))}`) + `: ${price(t.bps)}`).join('\n') : price(tiers[0].bps),
     ladder,
-    size: sizeRange(o, direction, tiers),
+    size: sizeRange(o, direction, all),
   };
 }
 
@@ -1276,9 +1284,16 @@ function updateForm() {
   // The route chosen from the alternatives, or the first: one without custody, else the best payout.
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
   const legReady = !onwards || !!best;
-  const ready = !wallet || (filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
+  // No more than the wallet holds: on Polygon for an atomic swap, or on the other chain when the wallet itself sends from there. A
+  // deposit address can be paid from anywhere, so NEAR Intents' route isn't held to it.
+  const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
+  const holdsPolygon = !inbound && ui.direction === 'P2L' && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const overHeld = inbound ? heldUnits !== undefined && srcAmount > heldUnits && inBest && inBest.route !== 'oneclick'
+    : holdsPolygon !== null && send > holdsPolygon;
+  const ready = !wallet || (!overHeld && filled && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
   const label = !wallet ? 'Connect a Polygon wallet' : !hasAmount ? 'Enter an amount'
+    : overHeld ? (inbound ? `This wallet holds ${R.cents(heldUnits, 6)} ${src.token} on ${src.name}` : `This wallet holds ${R.cents(holdsPolygon, 6)} ${NETWORK.tokenName}`)
     : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
         : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '') : inbound ? (inBest.route === 'oneclick' ? 'Get a deposit address' : `Start from ${R.label(src)}`)
@@ -1324,7 +1339,6 @@ function updateForm() {
   refreshWalletUsdt();
   form.limits = currentLimits();
   form.links.hidden = !form.limits || inbound;
-  const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
   form.held.hidden = heldUnits === undefined;
   slot(form.held, `${src.id}|${heldUnits}`, () => heldUnits !== undefined && [
     h('span', {}, `In this wallet on ${src.name}: ${R.cents(heldUnits, 6)} ${src.token}`),
