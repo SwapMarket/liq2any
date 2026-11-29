@@ -2635,7 +2635,7 @@ function explorerLinks(s) {
   if (s.coin?.txid) {
     const add = (blinded) => {
       const spend = s.refund_txid ?? s.claim_txid;
-      box.prepend(link('explorer-coin', `${NETWORK.explorer}/tx/${s.coin.txid}${blinded}`, 'Liquid coin'),
+      box.prepend(link('explorer-coin', `${NETWORK.explorer}/tx/${s.coin.txid}${blinded}`, 'Liquid lock'),
         ...(spend ? [link('explorer-spend', `${NETWORK.explorer}/tx/${spend}${blinded}`, s.refund_txid ? 'Liquid refund' : 'Liquid claim')] : []));
     };
     // Fetched once per coin, so the history page redrawing itself doesn't make the links blink.
