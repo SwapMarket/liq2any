@@ -251,10 +251,12 @@ worth more than twice the transfer's gas; otherwise it is dust.
 **When it can't be used.**
 - **The maker sends no gas drop:** the claim key would have nothing to pay gas with. The page then needs a wallet, as today, or
   another maker.
-- **The drop doesn't cover the claim:** the page checks this before accepting, at the gas price then. If gas later rises past it,
-  the swap isn't lost:
-  - the claim is permissionless, so any wallet with POL can send it, and the rescue page offers that;
-  - so does the recovery file, which holds both the claim key and `s`.
+- **The drop doesn't cover the claim:** the page accepts a maker's drop that covers the claim at today's gas price, with no margin,
+  so a maker can set it close to the real cost (the user's decision, 2026-11-29). If gas has risen past it by the claim:
+  - a connected wallet sends the claim itself, one prompt;
+  - without one, the card asks for the POL missing at the claim address, from any wallet or exchange, and the page claims by itself
+    once it arrives;
+  - the claim is permissionless, so any wallet can send it, from the recovery file, which holds both the claim key and `s`.
 - **Onward legs:** they are sent from the taker's Polygon wallet (P10), so they still connect one.
 
 **What the taker gives up.**

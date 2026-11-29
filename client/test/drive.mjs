@@ -605,8 +605,18 @@ async function walletless() {
   step('the maker locked, and its gas drop went to the claim key');
   if (await page.locator('.one-endpoint').count()) await page.locator('.one-endpoint').check();
   const before = await tokenBalance(to);
+  // As if gas had risen past the drop: the claim key keeps almost nothing. The card asks for POL at the claim address, and once it is
+  // there the page claims by itself, with no second press.
+  await polygonRpc('anvil_setBalance', [swap.secrets.claim_address, '0x3e8']);
   await page.locator('.claim:not([disabled])').click({ timeout: 10000 });
+  await page.locator('#claim-topup').waitFor({ timeout: 30000 });
+  await page.locator('.swap-card').first().screenshot({ path: path.join(shots, 'claim-topup.png') });
+  if (!(await page.locator('.claim-address').innerText()).toLowerCase().includes(swap.secrets.claim_address.toLowerCase().slice(2, 12))) throw new Error('the card does not show the claim address');
+  if ((await storedSwap(page)).claim_hash) throw new Error('a claim was sent that the key could not pay for');
+  step('with too little POL left for the claim and no wallet, the card asks for some at the claim address, and sends nothing');
+  await polygonRpc('anvil_setBalance', [swap.secrets.claim_address, `0x${drop.toString(16)}`]);
   await waitState(page, 'done');
+  step('once POL arrives at the claim address, the page claims by itself');
   const got = await tokenBalance(to) - before;
   if (got !== BigInt(swap.terms.polygon_amount)) throw new Error(`the address received ${got}, not ${swap.terms.polygon_amount}`);
   const claimed = await storedSwap(page);

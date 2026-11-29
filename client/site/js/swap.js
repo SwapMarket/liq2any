@@ -250,6 +250,10 @@ export class Engine {
         s.state = 'await_maker';
       }
     }
+    // POL asked for at the claim address has arrived: the claim goes now, as it would have when the button was pressed.
+    if (s.state === 'ready_claim' && s.claim_topup && !s.claim_hash && await this.polygon.balance(s.secrets.claim_address) >= BigInt(s.claim_topup.total)) {
+      await this.claimOnPolygon(s).catch((e) => this.set(s, { status: e.message }));
+    }
     if (!['done', 'refund_wait', 'refund', 'refunding'].includes(s.state)) {
       // The maker's gate leaves 390 blocks when it locks, so past that it won't. With no coin, there is nothing to get back either.
       const makerGone = tip > s.terms.lock_height - 380 && !lock;
@@ -296,8 +300,10 @@ export class Engine {
     // A claim pays a blocked address all the same, and the coins would be stuck there.
     if (await this.polygon.isBlocked(NETWORK.token, s.polygon_owner)) throw new Error('Tether has blocked the address this swap pays, so the secret stays hidden. You will be refunded on Liquid.');
     const data = W.build_claim_call(s.lock_id, W.revealed_value(s.secrets.lock_secret));
-    // The swap's own claim key sends it whenever there is one, wallet or not: no prompt to reject once the secret is out.
-    if (s.secrets.claim_key) return this.claimWithKey(s, data);
+    // The swap's own claim key sends it whenever there is one, wallet or not: no prompt to reject once the secret is out. Only when gas
+    // has risen past what the drop pays does a connected wallet send it instead.
+    if (s.secrets.claim_key && await this.claimWithKey(s, data)) return;
+    if (!wallet) return;
     const call = { from: wallet.address, to: NETWORK.escrow, data };
     await this.polygon.simulate(call);
     this.set(s, { status: `Waiting for ${wallet.name} to send the claim…` });
@@ -323,7 +329,15 @@ export class Engine {
     if (s.claim_fee && maxFee < (BigInt(s.claim_fee) * 5n) / 4n) maxFee = (BigInt(s.claim_fee) * 5n) / 4n;
     if (maxFee * gas > held) maxFee = held / gas;
     if (maxFee < gasPrice) {
-      throw new Error(`The POL the maker sent for the claim no longer covers it at today's gas price. Send a little POL to ${from}, this swap's claim address, or connect any Polygon wallet: anyone may send the claim, and it pays only you.`);
+      // Gas rose since the maker's lock. A connected wallet sends the claim itself; without one, the card asks for a little POL at the
+      // claim address, from anywhere, and the claim goes as soon as it arrives (tickL2P).
+      const total = (gas * gasPrice * 5n) / 4n;
+      if (this.getWallet()) {
+        this.set(s, { claim_topup: null, status: 'Gas has risen past the POL the maker sent, so your wallet sends the claim.' });
+        return false;
+      }
+      this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString() }, status: '' });
+      return false;
     }
     const priority = tip < maxFee ? tip : maxFee;
     const raw = W.sign_polygon_tx(JSON.stringify({
@@ -332,7 +346,8 @@ export class Engine {
     }));
     this.set(s, { status: 'Sending the claim…' });
     const hash = await this.polygon.rpc('eth_sendRawTransaction', [raw]);
-    this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now(), claim_fee: maxFee.toString() });
+    this.set(s, { status: 'Claim sent, waiting for Polygon to finalize it.', claim_hash: hash, claim_sent_at: now(), claim_fee: maxFee.toString(), claim_topup: null });
+    return true;
   }
 
   // After the claim, what is left of the drop goes to the recipient, if it is worth more than twice the transfer's gas. Otherwise it is

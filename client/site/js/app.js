@@ -1502,10 +1502,11 @@ function quoteView() {
 async function acceptFill(f, q, order, tip) {
   const { n } = f;
   // The claim is sent from this wallet. Without POL from the maker, it needs its own.
-  // The claim key has only the maker's drop to pay the claim with: about 130,000 gas, with room for the price to rise by half. A drop
-  // too small for that leaves the claim to the wallet, and without one the swap can't go ahead.
+  // The claim key pays the claim, about 130,000 gas, from the maker's drop: enough at today's price is enough to start. If gas rises past
+  // it by the claim, a wallet sends the claim instead, or POL is added at the claim address. A drop too small even now leaves the claim
+  // to the wallet, and without one the swap can't go ahead.
   const drop = BigInt(f.quote.gas_drop);
-  const keyed = q.claimKey && drop >= 130000n * ((BigInt(await polygon.rpc('eth_gasPrice')) * 3n) / 2n);
+  const keyed = q.claimKey && drop >= 130000n * BigInt(await polygon.rpc('eth_gasPrice'));
   if (q.claimKey && !keyed && !wallet) throw new Error(`This maker sends ${drop === 0n ? 'no' : 'too little'} POL to pay for the claim, so this swap needs a wallet. Connect one, or choose another maker. Nothing was sent for that swap.`);
   if (q.direction === 'L2P' && !keyed && drop === 0n && await polygon.balance(q.owner) < NETWORK.minPolWei) {
     throw new Error('This maker sends no POL for the claim, and this wallet has too little to pay for it, so nothing was sent for that swap.');
@@ -2108,7 +2109,12 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
-        s.secrets.claim_key ? h('p', { class: 'note' }, `No wallet prompt: this page sends the claim itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`) : walletView(),
+        ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: this page sends the claim itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
+          : s.claim_topup && !wallet ? [
+            h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} or a little more to this swap's claim address, from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
+            copyable('claim-address', s.secrets.claim_address, s.secrets.claim_address, 'Claim address'),
+            ...[walletView()].flat(),
+          ] : [walletView()].flat()),
         claim,
         s.status && h('p', { class: 'status' }, s.status),
       ];
