@@ -2155,6 +2155,14 @@ function addressText(text) {
 }
 
 // A value to pay. It copies just the value, without the asset's name.
+// The claim address as a QR code, for a phone wallet to pay. Kept from the first drawing, so the redraws every few seconds reuse it.
+function claimAddressQr(address) {
+  const box = h('div', { class: 'deposit-qr', 'data-live': '' });
+  if (qrCache.has(address)) box.append(qrCache.get(address).cloneNode(true));
+  else qrView(address).then((qr) => { qrCache.set(address, qr); box.append(qr.cloneNode(true)); }).catch(() => {});
+  return box;
+}
+
 // A deposit's page on NEAR Intents' own explorer, where its status shows (explorer.near-intents.org/transactions/<deposit address>).
 // With it, NEAR Intents' own contact, the Telegram its documentation links (docs.near-intents.org, 2026-11-29).
 const nearStatusLink = (deposit) => deposit && h('p', { class: 'note' },
@@ -2508,6 +2516,7 @@ function swapBody(s) {
             h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} to this swap's claim address (the shortfall, and a quarter of the claim's cost more, for the price to move), from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
             shortfall,
             copyable('claim-address', s.secrets.claim_address, s.secrets.claim_address, 'Claim address'),
+            claimAddressQr(s.secrets.claim_address),
             ...[walletView()].flat(),
           ] : s.claim_topup && wallet ? [
             h('p', { class: 'warn', id: 'claim-by-wallet' }, `Gas has risen past the POL the maker sent for the claim, so your connected wallet sends it and pays its gas: press Claim, and approve in ${wallet.name}. What the maker sent comes back to you afterwards.`),
