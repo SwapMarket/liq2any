@@ -189,7 +189,7 @@ function pickSource() {
     close();
     updateForm();
   };
-  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : null);
+  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
   const via = (t) => [own(t), own(t) && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${ui.source === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
@@ -223,6 +223,7 @@ function heldAt(t) {
   if (t === R.HERE) return { reader: polygon, token: NETWORK.token };
   if (t.oftIn) return { reader: readerFor(t.oftIn), token: t.oftIn.token };
   if (t.cctpIn) return { reader: readerFor(t.cctpIn), token: t.token === 'EURC' ? t.cctpIn.eurc : t.cctpIn.usdc };
+  if (t.uniIn) return { reader: polygon, token: R.POLYGON_DEX.usdc };
   return null;
 }
 const heldCache = new Map();
@@ -293,6 +294,18 @@ async function startInbound() {
       id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'cctp-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
       owner: wallet.address, to: ui.to.trim(), expected: best.out.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
       text: src.token === 'EURC' ? 'Ready: first, sell the EURC for USDC.' : 'Ready: first, send the USDC to Polygon.',
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+    return;
+  }
+  // USDC already on Polygon: the last step of the CCTP way in alone, as if Circle had just minted it.
+  if (best?.route === 'uniswap-in') {
+    const amount = unitsIn(ui.amount, 6).toString();
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'cctp-in', here: true, source: src.id, amount, minted: amount,
+      owner: wallet.address, to: ui.to.trim(), expected: best.out.toString(), created_at: now(), state: 'start', text: 'Ready: swap the USDC to USDT0 on Uniswap.',
     };
     saveInbound(rec);
     ui.inbound = rec.id;
@@ -410,7 +423,7 @@ async function runCctpIn(id, say) {
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const dest = src.cctpIn;
   if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
-  const reader = readerFor(dest);
+  const reader = dest && readerFor(dest);
   const ride = { chain: dest };
   if (src.token === 'EURC' && !rec.usdc) {
     if (rec.cow_uid) return;
@@ -420,7 +433,7 @@ async function runCctpIn(id, say) {
     save({ cow_uid: uid, state: 'selling', text: `CoW order placed: ${show(BigInt(rec.amount))} EURC for at least ${R.cents(buyAmount, 6)} USDC. Waiting for a solver…` });
     return;
   }
-  if (!rec.burn_hash) {
+  if (!rec.burn_hash && !rec.here) {
     const usdc = BigInt(rec.usdc ?? rec.amount);
     const held = await reader.tokenBalance(dest.usdc, rec.owner);
     if (held < usdc) throw new Error(`Your wallet on ${dest.name} holds ${show(held)} USDC, less than ${show(usdc)}.`);
@@ -493,8 +506,8 @@ function cctpInCard(rec) {
   const status = h('p', { class: 'status', id: 'inbound-status' });
   const next = rec.state === 'delivered' ? null
     : src.token === 'EURC' && !rec.usdc ? (rec.cow_uid ? null : `Sell ${show(BigInt(rec.amount))} EURC for USDC (2 signatures, no gas)`)
-      : !rec.burn_hash ? `Send the USDC to Polygon through CCTP (needs a little ${dest.chainParams.nativeCurrency.symbol} on ${dest.name})`
-        : rec.minted ? 'Swap the USDC to USDT0 on Polygon' : null;
+      : rec.minted ? 'Swap the USDC to USDT0 on Polygon'
+        : !rec.burn_hash ? `Send the USDC to Polygon through CCTP (needs a little ${dest.chainParams.nativeCurrency.symbol} on ${dest.name})` : null;
   const run = async (button) => {
     button.disabled = true;
     try {
@@ -511,14 +524,14 @@ function cctpInCard(rec) {
     h('h2', {}, `From ${R.label(src)}`),
     checklist(rec.created_at, [
       src.token === 'EURC' && [`Sell ${show(BigInt(rec.amount))} EURC for USDC on CoW, on ${dest.name}`, !!rec.usdc, rec.sold_at],
-      ['Send the USDC to Polygon through Circle\'s CCTP', !!rec.burn_hash, rec.burned_at],
-      ['Circle mints it to your Polygon wallet', !!rec.minted, rec.minted_at],
+      !rec.here && ['Send the USDC to Polygon through Circle\'s CCTP', !!rec.burn_hash, rec.burned_at],
+      !rec.here && ['Circle mints it to your Polygon wallet', !!rec.minted, rec.minted_at],
       ['Swap it to USDT0 on Uniswap', !!rec.amount_out, rec.swapped_at],
       [`Swap to L-USDt, to ${short(rec.to)}`, false],
     ].filter(Boolean)),
-    h('p', { class: 'note' }, R.TRUST['cctp-in']),
+    h('p', { class: 'note' }, R.TRUST[rec.here ? 'uniswap-in' : 'cctp-in']),
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
-    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status],
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     rec.state === 'delivered' && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }
@@ -624,7 +637,7 @@ function usdt0InCard(rec) {
     h('p', { class: 'note' }, R.TRUST['usdt0-in']),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : rec.state === 'problem' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
-    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status],
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }

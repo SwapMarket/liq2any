@@ -373,12 +373,33 @@ AVALANCHE.eurcPermitName = 'Euro Coin';
 ETHEREUM.eurcPermitName = 'Euro Coin';
 // Without custody, from USDC and EURC on these chains: EURC sold for USDC through a gasless CoW order, then CCTP to Polygon, then
 // Uniswap to USDT0. The burn on the source chain needs a little of its own gas.
-const CCTP_IN = { base: BASE, avax: AVALANCHE, eth: ETHEREUM };
+// Arbitrum and OP Mainnet, only as sources. Checked 2026-11-29 on each: native USDC, "USD Coin" version 2 with 6 decimals, and
+// CCTP's TokenMessengerV2 at the same address; Circle's fast fee to Polygon 1.4 and 1.3 bps, plus 0.058 USDC forwarding; and each
+// endpoint resolving through Quad9 and allowing a page's calls.
+export const ARBITRUM = {
+  name: 'Arbitrum', domain: 3, chainId: 42161,
+  chainParams: { chainId: '0xa4b1', chainName: 'Arbitrum One', nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: ['https://arb1.arbitrum.io/rpc'], blockExplorerUrls: ['https://arbiscan.io'] },
+  walletConnectChain: 'eip155:42161',
+  rpc: ['https://arb1.arbitrum.io/rpc', 'https://arb-one.api.pocket.network', 'https://42161.rpc.thirdweb.com'],
+  explorer: (hash) => `https://arbiscan.io/tx/${hash}`, explorerName: 'Arbiscan',
+  usdc: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+};
+export const OPTIMISM = {
+  name: 'Optimism', domain: 2, chainId: 10,
+  chainParams: { chainId: '0xa', chainName: 'OP Mainnet', nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: ['https://mainnet.optimism.io'], blockExplorerUrls: ['https://optimistic.etherscan.io'] },
+  walletConnectChain: 'eip155:10',
+  rpc: ['https://mainnet.optimism.io', 'https://op.api.pocket.network', 'https://10.rpc.thirdweb.com'],
+  explorer: (hash) => `https://optimistic.etherscan.io/tx/${hash}`, explorerName: 'Optimistic Etherscan',
+  usdc: '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85',
+};
+const CCTP_IN = { base: BASE, avax: AVALANCHE, eth: ETHEREUM, arb: ARBITRUM, op: OPTIMISM };
 for (const t of TARGETS) if ((t.token === 'USDC' || t.token === 'EURC') && CCTP_IN[t.chain]) t.cctpIn = CCTP_IN[t.chain];
+// USDC already on Polygon needs only the swap to USDT0, by the taker's own wallet.
+TARGETS.find((t) => t.id === 'usdc-pol').uniIn = true;
 
 // What a P→L swap can start from: USDT0 on Polygon itself, a token a route without custody brings in, or one NEAR Intents takes in.
-export const SOURCES = TARGETS.filter((t) => t.oneclick || t.cctpIn);
-export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn;
+export const SOURCES = TARGETS.filter((t) => t.oneclick || t.cctpIn || t.uniIn);
+export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn || !!t.uniIn;
 
 // CCTP from `domain` to Polygon, fast: Circle's fee in basis points, rounded up, and the forwarding service's "high" tier.
 export async function cctpInFee(amount, domain) {
@@ -415,6 +436,7 @@ async function quoteOneclickIn(src, amount, recipient, refundTo, { oneclick }) {
 export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const tries = [];
   if (src.cctpIn) tries.push(quoteCctpIn(src, BigInt(amount), recipient, deps));
+  if (src.uniIn) tries.push(quoteUsdcToUsdt0(deps.polygon, deps.W, BigInt(amount)).then((out) => ({ route: 'uniswap-in', out, secs: 10 })));
   if (src.oftIn) tries.push(quoteUsdt0In(src, amount, recipient, deps));
   if (src.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id)) tries.push(quoteOneclickIn(src, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
@@ -478,4 +500,6 @@ export async function quoteUsdt0In(src, amount, owner, deps) {
 export { POLYGON_EID };
 
 ROUTE_NAMES['usdt0-in'] = 'USDT0 bridge';
+ROUTE_NAMES['uniswap-in'] = 'Uniswap';
+TRUST['uniswap-in'] = 'Without custody: your Polygon wallet swaps the USDC for USDT0 on Uniswap, in one transaction with a minimum. Then the swap to Liquid is atomic, as always.';
 TRUST['usdt0-in'] = 'Without custody: your wallet sends it through USDT0\'s own bridge to the same wallet on Polygon, paying LayerZero in that chain\'s gas. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer, and takes about 15 to 20 minutes to arrive. Then the swap to Liquid is atomic, as always.';

@@ -534,7 +534,8 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   as the order's pre-hook. Up to four prompts on Polygon, then one or two on Base. From eth2base and sol2base.
 - **Into Liquid** (X→L, P13): the USDT0 first reaches the taker's Polygon wallet, then the atomic swap, prefilled. Two routes,
   the one without custody first (the user's decision, 2026-11-29):
-  - **without custody**, from USDC or EURC on Base, Avalanche or Ethereum: EURC sold for USDC through a gasless CoW order, then
+  - **without custody**, from USDC on Polygon (only the Uniswap swap), from USDC on Arbitrum or Optimism, and from USDC or EURC on
+    Base, Avalanche or Ethereum: EURC sold for USDC through a gasless CoW order, then
     the taker's wallet burns it with CCTP (fast) to its own address on Polygon, which needs a little gas on the source chain, then
     Uniswap to USDT0;
   - **without custody**, from USDT0 on 15 of its chains, and from Tether's USDT on Ethereum through its adapter: the taker's
