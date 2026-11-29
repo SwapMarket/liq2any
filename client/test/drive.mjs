@@ -522,7 +522,7 @@ async function l2p() {
   step('the page signed the maker’s claim, and sees its lock');
   // With one endpoint and no consent, the page's own claim key waits too: the secret stays hidden, ticks or not.
   await new Promise((r) => setTimeout(r, 8000));
-  if (!(await page.locator('.claim').isDisabled())) throw new Error('Claim is on with one endpoint and no consent');
+  if (await page.locator('.claim').count()) throw new Error('a Claim button, though the claim key claims by itself');
   if (await state(page) !== 'ready_claim' || (await storedSwap(page)).claim_hash) throw new Error('claimed with one endpoint and no consent');
   step('with one Polygon endpoint and the box unticked, nothing is claimed, by press or by itself, and the secret stays hidden');
   await openSettings(page);
