@@ -1,6 +1,7 @@
 // The Polygon wallet: extensions announced through EIP-6963 (or the one at window.ethereum), or a phone through WalletConnect. The
 // page holds no Polygon key. It asks the wallet to send a call it built, `{to, data}`, after checking it would succeed.
 import { NETWORK } from './config.js';
+import { WC_SOLANA, WC_TRON } from './nonevm.js';
 
 const found = new Map();
 
@@ -87,6 +88,17 @@ const METHODS = ['eth_sendTransaction', 'eth_signTypedData_v4', 'wallet_switchEt
 // Base, Avalanche and Ethereum, and the chains USDT0's bridge brings it in from (routes.js OFT_IN).
 const EXTRA_CHAINS = ['eip155:8453', 'eip155:43114', 'eip155:1', ...[42161, 10, 9745, 80094, 143, 196, 5000, 57073, 130, 999, 1329, 14, 30, 2818, 4326].map((id) => `eip155:${id}`)];
 
+// On mainnet the session also asks, as optional, for the other chains a swap can start from that WalletConnect reaches: Solana and
+// Tron (CAIP-2 ids as sol2tron uses them). Their accounts are read for balances and a refund address; signing there isn't wired yet,
+// so the methods are asked for now only so the session needn't change when it is.
+const OTHER_NAMESPACES = {
+  solana: { chains: [WC_SOLANA], methods: ['solana_signTransaction'], events: [] },
+  tron: { chains: [WC_TRON], methods: ['tron_signTransaction'], events: [] },
+};
+
+// The address a session shares on a non-EVM chain, or null.
+const accountOn = (session, namespace, chain) => session.namespaces[namespace]?.accounts?.find((a) => a.startsWith(`${chain}:`))?.split(':')[2] ?? null;
+
 function walletConnectWallet(client, session) {
   const chain = NETWORK.walletConnectChain;
   const account = session.namespaces.eip155?.accounts?.find((a) => a.startsWith(`${chain}:`));
@@ -110,13 +122,18 @@ function walletConnectWallet(client, session) {
       return client.request({ topic: session.topic, chainId: to?.walletConnectChain ?? current, request: { method, params } });
     },
   };
-  return wrap(session.peer.metadata.name, address, provider);
+  const w = wrap(session.peer.metadata.name, address, provider);
+  w.accounts = { solana: accountOn(session, 'solana', WC_SOLANA), tron: accountOn(session, 'tron', WC_TRON) };
+  return w;
 }
 
 export async function connectWalletConnect(projectId, showUri) {
   const client = await walletConnectClient(projectId);
   const { uri, approval } = await client.connect({
-    optionalNamespaces: { eip155: { chains: [NETWORK.walletConnectChain, ...(NETWORK.name === 'mainnet' ? EXTRA_CHAINS : [])], methods: METHODS, events: ['chainChanged', 'accountsChanged'] } },
+    optionalNamespaces: {
+      eip155: { chains: [NETWORK.walletConnectChain, ...(NETWORK.name === 'mainnet' ? EXTRA_CHAINS : [])], methods: METHODS, events: ['chainChanged', 'accountsChanged'] },
+      ...(NETWORK.name === 'mainnet' ? OTHER_NAMESPACES : {}),
+    },
   });
   if (uri) showUri(uri);
   const session = await approval().catch((e) => {

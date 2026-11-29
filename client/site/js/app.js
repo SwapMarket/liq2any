@@ -5,6 +5,7 @@ import { Esplora, Polygon } from './chain.js';
 import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan.js';
 import * as R from './routes.js';
 import * as OC from './oneclick.js';
+import * as NE from './nonevm.js';
 import { Relays } from './relay.js';
 import { CANCELLABLE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
@@ -224,7 +225,18 @@ function heldAt(t) {
   if (t.oftIn) return { reader: readerFor(t.oftIn), token: t.oftIn.token };
   if (t.cctpIn) return { reader: readerFor(t.cctpIn), token: t.token === 'EURC' ? t.cctpIn.eurc : t.cctpIn.usdc };
   if (t.uniIn) return { reader: polygon, token: R.POLYGON_DEX.usdc };
+  // Solana and Tron: when the WalletConnect session shared an account there (wallet.js), read at that address.
+  const owner = ownAddressOn(t);
+  if (owner && t.format === 'solana') return { owner, reader: { tokenBalance: (mint, who) => NE.solanaTokenBalance(mint, who) }, token: t.oneclick.contract };
+  if (owner && t.format === 'tron') return { owner, reader: { tokenBalance: (contract, who) => NE.tronTokenBalance(contract, who) }, token: t.oneclick.contract };
   return null;
+}
+
+// The connected wallet's own address on a source's chain: its EVM address, or the Solana or Tron account its session shared.
+function ownAddressOn(t) {
+  if (!wallet) return '';
+  if (t === R.HERE || t.format === 'evm') return wallet.address;
+  return wallet.accounts?.[t.format] ?? '';
 }
 const heldCache = new Map();
 
@@ -241,7 +253,7 @@ function sourceChain(t) {
 const gasCache = new Map();
 function gasOf(t, then) {
   const at = heldAt(t);
-  if (!wallet || !at) return undefined;
+  if (!wallet || !at || !at.reader.balance) return undefined;
   const key = `${t.id}|${wallet.address}`;
   const c = gasCache.get(key);
   if (!c || (!c.reading && Date.now() - c.at > 20_000)) {
@@ -264,12 +276,12 @@ const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${sy
 function heldOf(t, then) {
   const at = heldAt(t);
   if (!wallet || !at) return undefined;
-  const key = `${t.id}|${wallet.address}`;
+  const key = `${t.id}|${at.owner ?? wallet.address}`;
   const c = heldCache.get(key);
   if (!c || (!c.reading && Date.now() - c.at > 20_000)) {
     const entry = { units: c?.units, at: Date.now(), reading: true };
     heldCache.set(key, entry);
-    at.reader.tokenBalance(at.token, wallet.address)
+    at.reader.tokenBalance(at.token, at.owner ?? wallet.address)
       .then((units) => { Object.assign(entry, { units, reading: false, at: Date.now() }); then?.(units); })
       .catch(() => { entry.reading = false; });
   }
@@ -356,7 +368,7 @@ async function startInbound() {
     return;
   }
   const amount = unitsIn(ui.amount, src.oneclick.decimals);
-  const refundTo = ui.refund.trim() || (src.format === 'evm' ? wallet.address : '');
+  const refundTo = ui.refund.trim() || ownAddressOn(src);
   const to = ui.to.trim();
   const shown = onward.inbound?.out ?? 0n;
   try {
@@ -1359,7 +1371,7 @@ function updateForm() {
   const inbound = src !== R.HERE;
   // EURC and USDC are 6 decimals; only NEAR Intents' list says otherwise for a few (Stellar's USDC, 7).
   const srcAmount = inbound ? unitsIn(ui.amount, src.oneclick?.decimals ?? 6) : null;
-  const ownRefund = inbound && src.format === 'evm' && wallet ? wallet.address : '';
+  const ownRefund = inbound ? ownAddressOn(src) : '';
   const refundTo = inbound ? ui.refund.trim() || ownRefund : '';
   const refundProblem = inbound && refundTo ? R.addressProblem(src, refundTo, W.polygon_address_problem) : '';
   const refundQuote = refundTo || (inbound ? R.STAND_IN[src.format] ?? '' : '');
