@@ -903,7 +903,7 @@ function newBookRow(maker) {
   row.el = h('tr', { onclick: () => { ui.selected = ui.selected === maker ? null : maker; updateForm(); } },
     h('td', { class: 'mono', title: maker },
       h('div', { class: 'maker-cell' }, star, h('span', {}, short(maker)),
-        vetted && h('span', { class: 'vetted', title: `Vetted by SwapMarket: ${vetted.name}`, 'aria-label': 'Vetted by SwapMarket' }, '✓'))),
+        vetted && h('span', { class: 'vetted', title: 'Vetted by SwapMarket', 'aria-label': 'Vetted by SwapMarket' }, '✓'))),
     row.rate, row.size);
   return row;
 }

@@ -5,11 +5,11 @@
 export const VETTED_MAKERS = {
   testnet: [
     // Added 2026-11-28: the VPS maker on Liquid testnet and Amoy.
-    { key: '0cfa38072eeaf44dde5352c5130c8763b63785618cc06d217578eac152ce91e6', name: 'Testnet maker' },
+    { key: '0cfa38072eeaf44dde5352c5130c8763b63785618cc06d217578eac152ce91e6' },
   ],
   mainnet: [
     // Added 2026-11-28: the Raspberry Pi maker, first on mainnet.
-    { key: 'e1d4db6b08fc2263683eae5b27b775f0b1cc3013000d41fbab6e19c40db556bf', name: 'First mainnet maker' },
+    { key: 'e1d4db6b08fc2263683eae5b27b775f0b1cc3013000d41fbab6e19c40db556bf' },
   ],
 };
 
