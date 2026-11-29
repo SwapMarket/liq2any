@@ -250,9 +250,12 @@ export class Engine {
         s.state = 'await_maker';
       }
     }
-    // POL asked for at the claim address has arrived: the claim goes now, as it would have when the button was pressed.
-    if (s.state === 'ready_claim' && s.claim_topup && !s.claim_hash && await this.polygon.balance(s.secrets.claim_address) >= BigInt(s.claim_topup.total)) {
-      await this.claimOnPolygon(s).catch((e) => this.set(s, { status: e.message }));
+    // The claim key needs no prompt, so the claim goes by itself as soon as the lock checks out: at once, again if it hasn't been mined
+    // in 90 s, or when POL asked for at the claim address has arrived. claimOnPolygon makes every check a press would.
+    if (s.state === 'ready_claim' && s.secrets.claim_key) {
+      const due = s.claim_hash ? now() - (s.claim_sent_at ?? 0) >= 90
+        : !s.claim_topup || await this.polygon.balance(s.secrets.claim_address) >= BigInt(s.claim_topup.total);
+      if (due) await this.claimOnPolygon(s, { auto: true }).catch((e) => this.set(s, { status: e.message }));
     }
     if (!['done', 'refund_wait', 'refund', 'refunding'].includes(s.state)) {
       // The maker's gate leaves 390 blocks when it locks, so past that it won't. With no coin, there is nothing to get back either.
@@ -288,7 +291,8 @@ export class Engine {
     this.save(s);
   }
 
-  async claimOnPolygon(s) {
+  // `auto`: sent by the page itself (tickL2P), which never opens a wallet prompt; only a press does.
+  async claimOnPolygon(s, { auto = false } = {}) {
     const wallet = this.getWallet();
     if (!wallet && !s.secrets.claim_key) throw new Error('Connect a Polygon wallet to send the claim.');
     const blockMs = await this.blockMs();
@@ -303,7 +307,7 @@ export class Engine {
     // The swap's own claim key sends it whenever there is one, wallet or not: no prompt to reject once the secret is out. Only when gas
     // has risen past what the drop pays does a connected wallet send it instead.
     if (s.secrets.claim_key && await this.claimWithKey(s, data)) return;
-    if (!wallet) return;
+    if (!wallet || auto) return;
     const call = { from: wallet.address, to: NETWORK.escrow, data };
     await this.polygon.simulate(call);
     this.set(s, { status: `Waiting for ${wallet.name} to send the claim…` });
@@ -332,11 +336,8 @@ export class Engine {
       // Gas rose since the maker's lock. A connected wallet sends the claim itself; without one, the card asks for a little POL at the
       // claim address, from anywhere, and the claim goes as soon as it arrives (tickL2P).
       const total = (gas * gasPrice * 5n) / 4n;
-      if (this.getWallet()) {
-        this.set(s, { claim_topup: null, status: 'Gas has risen past the POL the maker sent, so your wallet sends the claim.' });
-        return false;
-      }
-      this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString() }, status: '' });
+      const status = this.getWallet() ? 'Gas has risen past the POL the maker sent, so the claim needs your wallet: press Claim.' : '';
+      this.set(s, { claim_topup: { total: total.toString(), more: (total - held).toString() }, status });
       return false;
     }
     const priority = tip < maxFee ? tip : maxFee;

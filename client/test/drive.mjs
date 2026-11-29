@@ -386,13 +386,10 @@ async function split() {
   step('one recovery file covers both, and two exact payments to two addresses add up to the order');
   await page.locator('.one-endpoint').first().waitFor({ timeout: 240000 });
   await page.locator('.one-endpoint').first().check();
-  for (let i = 0; i < 2; i++) {
-    await page.locator('.swap-card[data-state="ready_claim"] .claim').first().waitFor({ timeout: 240000 });
-    await page.locator('.swap-card[data-state="ready_claim"] .claim').first().click();
-    await page.locator('.swap-card[data-state="done"]').nth(i).waitFor({ timeout: 120000 });
-  }
+  // Each swap's claim key claims by itself once its lock checks out, with no press.
+  await page.locator('.swap-card[data-state="done"]').nth(1).waitFor({ timeout: 360000 });
   await page.screenshot({ path: path.join(shots, 'split-done.png'), fullPage: true });
-  step('both swaps claimed');
+  step('both swaps claimed by themselves');
   await reportSwaps(page);
   await checkNoErrors(page);
   await page.context().close();
@@ -509,33 +506,18 @@ async function l2p() {
   await waitState(page, 'ready_claim');
   await page.screenshot({ path: path.join(shots, 'claim.png') });
   step('the page signed the maker’s claim, and sees its lock');
-  const setSecond = async (url) => {
-    await openSettings(page);
-    await page.locator('#s-p2').fill(url);
-    await page.locator('dialog .btn', { hasText: 'Save' }).click();
-  };
-  await setSecond(SECOND_RPC);
-  await page.locator('.one-endpoint').waitFor({ state: 'detached', timeout: 5000 });
-  await setSecond('');
-  await page.locator('.one-endpoint').waitFor({ timeout: 5000 });
-  step('Settings opens from the gear on the claim page, and a second endpoint set there takes effect at once');
+  // With one endpoint and no consent, the page's own claim key waits too: the secret stays hidden, ticks or not.
+  await new Promise((r) => setTimeout(r, 8000));
   if (!(await page.locator('.claim').isDisabled())) throw new Error('Claim is on with one endpoint and no consent');
-  if (await state(page) !== 'ready_claim') throw new Error('claimed with one endpoint and no consent');
-  step('with one Polygon endpoint and the box unticked, Claim stays off and the secret stays hidden');
-  await page.locator('.one-endpoint').check();
-  // A slow endpoint: the press shows at once, not only when the wallet is asked.
-  const slow = (url) => url.href.startsWith(RPC);
-  await page.route(slow, async (route) => { await new Promise((r) => setTimeout(r, 3000)); await route.fallback(); });
-  await page.locator('.claim:not([disabled])').click({ timeout: 5000 });
-  await page.locator('.pressed', { hasText: 'Checking the lock' }).waitFor({ timeout: 1000 });
-  if (await page.locator('.claim').count()) throw new Error('Claim can be pressed twice');
-  await page.unroute(slow);
-  step('a pressed Claim says so at once, even while the endpoint is slow');
-  // Once sent, the card says so until Polygon finalizes it, rather than offering the button again as if the press hadn't counted.
-  await page.locator('.claim-sent, .swap-card[data-state="done"]').first().waitFor({ timeout: 60000 });
-  if (await page.locator('.swap-card[data-state="ready_claim"] .claim').count()) throw new Error('Claim was offered again once the claim was sent');
+  if (await state(page) !== 'ready_claim' || (await storedSwap(page)).claim_hash) throw new Error('claimed with one endpoint and no consent');
+  step('with one Polygon endpoint and the box unticked, nothing is claimed, by press or by itself, and the secret stays hidden');
+  await openSettings(page);
+  await page.locator('#s-p2').fill(SECOND_RPC);
+  await page.locator('dialog .btn', { hasText: 'Save' }).click();
+  await page.locator('.one-endpoint').waitFor({ state: 'detached', timeout: 5000 });
+  step('Settings opens from the gear on the claim page, and a second endpoint set there takes effect at once');
   await waitState(page, 'done');
-  step('a sent claim says it is waiting for Polygon, and the swap finishes without another press');
+  step('with two endpoints agreeing, the page claimed by itself with the claim key, with no press and no wallet prompt');
   await page.screenshot({ path: path.join(shots, 'done.png') });
   const claimed = await storedSwap(page);
   const gas = BigInt(await polygonRpc('eth_getBalance', [ownerAddress, 'latest']));
@@ -603,12 +585,11 @@ async function walletless() {
   const drop = BigInt(await polygonRpc('eth_getBalance', [swap.secrets.claim_address, 'latest']));
   if (drop === 0n) throw new Error('the gas drop did not reach the claim key');
   step('the maker locked, and its gas drop went to the claim key');
-  if (await page.locator('.one-endpoint').count()) await page.locator('.one-endpoint').check();
   const before = await tokenBalance(to);
-  // As if gas had risen past the drop: the claim key keeps almost nothing. The card asks for POL at the claim address, and once it is
-  // there the page claims by itself, with no second press.
+  // As if gas had risen past the drop: the claim key keeps almost nothing. Once the box allows one endpoint, the page tries to claim
+  // by itself, and the card asks for POL at the claim address instead; once it is there, the page claims, with no press at all.
   await polygonRpc('anvil_setBalance', [swap.secrets.claim_address, '0x3e8']);
-  await page.locator('.claim:not([disabled])').click({ timeout: 10000 });
+  if (await page.locator('.one-endpoint').count()) await page.locator('.one-endpoint').check();
   await page.locator('#claim-topup').waitFor({ timeout: 30000 });
   await page.locator('.swap-card').first().screenshot({ path: path.join(shots, 'claim-topup.png') });
   if (!(await page.locator('.claim-address').innerText()).toLowerCase().includes(swap.secrets.claim_address.toLowerCase().slice(2, 12))) throw new Error('the card does not show the claim address');
@@ -917,8 +898,9 @@ async function walletStays() {
 // The wallet comes up short, as the Polygon endpoint reports it, so no quote should even be asked for.
 async function p2lBalance() {
   const zero = `0x${'0'.repeat(64)}`;
-  for (const [short, want] of [
-    [(b) => b?.method === 'eth_call' && b.params[0].data.startsWith(BALANCE_OF), /holds 0 tUSDT0, and this order needs/],
+  for (const [short, want, early] of [
+    // Short of the token, the form itself won't start it: its button says what the wallet holds.
+    [(b) => b?.method === 'eth_call' && b.params[0].data.startsWith(BALANCE_OF), /This wallet holds 0/i, true],
     [(b) => b?.method === 'eth_getBalance', /needs a little POL to pay for each lock/],
   ]) {
     const page = await newPage();
@@ -932,9 +914,13 @@ async function p2lBalance() {
     await page.locator('tbody tr').first().waitFor({ timeout: 30000 });
     await page.locator('#amount').fill(env.AMOUNT);
     await page.locator('#to').fill(await walletCli('getnewaddress'));
-    await page.locator('#go:not(:disabled)').click();
-    await page.locator('#banner:not([hidden])', { hasText: want }).waitFor({ timeout: 10000 });
-    await page.locator('#go').waitFor({ timeout: 3000 });
+    if (early) {
+      await page.locator('#go:disabled', { hasText: want }).waitFor({ timeout: 10000 });
+    } else {
+      await page.locator('#go:not(:disabled)').click();
+      await page.locator('#banner:not([hidden])', { hasText: want }).waitFor({ timeout: 10000 });
+      await page.locator('#go').waitFor({ timeout: 3000 });
+    }
     if (await page.locator('#accept').count()) throw new Error('quoted an order the wallet can\'t pay');
     await page.context().close();
   }

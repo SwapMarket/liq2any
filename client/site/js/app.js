@@ -2109,7 +2109,7 @@ function swapBody(s) {
             onchange: (e) => { settings.allowOneEndpoint = e.target.checked; saveSettings(settings); render(); },
           }),
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
-        ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: this page sends the claim itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
+        ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: once the lock checks out, this page sends the claim by itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
           : s.claim_topup && !wallet ? [
             h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} or a little more to this swap's claim address, from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
             copyable('claim-address', s.secrets.claim_address, s.secrets.claim_address, 'Claim address'),
