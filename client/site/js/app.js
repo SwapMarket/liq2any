@@ -431,7 +431,7 @@ async function runCctpIn(id, say) {
     await reader.simulate({ from: rec.owner, ...burn });
     say(`Step 2 of 2, in ${wallet.name}, on ${dest.name}: send ${show(usdc)} USDC to your wallet on Polygon through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
     const hash = await wallet.send(burn, { title: `CCTP from ${dest.name}`, detail: `${show(usdc)} USDC to this wallet on Polygon; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
-    save({ burn_hash: hash, state: 'burned', text: `Burned on ${dest.name}. Waiting for Circle to mint on Polygon…` });
+    save({ burn_hash: hash, burned_at: now(), state: 'burned', text: `Burned on ${dest.name}. Waiting for Circle to mint on Polygon…` });
     return;
   }
   if (rec.minted && !rec.amount_out) {
@@ -446,7 +446,7 @@ async function runCctpIn(id, say) {
     const hash = await wallet.send(call, { title: 'Swap to USDT0', detail: `${show(minted)} USDC for about ${R.cents(quoted, 6)} USDT0, at least ${R.cents(R.minOut(quoted), 6)}.` });
     await polygonMined(hash, 'swap');
     const got = await polygon.tokenBalance(NETWORK.token, rec.owner) - before;
-    save({ swap_hash: hash, amount_out: got.toString(), state: 'delivered', text: `Arrived: ${show(got)} USDT0 in your Polygon wallet.` });
+    save({ swap_hash: hash, amount_out: got.toString(), swapped_at: now(), state: 'delivered', text: `Arrived: ${show(got)} USDT0 in your Polygon wallet.` });
   }
 }
 
@@ -464,7 +464,7 @@ function followCctpIn(id) {
       if (rec.cow_uid && !rec.usdc) {
         const res = await fetch(`${dest.cowApi}/orders/${rec.cow_uid}`);
         const o = res.ok ? await res.json() : null;
-        if (o?.status === 'fulfilled') save({ usdc: o.executedBuyAmount, state: 'sold', text: `Sold on CoW: ${R.cents(BigInt(o.executedBuyAmount), 6)} USDC in your wallet on ${dest.name}. Next, send it to Polygon.` });
+        if (o?.status === 'fulfilled') save({ usdc: o.executedBuyAmount, sold_at: now(), state: 'sold', text: `Sold on CoW: ${R.cents(BigInt(o.executedBuyAmount), 6)} USDC in your wallet on ${dest.name}. Next, send it to Polygon.` });
         else if (o && ['expired', 'cancelled'].includes(o.status)) save({ cow_uid: null, state: 'start', text: `The CoW order ${o.status}. Your EURC is still in your wallet on ${dest.name}; try again.` });
       } else if (rec.burn_hash && !rec.minted) {
         const res = await fetch(`${R.CCTP.iris}/v2/messages/${dest.domain}?transactionHash=${rec.burn_hash}`);
@@ -472,7 +472,7 @@ function followCctpIn(id) {
         if (m?.forwardTxHash) {
           const body = m.decodedMessage?.decodedMessageBody ?? {};
           const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
-          save({ minted: minted.toString(), mint_tx: m.forwardTxHash, state: 'minted', text: `Circle minted ${show(minted)} USDC to your Polygon wallet. Last, swap it to USDT0.` });
+          save({ minted: minted.toString(), mint_tx: m.forwardTxHash, minted_at: now(), state: 'minted', text: `Circle minted ${show(minted)} USDC to your Polygon wallet. Last, swap it to USDT0.` });
         }
       }
     } catch (e) {
@@ -505,15 +505,15 @@ function cctpInCard(rec) {
     }
     render();
   };
-  const step = (done, text) => h('li', { class: done ? 'done' : '' }, done ? '✓ ' : '○ ', text);
   return h('div', { class: 'card inbound', id: 'inbound' },
     h('h2', {}, `From ${R.label(src)}`),
-    h('ol', { class: 'faucet-steps inbound-steps' },
-      src.token === 'EURC' && step(!!rec.usdc, `Sell ${show(BigInt(rec.amount))} EURC for USDC on CoW, on ${dest.name}`),
-      step(!!rec.burn_hash, `Send the USDC to Polygon through Circle's CCTP`),
-      step(!!rec.minted, 'Circle mints it to your Polygon wallet'),
-      step(!!rec.amount_out, 'Swap it to USDT0 on Uniswap'),
-      step(false, `Swap to L-USDt, to ${short(rec.to)}`)),
+    checklist(rec.created_at, [
+      src.token === 'EURC' && [`Sell ${show(BigInt(rec.amount))} EURC for USDC on CoW, on ${dest.name}`, !!rec.usdc, rec.sold_at],
+      ['Send the USDC to Polygon through Circle\'s CCTP', !!rec.burn_hash, rec.burned_at],
+      ['Circle mints it to your Polygon wallet', !!rec.minted, rec.minted_at],
+      ['Swap it to USDT0 on Uniswap', !!rec.amount_out, rec.swapped_at],
+      [`Swap to L-USDt, to ${short(rec.to)}`, false],
+    ].filter(Boolean)),
     h('p', { class: 'note' }, R.TRUST['cctp-in']),
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status],
@@ -559,7 +559,7 @@ async function runUsdt0In(id, say) {
   await reader.simulate({ from: rec.owner, ...call });
   say(`Step ${steps} of ${steps}, in ${wallet.name}, on ${c.name}: send ${show(amount)} ${src.token} to your wallet on Polygon through USDT0's bridge, with ${fresh.feeText}.`);
   const hash = await wallet.send(call, { title: `USDT0 bridge from ${c.name}`, detail: `${show(amount)} ${src.token} to this wallet on Polygon, with ${fresh.feeText}.` });
-  save({ hash, state: 'sent', text: 'Sent. Waiting for LayerZero to see it…' });
+  save({ hash, sent_at: now(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…' });
 }
 
 const usdt0InFollowing = new Set();
@@ -578,7 +578,7 @@ function followUsdt0In(id) {
       const st = R.scanState(await R.scanMessage(rec.hash));
       const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.amount))} USDT0 in your Polygon wallet.` : st.text;
       if (st.state !== rec.state || text !== rec.text) {
-        saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount } : {}) });
+        saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount, delivered_at: now() } : {}) });
         if (ui.inbound === id) render();
       }
       if (st.state === 'delivered') {
@@ -612,13 +612,13 @@ function usdt0InCard(rec) {
     }
     render();
   };
-  const step = (done, text) => h('li', { class: done ? 'done' : '' }, done ? '✓ ' : '○ ', text);
   return h('div', { class: 'card inbound', id: 'inbound' },
     h('h2', {}, `From ${R.label(src)}`),
-    h('ol', { class: 'faucet-steps inbound-steps' },
-      step(!!rec.hash, `Send ${show(BigInt(rec.amount))} ${src.token} on ${c.name} through USDT0's bridge${c.approval ? ', after an approval' : ''}`),
-      step(delivered, 'LayerZero delivers it to your Polygon wallet as USDT0'),
-      step(false, `Swap to L-USDt, to ${short(rec.to)}`)),
+    checklist(rec.created_at, [
+      [`Send ${show(BigInt(rec.amount))} ${src.token} on ${c.name} through USDT0's bridge${c.approval ? ', after an approval' : ''}`, !!rec.hash, rec.sent_at],
+      ['LayerZero delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
+      [`Swap to L-USDt, to ${short(rec.to)}`, false],
+    ]),
     h('p', { class: 'note' }, R.TRUST['usdt0-in']),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : rec.state === 'problem' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
@@ -1529,6 +1529,22 @@ function stepsView(s) {
     let time = null;
     if (k !== 'done' && start !== undefined) {
       if (done && next !== undefined) time = h('span', { class: 'step-time' }, duration(next - start));
+      else if (i === at) time = h('span', { class: 'step-time live', 'data-since': String(start) }, duration(now() - start));
+    }
+    return h('li', { class: done ? 'done' : i === at ? 'now' : '' }, text, time);
+  }));
+}
+
+// A card's own list of steps, drawn as a swap's is: a green tick and how long it took for each step done, and the current one counting
+// up. Each step is [text, done, doneAt]; the first began at `began`, each later one when the one before it was done. Records from
+// before the times were kept show the ticks without them.
+function checklist(began, steps) {
+  const at = steps.findIndex(([, done]) => !done);
+  return h('ol', { class: 'steps' }, steps.map(([text, done, doneAt], i) => {
+    const start = i === 0 ? began : steps[i - 1][2];
+    let time = null;
+    if (start !== undefined && start !== null) {
+      if (done && doneAt) time = h('span', { class: 'step-time' }, duration(doneAt - start));
       else if (i === at) time = h('span', { class: 'step-time live', 'data-since': String(start) }, duration(now() - start));
     }
     return h('li', { class: done ? 'done' : i === at ? 'now' : '' }, text, time);
