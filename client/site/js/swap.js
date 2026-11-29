@@ -23,6 +23,11 @@ export const FINISHED = ['done', 'refunded', 'expired', 'cancelled'];
 // Nothing has been paid or locked in these, as far as this page knows. cancelProblem asks the chains.
 export const CANCELLABLE = ['recovery', 'fund', 'lock'];
 
+// L→P: the last Liquid block to pay in. The maker locks only for a payment it sees within the quote's window after acceptance
+// (`taker_lock_window`, kept with the swap; 30 blocks, the maker's default, for a swap from before it was kept), so the page stops
+// offering the address early enough for the payment to confirm and be seen, with three blocks to spare.
+export const payBy = (s) => s.terms.h_accept + (s.taker_lock_window ?? 30) - confirmationsFor(s) - 3;
+
 // The step a swap is at, for its card: its state, except that waiting for Liquid confirmations is a step of its own. L→P waits
 // for the payment's before the maker locks, and P→L for the maker's lock's before signing the claim.
 export function phase(s) {
@@ -261,8 +266,10 @@ export class Engine {
       // The maker's gate leaves 390 blocks when it locks, so past that it won't. With no coin, there is nothing to get back either.
       const makerGone = tip > s.terms.lock_height - 380 && !lock;
       const refunded = lock?.state === 'refunded';
-      // Only an empty address expires. A coin of the wrong asset or amount is still the taker's, and comes back by refund.
-      if (s.state === 'fund' && tip >= s.terms.lock_height) s.state = (await this.esplora[0].utxos(s.info.plain_address)).length ? 'refund' : 'expired';
+      // Only an empty address expires. A coin of the wrong asset or amount is still the taker's, and comes back by refund. An empty one
+      // expires as soon as a payment could no longer reach the maker in time, rather than at the lock height, hours later.
+      if (s.state === 'fund' && tip > payBy(s) && !s.wrong_coin && !(await this.esplora[0].utxos(s.info.plain_address)).length) s.state = 'expired';
+      else if (s.state === 'fund' && tip >= s.terms.lock_height) s.state = (await this.esplora[0].utxos(s.info.plain_address)).length ? 'refund' : 'expired';
       // A maker that cancelled won't lock, so an early refund stays on offer until the timed one opens.
       else if (tip >= s.terms.lock_height || ((makerGone || refunded) && !s.maker_cancelled)) s.state = 'refund_wait';
     }

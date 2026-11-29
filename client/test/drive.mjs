@@ -610,6 +610,28 @@ async function walletless() {
   await page.context().close();
 }
 
+// L→P paid too late: the page says by when to pay, and once a payment could no longer reach the maker in time, it stops offering
+// the address and calls the swap expired, rather than waiting hours for the lock height.
+async function late() {
+  const page = await newPage();
+  await startSwap(page, false);
+  await page.locator('.pay-address').waitFor();
+  const swap = await storedSwap(page);
+  const text = await page.locator('.pay-by').innerText();
+  if (!/Pay within about \d+ minutes, by Liquid block/.test(text)) throw new Error(`the card says ${text}`);
+  step('the payment card says by which block to pay');
+  if (!Number.isInteger(swap.taker_lock_window)) throw new Error('the quote\'s window was not kept with the swap');
+  const by = Number(/by Liquid block ([\d,]+)/.exec(text)[1].replaceAll(',', ''));
+  if (by >= swap.terms.h_accept + swap.taker_lock_window) throw new Error(`block ${by} leaves no time for the payment to confirm`);
+  const tip = Number(await cli('getblockcount'));
+  await walletCli('generatetoaddress', String(Math.max(1, by - tip + 1)), await walletCli('getnewaddress'));
+  await waitState(page, 'expired', 60000);
+  if (await page.locator('.pay-address').count()) throw new Error('the address is still offered');
+  step('past it, the address is no longer offered, and the swap expires');
+  await checkNoErrors(page);
+  await page.context().close();
+}
+
 async function p2l() {
   const page = await newPage();
   const to = await walletCli('getnewaddress');
@@ -1145,7 +1167,7 @@ async function early() {
     ws.onMessage((m) => { if (!(holding && String(m).startsWith('["EVENT"'))) relay.send(m); });
     relay.onMessage((m) => ws.send(m));
   }));
-  await startSwap(page, false);
+  const file = await startSwap(page, false);
   await page.locator('.pay-address').waitFor();
   holding = true;
   await pay(await page.locator('.pay-address').innerText(), amountSats(env.AMOUNT), env.USDT);
@@ -1155,6 +1177,14 @@ async function early() {
   await page.locator('.early-refund').click();
   await page.locator('.swap-card[data-state="early_form"] .maker-cancelled').waitFor({ timeout: 60000 });
   step('the maker cancelled at once, before any fee coin or address');
+  // The same swap restored from its file in another browser, which knows nothing of the cancel: it waits for the maker, says why,
+  // and asking again gets the same answer.
+  const elsewhere = await restoredPage(file);
+  await elsewhere.locator('.restored-ask').waitFor({ timeout: 60000 });
+  await elsewhere.locator('.early-refund').click();
+  await elsewhere.locator('.swap-card[data-state="early_form"] .maker-cancelled').waitFor({ timeout: 60000 });
+  await elsewhere.context().close();
+  step('restored in another browser, the swap says a refund asked for elsewhere can be asked again, and the maker answers the same');
   if (!(await page.locator('.early-go').isDisabled())) throw new Error('the refund can be asked for with no fee coin');
   const fee = await page.locator('.fee-address').innerText();
   await pay(fee, 30, env.LBTC);
@@ -1622,9 +1652,9 @@ async function look() {
 
 let code = 0;
 try {
-  for (const name of ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,walletless,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')]) {
+  for (const name of ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,walletless,late,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')]) {
     console.log(`  == browser: ${name}`);
-    await { vetting, look, cancelling, faucet, l2p, walletless, p2l, rescue, split, early, release, wrong, wrongEarly }[name]();
+    await { vetting, look, cancelling, faucet, l2p, walletless, late, p2l, rescue, split, early, release, wrong, wrongEarly }[name]();
   }
   console.log('BROWSER OK');
 } catch (e) {

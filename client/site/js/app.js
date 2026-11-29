@@ -6,7 +6,7 @@ import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan
 import * as R from './routes.js';
 import * as OC from './oneclick.js';
 import { Relays } from './relay.js';
-import { CANCELLABLE, Engine, FINISHED, deriveSwap, phase, rulesJson } from './swap.js';
+import { CANCELLABLE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
 import { makeRecovery, offerDownload, readRecovery, readRecoveryFiles, recoveryCodes } from './recovery.js';
@@ -1545,7 +1545,7 @@ async function acceptFill(f, q, order, tip) {
   if (overCap(terms)) throw new Error('A maker\'s terms are above this network\'s limit for one swap, so nothing was sent for that swap.');
   return deriveSwap({
     id: n.id, order, created_at: now(), direction: q.direction, maker: n.maker, nostr: n.nostr, secrets, terms,
-    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, maker_liquid_confirmations: n.offer?.offer.chains.liquid.confirmations ?? null, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null, inbound: q.inbound ?? null,
+    fee_coin_sats: n.offer?.offer.chains.liquid.fee_coin_sats, maker_liquid_confirmations: n.offer?.offer.chains.liquid.confirmations ?? null, taker_lock_window: f.quote.taker_lock_window, polygon_owner: q.owner, to_address: q.to, state: 'recovery', status: '', onward: q.onward ?? null, inbound: q.inbound ?? null,
   });
 }
 
@@ -2074,6 +2074,7 @@ function swapBody(s) {
         s.wrong_coin && h('button', { class: 'btn quiet early-refund', onclick: act(s.id, (fresh) => engine.askCancel(fresh)) }, 'Ask for a refund now'),
         s.wrong_coin && s.status && h('p', { class: 'note early-status' }, s.status),
         h('p', { class: 'note' }, 'The amount stays hidden on-chain only if your wallet pays from blinded coins.'),
+        h('p', { class: 'note pay-by' }, `Pay within about ${Math.max(0, payBy(s) - (s.tip ?? s.terms.h_accept))} minutes, by Liquid block ${payBy(s).toLocaleString('en-US')}, or the maker won't lock, and the swap expires.`),
         h('p', { class: 'status spin' }, 'Watching for your payment…'),
       ];
     }
@@ -2096,6 +2097,7 @@ function swapBody(s) {
           : !s.maker_locked ? 'Locked. Waiting for the maker to lock on Liquid.'
             : confirmationsFor(s) ? `The maker locked on Liquid: ${confirmations(s.maker_confirmations, s)}.` : 'The maker locked on Liquid.'),
         (s.direction === 'L2P' || s.maker_locked) && s.status && h('p', { class: 'note early-status' }, s.status),
+        s.direction === 'L2P' && s.restored && s.coin && h('p', { class: 'note restored-ask' }, 'Restored from its recovery file, which can\'t say what happened after it was saved. If you already asked this maker for a refund, in this browser or another, ask again: it gives the same answer, and won\'t lock.'),
         s.direction === 'L2P' && s.coin && h('button', {
           class: 'btn quiet early-refund', title: 'If the maker hasn’t locked, it can cancel now, and you get your coin back without waiting. If it says no, nothing changes.',
           onclick: act(s.id, (fresh) => engine.askCancel(fresh)),
@@ -2162,7 +2164,7 @@ function swapBody(s) {
     case 'refunded':
       return [h('p', { class: 'good refunded' }, 'Refunded.'), h('p', { class: 'note refund-links' }, 'See it on: ', explorerLinks(s))];
     case 'expired':
-      return h('p', { class: 'note' }, 'This swap expired before anything was paid.');
+      return h('p', { class: 'note' }, s.direction === 'L2P' ? 'This swap expired before anything was paid. Don\'t pay its address now: the maker won\'t lock, and a coin sent there comes back only by refund, hours later. Start a new swap instead.' : 'This swap expired before anything was paid.');
     case 'cancelled':
       return h('p', { class: 'note' }, 'You cancelled this swap. If a payment reached it anyway, use Rescue with your recovery file.');
     default:
@@ -2606,6 +2608,8 @@ function rescueView() {
       if (known[raw.id] && !['cancelled', 'expired'].includes(known[raw.id].state)) continue;
       const s = deriveSwap(raw);
       s.state = 'restored';
+      // The file can't say what was asked of the maker since it was saved, such as a refund: the card says so.
+      s.restored = true;
       saveSwap(s);
       watch(s);
     }
