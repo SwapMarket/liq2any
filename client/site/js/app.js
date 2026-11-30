@@ -528,7 +528,7 @@ function inboundCard(rec) {
     // Once delivered, there is nothing to follow up or dispute.
     !arrived && nearStatusLink(rec.deposit),
     !arrived && quoteCopyButton(rec.response, rec.deposit),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: close }, arrived || rec.state === 'refunded' ? 'Close' : rec.state === 'waiting' && !rec.sent_hash ? 'Cancel. Not paid yet, so nothing to undo' : 'Hide this. Paid deposits still arrive in your wallet'));
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: arrived || rec.state === 'refunded' ? () => { saveInbound({ ...rec, closed: true }); backToForm(); } : close }, arrived || rec.state === 'refunded' ? 'Close' : rec.state === 'waiting' && !rec.sent_hash ? 'Cancel. Not paid yet, so nothing to undo' : 'Hide this. Paid deposits still arrive in your wallet'));
 }
 
 // The deposit, sent by the connected wallet when it holds the token on that chain, with gas for the transfer, rather than by hand.
@@ -815,7 +815,7 @@ function cctpInCard(rec) {
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     rec.state === 'delivered' && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (rec.state === 'delivered') backToForm(); else { ui.inbound = null; render(); } } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }
 
 // ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
@@ -921,7 +921,7 @@ function usdt0InCard(rec) {
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered) backToForm(); else { ui.inbound = null; render(); } } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }
 
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
@@ -3049,13 +3049,23 @@ function followOnward(order, t) {
   step();
 }
 
+// A finished swap or leg closed: back to the swap form, empty, ready for the next one.
+function backToForm() {
+  Object.assign(ui, { openOrder: null, inbound: null, amount: '' });
+  amountInput.value = '';
+  if (location.hash && location.hash !== '#swap') location.hash = '#swap';
+  render();
+}
+
 function orderView(swaps) {
   if (swaps[0]?.direct) {
     const sent = loadOnward(swaps[0].id);
-    return [onwardCard(swaps), h('div', { class: 'card back' }, h('button', { class: 'btn quiet', id: 'order-back', onclick: () => { ui.openOrder = null; render(); } }, sent?.hash || sent?.burn_hash || sent?.usdc ? 'OK' : 'Cancel. Nothing was sent'))];
+    const went = sent?.hash || sent?.burn_hash || sent?.usdc;
+    return [onwardCard(swaps), h('div', { class: 'card back' }, h('button', { class: 'btn quiet', id: 'order-back', onclick: () => { if (went) backToForm(); else { ui.openOrder = null; render(); } } }, went ? 'OK' : 'Cancel. Nothing was sent'))];
   }
   const waiting = swaps.filter((s) => s.state === 'recovery');
-  const back = h('div', { class: 'card back' }, h('button', { class: 'btn quiet', id: 'order-back', onclick: () => { ui.openOrder = null; render(); } }, swaps.every((s) => FINISHED.includes(s.state)) ? 'OK' : 'Back'));
+  const finished = swaps.every((s) => FINISHED.includes(s.state));
+  const back = h('div', { class: 'card back' }, h('button', { class: 'btn quiet', id: 'order-back', onclick: () => { if (finished) backToForm(); else { ui.openOrder = null; render(); } } }, finished ? 'OK' : 'Back'));
   // Back would leave it open in the history for ever, with nothing to do but wait.
   const end = swaps.every((s) => CANCELLABLE.includes(s.state)) ? cancelCard(swaps) : back;
   if (waiting.length) return [recoveryView(waiting), end];

@@ -547,6 +547,7 @@ async function l2p() {
   // A finished swap's button says OK, and it brings the form back, as the logo does from a swap's page.
   await page.locator('#order-back', { hasText: 'OK' }).click();
   await page.locator('#amount').waitFor({ timeout: 5000 });
+  if ((await page.locator('#amount').inputValue()) !== '') throw new Error('the amount was kept after a finished swap');
   await page.locator('.tab[data-tab="history"]').click();
   await page.locator('.history-item .history-row').first().click();
   await page.locator('.history-item').first().getByRole('button', { name: 'Open' }).click();
