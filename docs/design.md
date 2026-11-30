@@ -511,7 +511,8 @@ never.
 - **Outbound needs only an address on the destination chain**, no wallet there. The page validates it:
   - an EVM address with a checksum;
   - a Solana wallet address, refusing token accounts, as sol2base and sol2tron do;
-  - a Tron base58 address, decoded to its 20 bytes.
+  - a Tron base58 address, decoded to its 20 bytes;
+  - a TON address in either form, its CRC checked, as its base-workchain account hash (2026-11-30).
 - The page quotes each leg live before signing:
   - `quoteSend`, for one hop and for two (with hop 2 priced on Arbitrum first, §9);
   - and for two-hop routes, reads the mesh's `credits` for the destination, refusing an amount above it.
@@ -538,6 +539,15 @@ What it shows and offers, by status:
 
 The page never offers anything that could move funds anywhere but the original recipient or sender, because the contracts allow
 nothing else.
+
+**What is built (2026-11-30).** Legs are kept in the browser's storage, not the recovery file, since nothing in them is secret and
+the funds sit in the taker's own wallet until sent. A leg in flight reopens when the page does, and History lists every leg sent
+with no swap, both ways. The page follows each leg on LayerZero Scan and shows its stage. Of the table above it acts on the
+two-hop row: when the compose transaction logged a failure and the composer still holds the coins, the card offers
+**Return it to my Polygon wallet** (`refund`) and, where `failedMessages` allows it, **Try hop 2 again** (`retry`), from the
+connected wallet on Arbitrum, adding only what the ETH the composer kept falls short of a fresh quote, plus a tenth. If someone else
+has already done either, the page says so. Executing a verified message, the endpoint's retry and the `OFTReceived` check are not
+built: for those the page shows Scan's status and links Scan.
 
 ### 6.5 Test networks
 
@@ -614,6 +624,14 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   dollars.
 - Each onward leg says who it trusts, as section 6.2: USDT0's verifiers for the bridge; NEAR Intents and its solvers for 1Click,
   whose quote is a promise, not enforced on chain.
+- **Tron, Solana and TON without custody, in two hops** (P1; built 2026-11-30): one Polygon transaction sends to USDT0's composer on
+  Arbitrum with hop 2 inside it, and the composer sends hop 2 through Tether's Legacy Mesh, which keeps 0.03%. Hop 2 is quoted
+  in ETH on Arbitrum first, then both on Polygon, in POL. An amount above the mesh's `credits` there is refused. Hop 2's ETH carries
+  no margin to Tron, whose price was fixed in every send seen, and 10% to Solana and TON, whose prices move; any excess goes to
+  LayerZero's executor, not back. A Solana recipient without a USDT account gets its rent sent along; a token account is refused.
+  Hop 2 failing is handled as in section 6.4. Figures and sources: assumptions section 10.6. To Tron this costs about 159 POL
+  ($12) whatever the amount, so NEAR Intents, shown beside it, is often cheaper; the non-custodial rule above still lists the mesh
+  first.
 - Tested by hand on mainnet by the user, with no automated tests for these legs (the user's decision, 2026-11-25).
 
 ## 7. What stays from liq2sol
@@ -637,6 +655,11 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 3. Maker: `chain_polygon`, signer rules, engine, RFQ v3; the daemon's failure scenarios on Amoy and Liquid testnet.
 4. Page: the atomic swap on testnets; browser tests as liq2sol's.
 5. Mainnet: contract deployed by the user, then outbound bridge legs, then inbound.
+
+Status, 2026-11-30: 1–4 done; the mainnet escrow deployed by the user on 2026-11-28. Outbound: one hop to the USDT0 chains, two
+hops to Tron, Solana and TON, CCTP, EURC and NEAR Intents. Inbound: USDT0's bridge from its chains, CCTP and NEAR Intents.
+Inbound from Tron, Solana and TON through the Legacy Mesh, which needs sol2tron's send code on each chain, is not built: NEAR
+Intents brings those in.
 
 ## 9. Decisions (accepted 2026-11-22)
 

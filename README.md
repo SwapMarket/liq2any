@@ -1,7 +1,45 @@
 # liq2any
 
-Swap USDt on Liquid with USDT on other chains, trustlessly where it can be. Not built yet: the brief is in `docs/prompt.md`.
+Swaps between **USDt on Liquid** and **USDT0 on Polygon PoS**, atomic and trustless: a Liquid swap output and an immutable escrow
+contract on Polygon, joined by one secret. A Rust maker, a static taker page, and quotes over Nostr. No custodian and no central
+operator; every taker has a refund path that needs no server.
+
+From Polygon the taker's own wallet carries on, or brings funds in, by the routes the page shows:
+
+- **USDT0's bridge**: one hop to the USDT0 chains and Ethereum, and two hops through Tether's Legacy Mesh to Tron, Solana and TON;
+- **Circle's CCTP**: USDC on 21 chains, and EURC on Base, Avalanche and Ethereum;
+- **NEAR Intents**: anything it takes in or pays out. This route is custodial, and the page marks it in red.
+
+A route without custody is chosen first wherever one exists. The page also sends a bridge leg alone, with no Liquid step.
+
+**Status:** on mainnet since 2026-11-28, with at most 1000 USDT0 a swap. The bridge legs are tested by hand on mainnet. Nothing here
+has had an outside audit.
+
+- **The page:** https://swapmarket.github.io/liq2any/. It opens on mainnet. Settings switches to Liquid testnet and Polygon Amoy,
+  where a stand-in token and a faucet replace USDT0 and the bridge routes are absent.
+- **The same page on Nostr:** https://1cdzwdkc0uepk5ll8mhpcbyw3xh8gakldbfdq8fphhqnv503bcliq2any.nwb.tf/, an nsite signed by
+  SwapMarket's key (`client/reproducible/README.md`).
+- **The mainnet escrow:** `0x6279706fC4aA57E79b6278fc6Fc06354B151125f` on Polygon. It is immutable, so a fix needs a new
+  contract.
+- **Makers:** signed releases for Debian. `deploy/README.md` installs one.
+
+| Document | Contents |
+|---|---|
+| [docs/prompt.md](docs/prompt.md) | Project brief |
+| [docs/assumptions.md](docs/assumptions.md) | Verified facts with sources, and what remains unverified |
+| [docs/design.md](docs/design.md) | The escrow, the protocol, the maker, RFQ v3, the page and its routes, and every decision taken |
+| [docs/copied.md](docs/copied.md) | What came from liq2sol and the sister projects, at which commit |
+| [deploy/README.md](deploy/README.md) | Installing and running a maker |
+
+| Directory | What it holds |
+|---|---|
+| `contracts/polygon` | The escrow, in Solidity, with Foundry tests |
+| `contracts/swapkey` | The Liquid swap key and the secret both chains check |
+| `shared/` | Chain code and RFQ messages, shared by the maker and the page |
+| `maker/` | The maker: daemon, signer and core |
+| `client/` | The page (`site/`), its WebAssembly (`wasm/`), tests and reproducible build |
 
 ## Licence
 
-`client/` is AGPL-3.0-only (`client/LICENSE`); everything else is MIT (`LICENSE`).
+`client/` is AGPL-3.0-only (`client/LICENSE`), because it includes code from liq2sol and `SwapMarket/swapmarket.github.io`.
+Everything else is MIT (`LICENSE`).

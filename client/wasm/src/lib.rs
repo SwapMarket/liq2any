@@ -953,6 +953,146 @@ pub fn build_oft_send_call(dst_eid: u32, to: &str, amount_units: &str, native_fe
     Ok(data(&out))
 }
 
+// ---- Two hops, to the Legacy Mesh (Tron, Solana, TON), through Arbitrum's MultiHop Composer (design section 6.7) ----
+//
+// No peer joins the Polygon OFT to the Legacy Mesh, so hop 1 sends to the composer on Arbitrum with hop 2's `SendParam`,
+// ABI-encoded, as the compose message; the composer sends it on through the mesh's Arbitrum adapter, paying with the native value
+// hop 1 carried for the compose (docs/assumptions.md section 5.1; the composer's source on Sourcify, chain 42161). Recipients
+// arrive here already as 32 bytes, made by the page from each chain's own address format.
+
+const QUOTE_OFT: &str = "quoteOFT((uint32,bytes32,uint256,uint256,bytes,bytes,bytes))";
+/// Arbitrum's EID, where the composer is.
+const ARBITRUM_EID: u32 = 30110;
+/// USDT0's MultiHop Composer there, pinned so no caller can point hop 1 anywhere else.
+const COMPOSER: &str = "0x759BA420bF1ded1765F18C2DC3Fc57A1964A2Ad1";
+/// Gas added to the Polygon OFT's enforced 100,000 for lzReceive and for lzCompose on Arbitrum, to 200,000 and 600,000: what the
+/// two-hop sends from Polygon carried in LayerZero Scan's feed, 2026-11-30 (25 of them, all delivered).
+const HOP1_RECEIVE_GAS: u128 = 100_000;
+const HOP1_COMPOSE_GAS: u128 = 500_000;
+
+fn bytes32(text: &str) -> Res<[u8; 32]> {
+    let b = from_hex(text.trim())?;
+    let w: [u8; 32] = b.try_into().map_err(|_| "a recipient must be 32 bytes".to_string())?;
+    if w == [0u8; 32] {
+        return Err("the zero recipient".into());
+    }
+    Ok(w)
+}
+
+fn padded(b: &[u8]) -> Vec<u8> {
+    let mut out = abi_word(b.len() as u128).to_vec();
+    out.extend_from_slice(b);
+    out.resize(32 + b.len().div_ceil(32) * 32, 0);
+    out
+}
+
+/// The tuple `SendParam`, encoded in place (a dynamic tuple, so a caller puts an offset to it in its own head).
+fn send_param(dst_eid: u32, to: &[u8; 32], amount: u128, min: u128, options: &[u8], compose: &[u8]) -> Vec<u8> {
+    let (options, compose) = (padded(options), padded(compose));
+    let mut out = Vec::new();
+    for w in [abi_word(u128::from(dst_eid)), *to, abi_word(amount), abi_word(min)] {
+        out.extend_from_slice(&w);
+    }
+    let first = 7 * 32;
+    out.extend_from_slice(&abi_word(first as u128));
+    out.extend_from_slice(&abi_word((first + options.len()) as u128));
+    out.extend_from_slice(&abi_word((first + options.len() + compose.len()) as u128));
+    out.extend(options);
+    out.extend(compose);
+    out.extend_from_slice(&abi_word(0));
+    out
+}
+
+/// Hop 2's `SendParam` from Arbitrum's adapter, with no minimum: the composer sets it to 0 and the amount to what arrived anyway.
+fn hop2(dst_eid: u32, to: &str, amount: u128, options: &str) -> Res<Vec<u8>> {
+    Ok(send_param(dst_eid, &bytes32(to)?, amount, 0, &from_hex(options.trim())?, &[]))
+}
+
+/// Hop 1's executor options: type 3, then lzReceive (worker 1, 17 bytes: type 1, gas) and lzCompose (worker 1, 35 bytes: type 3,
+/// index 0, gas, value), the value being what hop 2 costs on Arbitrum, in ETH wei.
+fn hop1_options(hop2_fee: u128) -> Vec<u8> {
+    let mut out = vec![0, 3, 1, 0, 17, 1];
+    out.extend_from_slice(&HOP1_RECEIVE_GAS.to_be_bytes());
+    out.extend_from_slice(&[1, 0, 35, 3, 0, 0]);
+    out.extend_from_slice(&HOP1_COMPOSE_GAS.to_be_bytes());
+    out.extend_from_slice(&hop2_fee.to_be_bytes());
+    out
+}
+
+/// Hop 1's `SendParam`: to the composer, the whole amount (the Polygon OFT takes nothing), hop 2 as the compose message.
+fn hop1(dst_eid: u32, to: &str, amount: u128, options: &str, hop2_fee: u128) -> Res<Vec<u8>> {
+    let mut compose = abi_word(32).to_vec();
+    compose.extend(hop2(dst_eid, to, amount, options)?);
+    Ok(send_param(ARBITRUM_EID, &address_word(&evm(COMPOSER)?), amount, amount, &hop1_options(hop2_fee), &compose))
+}
+
+/// On Arbitrum's mesh adapter, `quoteSend(hop2, false)`: hop 2's fee in ETH wei, its first word. `options` is hop 2's own
+/// executor options ("0x" for none; for Solana, the rent of a new token account).
+#[wasm_bindgen]
+pub fn build_mesh_quote_call(dst_eid: u32, to: &str, amount_units: &str, options: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(QUOTE_SEND).to_vec();
+    out.extend_from_slice(&abi_word(2 * 32));
+    out.extend_from_slice(&abi_word(0));
+    out.extend(hop2(dst_eid, to, amount(amount_units)?, options)?);
+    Ok(data(&out))
+}
+
+/// On the same adapter, `quoteOFT(hop2)`: (limit, fee details, receipt); what arrives is the receipt's second word, word 4.
+#[wasm_bindgen]
+pub fn build_mesh_oft_quote_call(dst_eid: u32, to: &str, amount_units: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(QUOTE_OFT).to_vec();
+    out.extend_from_slice(&abi_word(32));
+    out.extend(hop2(dst_eid, to, amount(amount_units)?, "0x")?);
+    Ok(data(&out))
+}
+
+/// On the Polygon OFT, `quoteSend(hop1, false)`: both hops' fee in POL wei, hop 2's at `hop2_fee_wei` ETH.
+#[wasm_bindgen]
+pub fn build_two_hop_quote_call(dst_eid: u32, to: &str, amount_units: &str, options: &str, hop2_fee_wei: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(QUOTE_SEND).to_vec();
+    out.extend_from_slice(&abi_word(2 * 32));
+    out.extend_from_slice(&abi_word(0));
+    out.extend(hop1(dst_eid, to, amount(amount_units)?, options, amount(hop2_fee_wei)?)?);
+    Ok(data(&out))
+}
+
+/// `send(hop1, (nativeFee, 0), refund)`, sent with `nativeFee` as its value; what LayerZero doesn't use of it goes back to `refund`.
+#[wasm_bindgen]
+pub fn build_two_hop_send_call(
+    dst_eid: u32,
+    to: &str,
+    amount_units: &str,
+    options: &str,
+    hop2_fee_wei: &str,
+    native_fee_wei: &str,
+    refund: &str,
+) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(OFT_SEND).to_vec();
+    out.extend_from_slice(&abi_word(4 * 32));
+    out.extend_from_slice(&abi_word(amount(native_fee_wei)?));
+    out.extend_from_slice(&abi_word(0));
+    out.extend_from_slice(&address_word(&evm(refund)?));
+    out.extend(hop1(dst_eid, to, amount(amount_units)?, options, amount(hop2_fee_wei)?)?);
+    Ok(data(&out))
+}
+
+/// The composer's and the adapter's one-argument calls: `credits(eid)` (what the mesh can pay out there), and, by a hop-1
+/// message's guid, `failedMessages(guid)` (stored when hop 2 failed), `refund(guid)` (back to the sender on Polygon) and
+/// `retry(guid)` (hop 2 again).
+#[wasm_bindgen]
+pub fn build_mesh_call(what: &str, arg: &str) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    let guid = || -> Res<Word> { Ok(Word::Bytes32(bytes32(arg)?)) };
+    let (sig, word) = match what {
+        "credits" => ("credits(uint32)", Word::Uint(u128::from(arg.parse::<u32>().map_err(|_| format!("bad eid {arg:?}"))?))),
+        "failed" => ("failedMessages(bytes32)", guid()?),
+        "refund" => ("refund(bytes32)", guid()?),
+        "retry" => ("retry(bytes32)", guid()?),
+        _ => return Err(format!("no mesh call {what:?}")),
+    };
+    Ok(data(&calldata(sig, &[word])))
+}
+
 // ---- EURC on Base: USDC swapped on Aerodrome Slipstream, as sol2base and eth2base do (design section 6.7) ----
 // Both calls take a tuple of static fields, encoded in place. A tick spacing is a small positive int24, so it encodes as a uint.
 

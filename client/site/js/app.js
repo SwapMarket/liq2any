@@ -8,7 +8,7 @@ import * as OC from './oneclick.js';
 import * as NE from './nonevm.js';
 import { Relays } from './relay.js';
 import { CANCELLABLE, CLAIM_GAS_FOR_QUOTE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
-import { loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
+import { forgetDirect, forgetInbound, loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
 import { makeRecovery, offerDownload, readRecovery, readRecoveryFiles, recoveryCodes } from './recovery.js';
 import { nsiteGateway, nsiteUrl, siteUrl } from './sites.js';
@@ -954,7 +954,7 @@ const usd = (wei) => {
 };
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
-const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}` : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
+const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? (o.kept.units < 10000n ? `, keeps under 0.01 ${o.kept.token}` : `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}`) : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
 
 function fail(e) {
   // Closing a dialog to stop is the person's own choice, not a failure.
@@ -2674,6 +2674,8 @@ function onwardSteps(route, leg, t, recipient) {
   const dest = t.eurc ?? null;
   switch (route) {
     case 'usdt0': return [['Send through USDT0\'s bridge from Polygon', !!l.hash, l.sent_at], [`LayerZero delivers it on ${t.name}`, l.state === 'delivered', l.done_at]];
+    case 'mesh': return [['Send through USDT0\'s bridge from Polygon', !!l.hash, l.sent_at], ['Hop 1: LayerZero delivers it to USDT0\'s composer on Arbitrum', !!l.hop1_at, l.hop1_at],
+      [`Hop 2: the Legacy Mesh pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
     case 'oneclick': return [['Pay NEAR Intents\' deposit address from Polygon', !!l.hash, l.sent_at], [`NEAR Intents pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
     case 'uniswap': return [[`Swap USDT0 for USDC on Uniswap, paid to ${short(recipient)}`, !!l.usdc, l.usdc_at]];
     case 'cctp': return [toUsdc, burn, [`Circle mints it on ${t.name}, to ${short(recipient)}`, l.cctp?.state === 'minted', l.cctp?.minted_at]];
@@ -2700,11 +2702,12 @@ function onwardCard(swaps) {
   }
   if (sent?.hash) {
     if (!['delivered', 'refunded'].includes(sent.state)) followOnward(order, t);
-    const cls = sent.state === 'delivered' ? 'good' : sent.state === 'problem' ? 'warn' : sent.state === 'refunded' ? 'note' : 'status spin';
+    const cls = sent.state === 'delivered' ? 'good' : ['problem', 'stuck'].includes(sent.state) ? 'warn' : sent.state === 'refunded' ? 'note' : 'status spin';
     return h('div', { class: 'card onward', id: 'onward' }, head,
       checklist(sent.at, onwardSteps(sent.route, sent, t, recipient)),
       h('p', { class: `${cls} onward-state` }, sent.text ?? 'Sent. Waiting for it to be seen…'),
-      h('p', { class: 'note' }, `${R.ROUTE_NAMES[sent.route]}, ${show(BigInt(sent.amount))} USDT0 sent: `, polygonTx(sent.hash), sent.route === 'usdt0' && [' · ', scanTx(sent.hash)]),
+      h('p', { class: 'note' }, `${R.ROUTE_NAMES[sent.route]}, ${show(BigInt(sent.amount))} USDT0 sent: `, polygonTx(sent.hash), ['usdt0', 'mesh'].includes(sent.route) && [' · ', scanTx(sent.hash)]),
+      sent.route === 'mesh' && sent.state === 'stuck' && meshRescue(order, sent, t),
       sent.route === 'oneclick' && sent.state !== 'delivered' && nearStatusLink(sent.deposit),
       sent.route === 'oneclick' && sent.state !== 'delivered' && quoteCopyButton(sent.response, sent.deposit));
   }
@@ -2767,6 +2770,40 @@ function onwardCard(swaps) {
     status);
 }
 
+// A two-hop leg whose second hop failed: the composer holds it until someone sends it back to the Polygon wallet or tries hop 2
+// again. Either is a call on Arbitrum, from any wallet with a little ETH; this page uses the connected one.
+function meshRescue(order, leg, t) {
+  const status = h('p', { class: 'status', id: 'mesh-rescue-status' });
+  const go = async (kind, button) => {
+    button.disabled = true;
+    try {
+      if (!wallet) throw new Error('Connect a wallet first. Any wallet with a little ETH on Arbitrum can do this.');
+      status.textContent = 'Checking what the composer holds…';
+      const call = await R.meshRescueCall(kind, leg, t, orderOf(order)[0].polygon_owner, legDeps());
+      const arb = readerFor(R.ARBITRUM);
+      const eth = await arb.balance(wallet.address);
+      if (eth <= call.extra) throw new Error(`Your wallet has ${(Number(eth) / 1e18).toFixed(6)} ETH on Arbitrum. It needs a little more than ${(Number(call.extra) / 1e18).toFixed(6)} for this and its gas.`);
+      await arb.simulate({ from: wallet.address, ...call });
+      status.textContent = `Waiting for ${wallet.name}, on Arbitrum…`;
+      const what = kind === 'refund' ? { title: 'Return it to Polygon', detail: `Asks USDT0's composer on Arbitrum to send ${show(BigInt(leg.amount))} USDT0 back to ${short(orderOf(order)[0].polygon_owner)} on Polygon.` }
+        : { title: `Try hop 2 to ${t.name} again`, detail: `Asks USDT0's composer on Arbitrum to send ${show(BigInt(leg.amount))} USDT0 on through the Legacy Mesh to ${short(orderOf(order)[0].onward.recipient)}.` };
+      const hash = await wallet.send(call, what);
+      saveOnward(order, { ...loadOnward(order), [`${kind}_hash`]: hash, state: kind === 'refund' ? 'refunding' : 'verifying', text: kind === 'refund' ? 'Going back to Polygon. Waiting for LayerZero to see it…' : 'Hop 2 sent again. Waiting for LayerZero to see it…' });
+      status.textContent = '';
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  return h('div', { class: 'mesh-rescue' },
+    h('button', { class: 'btn', id: 'mesh-refund', onclick: (e) => go('refund', e.currentTarget) }, 'Return it to my Polygon wallet'),
+    leg.stuck?.retryable && h('button', { class: 'btn quiet', id: 'mesh-retry', onclick: (e) => go('retry', e.currentTarget) }, `Try hop 2 to ${t.name} again`),
+    status);
+}
+
 // Send the leg from the taker's wallet, as `best` quoted it, re-quoted at the last moment. For 1Click the deposit address is stored
 // before anything is sent, so a page closed mid-way still knows where the funds went.
 async function sendOnward(order, t, recipient, amount, best, say) {
@@ -2789,6 +2826,21 @@ async function sendOnward(order, t, recipient, amount, best, say) {
     say(`Waiting for ${wallet.name}…`);
     const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge', detail: `${show(amount)} USDT0 to ${R.label(t)}, with ${pol(fresh.feeWei)} for the bridge.` });
     saveOnward(order, { route: 'usdt0', hash, amount: amount.toString(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
+    return;
+  }
+  if (best.route === 'mesh') {
+    say('Checking both hops\' fees and what the Legacy Mesh can pay out…');
+    const fresh = await R.quoteMesh(t, amount, recipient, legDeps());
+    if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${pol(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
+    if (fresh.out < best.out) throw new Error(`Now ${R.cents(fresh.out, 6)} would arrive, less than the ${R.cents(best.out, 6)} quoted. Quote again to see it. Nothing was sent.`);
+    // The send is 360–570k gas (assumptions section 5.3, and a fork run of a two-hop send): about 0.2 POL at 350 gwei.
+    if (pols < fresh.feeWei + 200000000000000000n) throw new Error(`This wallet needs ${pol(fresh.feeWei + 200000000000000000n)} for both hops' fees and gas. Nothing was sent.`);
+    const { to, options, hop2Fee } = fresh.mesh;
+    const call = { from: wallet.address, to: R.POLYGON_OFT, data: W.build_two_hop_send_call(t.mesh, to, amount.toString(), options, hop2Fee, fresh.feeWei.toString(), wallet.address), value: `0x${fresh.feeWei.toString(16)}` };
+    await polygon.simulate(call);
+    say(`Waiting for ${wallet.name}…`);
+    const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge and the Legacy Mesh', detail: `${show(amount)} USDT0 to ${R.label(t)}, in two hops through Arbitrum, with ${pol(fresh.feeWei)} for both. About ${R.cents(fresh.out, 6)} arrives.` });
+    saveOnward(order, { route: 'mesh', hash, amount: amount.toString(), mesh: fresh.mesh, state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
     return;
   }
   say('Asking NEAR Intents for a deposit address…');
@@ -3035,19 +3087,34 @@ function followOnward(order, t) {
     let st;
     try {
       st = leg.route === 'usdt0' ? R.scanState(await R.scanMessage(leg.hash))
+        : leg.route === 'mesh' ? await R.meshState(leg, t, legDeps())
         : OC.statusState(await OC.status(leg.deposit), (v) => `${R.cents(BigInt(v ?? 0), t.oneclick.decimals)} ${t.token}`);
     } catch (e) {
       log('warn', `following the onward leg: ${e.message}`);
     }
-    if (st && (st.state !== leg.state || st.text !== leg.text)) {
-      saveOnward(order, { ...leg, state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null, ...(st.state === 'delivered' && !leg.done_at ? { done_at: now() } : {}) });
+    // A two-hop leg also keeps its first message's guid, which a rescue names, and when hop 1 arrived.
+    const hop1 = st?.hop1 && !leg.hop1_at ? { hop1_at: now() } : {};
+    if (st && (st.state !== leg.state || st.text !== leg.text || (st.guid && st.guid !== leg.guid) || hop1.hop1_at)) {
+      saveOnward(order, { ...leg, state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null, ...(st.guid ? { guid: st.guid } : {}), ...(st.stuck ? { stuck: st.stuck } : {}), ...hop1,
+        ...(st.state === 'delivered' && !leg.done_at ? { done_at: now() } : {}) });
       if (ui.openOrder === order) render();
     }
     if (st && ['delivered', 'refunded'].includes(st.state)) onwardFollowing.delete(order);
-    else setTimeout(step, 6000);
+    else setTimeout(step, st?.state === 'stuck' ? 20000 : 6000);
   };
   step();
 }
+
+// Whether a sent leg has nothing left to happen: delivered or back, by route. Unsent legs are not finished, nor started.
+function legFinished(leg) {
+  if (!leg) return false;
+  if (leg.route === 'uniswap') return !!leg.usdc;
+  if (leg.route === 'cctp') return leg.cctp?.state === 'minted';
+  if (leg.route === 'eurc') return leg.base?.state === 'done';
+  return ['delivered', 'refunded'].includes(leg.state);
+}
+const legSent = (leg) => !!(leg?.hash || leg?.burn_hash || leg?.usdc);
+const inboundFinished = (rec) => ['delivered', 'refunded'].includes(rec.state) || !!rec.amount_out && rec.route === 'cctp-in';
 
 // A finished swap or leg closed: back to the swap form, empty, ready for the next one.
 function backToForm() {
@@ -3155,7 +3222,8 @@ const expanded = new Set();
 
 function historyView() {
   const all = Object.values(loadSwaps()).sort((a, b) => b.created_at - a.created_at);
-  if (!all.length) return h('div', { class: 'card' }, h('h2', {}, 'History'), h('p', { class: 'sub' }, 'Swaps from this browser appear here.'));
+  const legs = legRows(all);
+  if (!all.length && !legs.length) return h('div', { class: 'card' }, h('h2', {}, 'History'), h('p', { class: 'sub' }, 'Swaps from this browser appear here.'));
   const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
   const items = all.map((s) => {
     const [from, to] = names[s.direction];
@@ -3191,11 +3259,58 @@ function historyView() {
       dest && [' ', h('span', { class: 'nowrap' }, `→ ${R.label(dest)}`)]),
     h('span', { class: 'mono history-state' }, s.state),
     h('span', { class: 'history-date' }, new Date(s.created_at * 1000).toLocaleDateString(undefined, { dateStyle: 'short' })));
-    return h('div', { class: 'history-item' }, summary, details);
+    return { at: s.created_at, el: h('div', { class: 'history-item' }, summary, details) };
   });
   return [h('div', { class: 'list history' },
     h('div', { class: 'history-head' }, ['Swap', 'Status', 'Date'].map((t) => h('span', {}, t))),
-    items)];
+    [...items, ...legs].sort((a, b) => b.at - a.at).map((x) => x.el))];
+}
+
+// History's rows for bridge legs with no swap: sent from the Polygon wallet, and ways in to it, the latter only where no swap
+// followed (a swap's row already says what came in first). Unsent legs are left out: nothing happened.
+function legRows(swaps) {
+  const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
+  const row = (id, at, from, to, state, facts, open, forget) => {
+    const details = h('dl', { class: 'facts history-details', hidden: !expanded.has(id) }, fact('Created', new Date(at * 1000).toLocaleString()), ...facts,
+      h('div', { class: 'history-actions' }, h('button', { class: 'btn quiet', onclick: () => { open(); location.hash = '#swap'; render(); } }, 'Open'),
+        forget && h('button', { class: 'btn quiet', onclick: () => { forget(); expanded.delete(id); render(); } }, 'Forget')));
+    const summary = h('button', {
+      class: 'history-row', type: 'button', 'aria-expanded': String(!details.hidden),
+      onclick: () => {
+        details.hidden = !details.hidden;
+        if (details.hidden) expanded.delete(id);
+        else expanded.add(id);
+        summary.setAttribute('aria-expanded', String(!details.hidden));
+      },
+    }, h('span', { class: 'history-swap' }, h('span', { class: 'nowrap' }, from), ' ', h('span', { class: 'nowrap' }, `→ ${to}`)),
+    h('span', { class: 'mono history-state' }, state),
+    h('span', { class: 'history-date' }, new Date(at * 1000).toLocaleDateString(undefined, { dateStyle: 'short' })));
+    return { at, el: h('div', { class: 'history-item history-leg' }, summary, details) };
+  };
+  const out = [];
+  for (const d of Object.values(loadDirect())) {
+    const leg = loadOnward(d.id);
+    if (!legSent(leg)) continue;
+    const t = R.target(d.onward.target);
+    const links = [leg.hash && polygonTx(leg.hash), ['usdt0', 'mesh'].includes(leg.route) && leg.hash && scanTx(leg.hash)].filter(Boolean);
+    out.push(row(d.id, d.created_at, `${show(BigInt(d.terms.polygon_amount))} ${NETWORK.tokenName}`, R.label(t), leg.state ?? (legFinished(leg) ? 'delivered' : 'sent'), [
+      fact('Route', R.ROUTE_NAMES[leg.route] ?? leg.route),
+      fact('To', h('span', { class: 'mono' }, short(d.onward.recipient))),
+      leg.text && fact('Status', leg.text),
+      links.length && fact('Explorers', links.flatMap((a, i) => (i ? [' · ', a] : [a]))),
+    ], () => { ui.openOrder = d.id; }, legFinished(leg) && (() => forgetDirect(d.id))));
+  }
+  for (const rec of Object.values(loadInbound())) {
+    const src = R.SOURCES.find((t) => t.id === rec.source);
+    if (!src || (!rec.direct && swaps.some((s) => s.inbound?.source === rec.source && s.inbound?.amount === rec.amount))) continue;
+    if (!rec.sent_hash && !rec.burn_hash && !rec.hash && !rec.minted && ['waiting', 'start'].includes(rec.state)) continue;
+    const decimals = src.oneclick?.decimals ?? 6;
+    out.push(row(rec.id, rec.created_at, `${unitsText(rec.amount, decimals)} ${R.label(src)}`, NETWORK.tokenName, rec.state, [
+      fact('Route', R.ROUTE_NAMES[rec.route ?? 'oneclick'] ?? rec.route),
+      rec.text && fact('Status', rec.text),
+    ], () => { ui.inbound = rec.id; }, inboundFinished(rec) && (() => forgetInbound(rec.id))));
+  }
+  return out;
 }
 
 // Support material, Boltz-style: copy it, save it, or clear it. It only leaves this browser if the user sends it.
@@ -3581,9 +3696,11 @@ async function main() {
   loadOneclick();
   const open = Object.values(loadSwaps()).filter((s) => !FINISHED.includes(s.state)).sort((a, b) => b.created_at - a.created_at)[0];
   if (open) ui.openOrder = open.order ?? open.id;
+  const going = !open && Object.values(loadDirect()).filter((d) => legSent(loadOnward(d.id)) && !legFinished(loadOnward(d.id))).sort((a, b) => b.created_at - a.created_at)[0];
+  if (going) ui.openOrder = going.id;
   // A deposit not yet closed, if no swap is open.
   const pending = Object.values(loadInbound()).filter((r) => !r.closed).sort((a, b) => b.created_at - a.created_at)[0];
-  if (!open && pending && onward.ready) ui.inbound = pending.id;
+  if (!open && !going && pending && onward.ready) ui.inbound = pending.id;
   window.addEventListener('hashchange', render);
   render();
   restoreWallet();

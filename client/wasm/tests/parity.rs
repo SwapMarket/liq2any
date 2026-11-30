@@ -157,3 +157,56 @@ fn claim_key_signs_as_cast_does() {
     assert!(sign_polygon_tx(&args.to_string().replace("123456789012345678", "-1")).is_err(), "no negative amounts");
     assert!(sign_polygon_tx(&args.to_string().replace(&key, "0x00")).is_err(), "no short key");
 }
+
+/// USDT0's bridge, one hop and two: every call as `cast` encodes it from the same values, with the compose message `abi.encode`d
+/// as the composer decodes it, and hop 1's options as LayerZero's type-3 encoding (assumptions section 5.1, design section 6.7).
+#[test]
+fn bridge_calls_match_cast() {
+    let Some(_) = cast(&["--version"]) else {
+        println!("skipped: no cast on the PATH");
+        return;
+    };
+    const SP: &str = "(uint32,bytes32,uint256,uint256,bytes,bytes,bytes)";
+    let composer32 = "0x000000000000000000000000759ba420bf1ded1765f18c2dc3fc57a1964a2ad1";
+    let taker32 = format!("0x000000000000000000000000{}", TAKER[2..].to_lowercase());
+    let tron = "0x000000000000000000000000d1e4c5ee29e2b2a0ab2a6a0f1a4f5c9e52b1a2a3";
+    let rent = "0x00030100210100000000000000000000000000000000000000000000000000000000001f1df0";
+
+    // One hop: as before, now checked.
+    let p = format!("(30110,{taker32},1000000,1000000,0x,0x,0x)");
+    assert_eq!(build_oft_quote_call(30110, TAKER, "1000000").unwrap(), cast(&["calldata", &format!("quoteSend({SP},bool)"), &p, "false"]).unwrap());
+    let send_sig = format!("send({SP},(uint256,uint256),address)");
+    let want = cast(&["calldata", &send_sig, &p, "(7,0)", TAKER]).unwrap();
+    assert_eq!(build_oft_send_call(30110, TAKER, "1000000", "7", TAKER).unwrap(), want);
+
+    // Hop 2 alone, on the mesh adapter.
+    for (to, opts) in [(tron, "0x"), (tron, rent)] {
+        let p2 = format!("(30420,{to},1000000000,0,{opts},0x,0x)");
+        assert_eq!(build_mesh_quote_call(30420, to, "1000000000", opts).unwrap(), cast(&["calldata", &format!("quoteSend({SP},bool)"), &p2, "false"]).unwrap());
+    }
+    let p2 = format!("(30420,{tron},1000000000,0,0x,0x,0x)");
+    assert_eq!(build_mesh_oft_quote_call(30420, tron, "1000000000").unwrap(), cast(&["calldata", &format!("quoteOFT({SP})"), &p2]).unwrap());
+
+    // Both hops, on the Polygon OFT.
+    for (eid, opts) in [(30420u32, "0x"), (30168, rent)] {
+        let p2 = format!("({eid},{tron},1000000000,0,{opts},0x,0x)");
+        let compose = cast(&["abi-encode", &format!("f({SP})"), &p2]).unwrap();
+        let fee: u128 = 5_999_850_681_437_295;
+        let hop1_opts = format!("0x000301001101{:032x}010023030000{:032x}{:032x}", 100_000u128, 500_000u128, fee);
+        let p1 = format!("(30110,{composer32},1000000000,1000000000,{hop1_opts},{compose},0x)");
+        let quote = build_two_hop_quote_call(eid, tron, "1000000000", opts, &fee.to_string()).unwrap();
+        assert_eq!(quote, cast(&["calldata", &format!("quoteSend({SP},bool)"), &p1, "false"]).unwrap());
+        let send = build_two_hop_send_call(eid, tron, "1000000000", opts, &fee.to_string(), "9", TAKER).unwrap();
+        assert_eq!(send, cast(&["calldata", &send_sig, &p1, "(9,0)", TAKER]).unwrap());
+    }
+
+    // One-argument calls, and what is refused.
+    assert_eq!(build_mesh_call("credits", "30168").unwrap(), cast(&["calldata", "credits(uint32)", "30168"]).unwrap());
+    for (what, sig) in [("failed", "failedMessages(bytes32)"), ("refund", "refund(bytes32)"), ("retry", "retry(bytes32)")] {
+        assert_eq!(build_mesh_call(what, ID).unwrap(), cast(&["calldata", sig, ID]).unwrap());
+    }
+    assert!(build_mesh_call("sweep", ID).is_err(), "only the four calls");
+    assert!(build_mesh_quote_call(30420, "0x1234", "1", "0x").is_err(), "a recipient is 32 bytes");
+    assert!(build_mesh_quote_call(30420, &format!("0x{}", "0".repeat(64)), "1", "0x").is_err(), "not the zero recipient");
+    assert!(build_two_hop_quote_call(30420, tron, "1", "0x", "1").unwrap().contains(&composer32[26..]), "hop 1 goes to the composer");
+}

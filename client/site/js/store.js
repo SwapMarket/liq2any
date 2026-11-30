@@ -66,6 +66,15 @@ export function saveDirect(rec) {
   all[rec.id] = rec;
   write(DIRECT, all);
 }
+// Forgotten from History, with its leg: only once finished, which the page checks.
+export function forgetDirect(id) {
+  const all = read(DIRECT, {});
+  delete all[id];
+  write(DIRECT, all);
+  const legs = read(ONWARD, {});
+  delete legs[id];
+  write(ONWARD, legs);
+}
 
 // Transfers into Polygon before a P→L swap, by id: where the taker was told to pay, and how far it got. No secrets.
 const INBOUND = storageKey('liq2any.inbound');
@@ -73,5 +82,10 @@ export const loadInbound = () => read(INBOUND, {});
 export function saveInbound(rec) {
   const all = read(INBOUND, {});
   all[rec.id] = rec;
+  write(INBOUND, all);
+}
+export function forgetInbound(id) {
+  const all = read(INBOUND, {});
+  delete all[id];
   write(INBOUND, all);
 }

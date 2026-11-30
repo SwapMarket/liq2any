@@ -560,6 +560,25 @@ a page's calls (`dig @9.9.9.9`, an `OPTIONS` request).
 | Time to arrive | 15–22 minutes from Arbitrum and Ethereum (section 5.3); from the other chains **UNVERIFIED** | LayerZero Scan |
 | A transfer end to end | **UNVERIFIED**: for the user to test by hand on mainnet (the user's decision, 2026-11-25) | |
 
+### 10.6 Out to Tron, Solana and TON in two hops (2026-11-30)
+
+What the page's two-hop route rests on, read again before building it (design section 6.7):
+
+| Item | Finding | Source |
+|---|---|---|
+| The composer | `0x759B…2Ad1` on Arbitrum: `ADAPTER_MESH` is the Legacy Mesh adapter `0x7765…9B92`, `OFT_MESH` is USDT0's Arbitrum OFT `0x14E4…8D92`. A failed hop 2 is stored by hop 1's guid in `failedMessages(guid)`: its first word (`oft`) is set when `retry` may be called, its third (`refundOFT`) when `refund` may, its fifth is the ETH it kept. `refund` sends back through `OFT_MESH` to the Polygon sender, `retry` sends hop 2 again; each spends the kept ETH plus any it is sent. The compose transaction logs `Sent`, `SendFailed` or `DecodeFailed` | Source and ABI on Sourcify (chain 42161); `cast keccak` of each event |
+| Endpoint ids | Tron 30420, Solana 30168, TON 30343, Celo 30125 | LayerZero's deployments metadata |
+| Hop 1's options | All 25 two-hop sends from Polygon in Scan's last 800 messages carried lzReceive 200,000 or 300,000 gas and lzCompose 600,000, with the compose value at hop 2's quote. The page adds 100,000 and 500,000 to the OFT's enforced 100,000 each, to the lower of these | Scan `/messages/oapp/30109/…`, `source.tx.options` |
+| Hop 2's options | Tron and TON sends carried none. Every Solana send carried lzReceive with 2,039,280 lamports, the rent of a token account. The page adds it only when the recipient has no USDT account, as sol2tron does | The compose message, decoded from each payload |
+| Hop 2's fee | To Tron 0.005999850681437295 ETH in all 21 sends seen, and quoted the same now, so the page adds no margin; Solana 0.00031 ETH (0.00050 with rent) and TON 0.000058 ETH, quoted now, to which the page adds 10% | `quoteSend` on the adapter |
+| Recipients | Tron: the address's 20 bytes, left-padded. Solana: the wallet's key. TON: the wallet's account hash, workchain 0. A TON send's hash `0:388e…9c42` owns the jetton wallet `0:65b0…8468` that was paid, under Tether's USDT master `0:b113…1dfe` | toncenter's trace and jetton-wallet APIs for the TON send `0x7c55…0c41` |
+| What arrives | 999.70 of 1,000: the adapter keeps 0.03% | `quoteOFT` on the adapter |
+| Capacity | Solana 226,130, Tron 4,909,208, TON 63,059, Celo 271,837 USDT | `credits(eid)` on the adapter |
+| Total fee for 1,000 USDT0 | Tron 159.2 POL, Solana 9.75 POL, TON 2.27 POL | `quoteSend` on the Polygon OFT, through the page's own code |
+| A send | A two-hop send of 1,000 USDT0 to Tron, encoded as the page encodes it, succeeded on a fork of Polygon mainnet, 362,029 gas | `anvil --fork-url`, `cast send` |
+| Celo | Not offered: the page has no USDT target on Celo | |
+| A transfer end to end | **UNVERIFIED**: for the user to test by hand on mainnet (the user's decision, 2026-11-25) | |
+
 ## UNVERIFIED
 
 Updated after the verification pass of 2026-11-22. Settled since the first draft: the Safe owners' kind, permit signing with
@@ -585,3 +604,4 @@ Still open:
 11. Bitfinex's current fees for USDt on Liquid and USDT0 on Polygon, from Bitfinex itself; other rebalancing routes.
 12. That Base has no Tether-issued USDT (inferred from its absence in USDT0's list, not from Tether).
 13. That the Amoy faucets work for a fresh address.
+14. The two-hop route end to end, and a `refund` or `retry` of a failed hop 2, on mainnet (section 10.6).

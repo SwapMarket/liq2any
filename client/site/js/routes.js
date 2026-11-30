@@ -4,6 +4,8 @@
 // Sources: USDT0's deployments API and the Polygon OFT's peers and quotes (docs/assumptions.md sections 5 and 10, 2026-11-25 and -28);
 // 1Click's token list, GET /v0/tokens, 2026-11-28.
 
+import * as NE from './nonevm.js';
+
 export const POLYGON_OFT = '0x6BA10300f0DC58B7a1e4c0e41f5daBb7D7829e13';
 export const POLYGON_USDT0_ONECLICK = 'nep141:pol-0xc2132d05d31c914a87c6611c10748aeb04b58e8f.omdep.near';
 
@@ -168,6 +170,7 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   if (t.cctp !== undefined) tries.push(quoteCctp(t, amount, deps));
   if (t.token === 'USDC' && t.chain === 'pol') tries.push(quoteUniswap(deps.polygon, deps.W, amount).then((out) => ({ route: 'uniswap', out, decimals: 6, feeWei: 0n, secs: 10, usdc: out })));
   if (t.eid) tries.push(quoteBridge(t, amount, recipient, deps));
+  if (t.mesh) tries.push(quoteMesh(t, amount, recipient, deps));
   if (t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(t.id)) tries.push(quoteOneclick(t, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
   const ok = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
@@ -208,11 +211,11 @@ export function scanState(m) {
   return { state: 'verifying', text: `Verifying: ${done} of ${dvns.length || 3} verifiers have confirmed.` };
 }
 
-export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', oneclick: 'NEAR Intents' };
+export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', mesh: 'USDT0 bridge and Legacy Mesh', oneclick: 'NEAR Intents' };
 // Routes where someone else holds the funds in flight. The page marks these in red wherever they appear.
 export const CUSTODIAL = new Set(['oneclick']);
 // Whether a target can be reached without anyone holding the funds.
-export const nonCustodialRoute = (t) => !!t.eid || !!t.eurc || t.cctp !== undefined || t.chain === 'pol';
+export const nonCustodialRoute = (t) => !!t.eid || !!t.mesh || !!t.eurc || t.cctp !== undefined || t.chain === 'pol';
 
 // The least each route without custody takes, so the form's Min is an amount some route answers, with no maker setting one. Out of
 // Polygon, in USDT0 units: USDT0's bridge and Uniswap a cent; CCTP Circle's fee and a cent; EURC that and the 1 USDC its swap needs
@@ -227,7 +230,7 @@ const floored = (mins) => {
 };
 export async function legMin(t) {
   const mins = [];
-  if (t.eid || (t.token === 'USDC' && t.chain === 'pol')) mins.push(10000n);
+  if (t.eid || t.mesh || (t.token === 'USDC' && t.chain === 'pol')) mins.push(10000n);
   if (t.cctp !== undefined) mins.push(((await cctpMaxFee(2000000n, t.cctp)) * 101n) / 100n + 10000n);
   if (t.eurc) mins.push(((await cctpMaxFee(3000000n, t.eurc.domain)) + 1000000n) * 101n / 100n + 10000n);
   return floored(mins);
@@ -242,6 +245,7 @@ export async function inboundMin(src) {
 // Who each route trusts, as the page says it before anything is sent (design section 6.2).
 export const TRUST = {
   usdt0: 'Sent through USDT0\'s bridge from your Polygon wallet. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer. Once sent it can\'t be cancelled; if it gets stuck, only USDT0\'s operators can release it. The maker isn\'t involved.',
+  mesh: 'Sent through USDT0\'s bridge from your Polygon wallet, in two hops: to USDT0\'s composer on Arbitrum, then on through Tether\'s Legacy Mesh, which keeps 0.03%. It trusts Tether\'s USDT0 and Legacy Mesh contracts and the verifiers that approve each hop. If the second hop fails, the composer holds the coins until anyone sends them back to your Polygon wallet or tries again; this page offers both, with a little ETH on Arbitrum for gas. The maker isn\'t involved.',
   oneclick: 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from your Polygon wallet, and its solvers pay you on the other chain. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit comes back to your Polygon wallet. The maker isn\'t involved.',
 };
 
@@ -535,3 +539,148 @@ ROUTE_NAMES['usdt0-in'] = 'USDT0 bridge';
 ROUTE_NAMES['uniswap-in'] = 'Uniswap';
 TRUST['uniswap-in'] = 'Without custody: your Polygon wallet swaps the USDC for USDT0 on Uniswap, in one transaction with a minimum. Then the swap to Liquid is atomic, as always.';
 TRUST['usdt0-in'] = 'Without custody: your wallet sends it through USDT0\'s own bridge to the same wallet on Polygon, paying LayerZero in that chain\'s gas. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer, and takes about 15 to 20 minutes to arrive. Then the swap to Liquid is atomic, as always.';
+
+// ---- The Legacy Mesh: USDT on Tron, Solana and TON, in two hops through Arbitrum (design section 6.7, decision P1) ----
+// No peer joins the Polygon OFT to these chains, so hop 1 goes to USDT0's MultiHop Composer on Arbitrum with hop 2 inside it,
+// and the composer sends hop 2 through the mesh's Arbitrum adapter, which keeps 0.03% (docs/assumptions.md sections 5.1 and 5.3).
+// Checked 2026-11-30: the composer's source on Sourcify; its ADAPTER_MESH and OFT_MESH; endpoint ids from LayerZero's deployments
+// list; recipients from delivered sends (a Tron address's 20 bytes, a Solana wallet's key, a TON wallet's account hash, whose
+// USDT jetton wallet was paid); and a two-hop send to Tron on a fork of Polygon mainnet.
+export const COMPOSER = '0x759BA420bF1ded1765F18C2DC3Fc57A1964A2Ad1';
+export const MESH_ADAPTER = '0x77652D5aba086137b595875263FC200182919B92';
+// USDT0's own OFT on Arbitrum, which a refund goes back to Polygon through.
+const ARBITRUM_OFT = '0x14E4A1B13bf7F943c8ff7C51fb60FA964A298D92';
+const MESH_EIDS = { tron: 30420, sol: 30168, ton: 30343 };
+for (const t of TARGETS) if (t.token === 'USDT' && MESH_EIDS[t.chain]) t.mesh = MESH_EIDS[t.chain];
+// Hop 2's fee is paid on Polygon, at hop 1, as ETH the composer forwards: too little and hop 2 fails (then retry or refund, below);
+// too much goes to LayerZero's executor, not back to the taker. Tron's quote was the same in all 21 sends seen (0.0059998 ETH), so
+// none is added there; Solana's and TON's move with gas, so 10%. Measured times: Solana 71–73 s, Tron 107 s, TON unseen.
+const MESH_MARGIN = { tron: 0n, sol: 10n, ton: 10n };
+const MESH_SECS = { tron: 110, sol: 75, ton: 90 };
+// Hop 2 to a Solana wallet with no USDT account carries its rent, for the executor to open one: LayerZero's executor option type 1,
+// gas 0, value 2,039,280 lamports, as sol2tron sends it and as every Solana-bound two-hop send seen carried it.
+const SOLANA_RENT_OPTION = `0x000301002101${'0'.repeat(32)}${NE.TOKEN_ACCOUNT_RENT.toString(16).padStart(32, '0')}`;
+const SOLANA_USDT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+const SPL_TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+const hexOf = (bytes) => Array.from(bytes, (x) => x.toString(16).padStart(2, '0')).join('');
+const wordAt = (hex, i) => BigInt(`0x${hex.slice(2 + 64 * i, 66 + 64 * i) || '0'}`);
+
+// A TON address, either form, as its workchain-0 account hash. User-friendly ones are 36 bytes of base64: a tag, the workchain,
+// the hash and a CRC-16 (XMODEM) of the first 34.
+export function tonHash(address) {
+  const a = address.trim();
+  const raw = /^0:([0-9a-fA-F]{64})$/.exec(a);
+  if (raw) return raw[1].toLowerCase();
+  if (!/^[A-Za-z0-9_+/-]{48}$/.test(a)) throw new Error('This isn\'t a TON address.');
+  const b = Uint8Array.from(atob(a.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  let crc = 0;
+  for (const x of b.slice(0, 34)) {
+    crc ^= x << 8;
+    for (let i = 0; i < 8; i++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  if (((b[34] << 8) | b[35]) !== crc) throw new Error('This TON address has a typo (its checksum is wrong).');
+  if (b[1] !== 0) throw new Error('Only TON\'s base workchain is paid.');
+  return hexOf(b.slice(2, 34));
+}
+
+// The recipient as hop 2's 32 bytes, after each chain's own check.
+export async function meshRecipient(t, address) {
+  const a = address.trim();
+  if (t.chain === 'tron') return `0x${hexOf(await NE.tronBody(a)).padStart(64, '0')}`;
+  if (t.chain === 'ton') return `0x${tonHash(a)}`;
+  const key = NE.base58Decode(a);
+  // The program pays the owner's associated USDT account and opens it if missing, so a token account given here would be paid
+  // into an account owned by that token account, out of anyone's reach (sol2tron's assumptions, section 1.3).
+  if (key.length !== 32 || !NE.onCurve(key)) throw new Error('This isn\'t a Solana wallet address.');
+  return `0x${hexOf(key)}`;
+}
+
+// Hop 2's own options: for Solana, the rent of a USDT account where the wallet has none. A token account as the recipient is refused.
+async function meshOptions(t, address, fetcher = fetch) {
+  if (t.chain !== 'sol') return '0x';
+  const ata = await NE.associatedTokenAccount(address.trim(), SOLANA_USDT);
+  const { value: [self, usdt] } = await NE.solanaRpc('getMultipleAccounts', [[address.trim(), ata], { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }], fetcher);
+  if (self?.owner === SPL_TOKEN) throw new Error('This is a token account, not a wallet. Give the wallet address it belongs to.');
+  return usdt ? '0x' : SOLANA_RENT_OPTION;
+}
+
+// Both hops quoted: what arrives (the mesh's 0.03% off), what the mesh can pay out there now, hop 2 in ETH with its margin, and
+// the whole fee in POL. `mesh` keeps what the send must repeat exactly.
+export async function quoteMesh(t, amount, recipient, { polygon, W, reader }) {
+  const [to, options] = await Promise.all([meshRecipient(t, recipient), meshOptions(t, recipient)]);
+  const arb = reader(ARBITRUM);
+  const [credits, fee2, oft] = await Promise.all([
+    arb.call(MESH_ADAPTER, W.build_mesh_call('credits', String(t.mesh))),
+    arb.call(MESH_ADAPTER, W.build_mesh_quote_call(t.mesh, to, amount.toString(), options)),
+    arb.call(MESH_ADAPTER, W.build_mesh_oft_quote_call(t.mesh, to, amount.toString())),
+  ]);
+  // Over this, hop 2 would fail on Arbitrum and wait there for a retry or a refund.
+  if (BigInt(amount) > wordAt(credits, 0)) throw new Error(`USDT0's Legacy Mesh can pay out at most ${cents(wordAt(credits, 0), 6)} USDT on ${t.name} now`);
+  const hop2Fee = (wordAt(fee2, 0) * (100n + MESH_MARGIN[t.chain])) / 100n;
+  const total = await polygon.call(POLYGON_OFT, W.build_two_hop_quote_call(t.mesh, to, amount.toString(), options, hop2Fee.toString()));
+  return { route: 'mesh', out: wordAt(oft, 4), decimals: 6, feeWei: wordAt(total, 0), secs: MESH_SECS[t.chain], mesh: { to, options, hop2Fee: hop2Fee.toString() } };
+}
+
+// The composer's events, in the receipt of the transaction that ran hop 1's compose on Arbitrum.
+const COMPOSER_EVENTS = {
+  '0x694312179c29178a99acf06670f5965230682449c6800c13d8a41928b1494ba3': 'sent',
+  '0xf541998e7eedd92b9bdf229af34c5948d21a53ea0d6096e0a7129534dbc679e5': 'failed',
+  '0xbc772e673f79f215a678a2c670fb005499e971d3b0a9b9c26b12e4bdce15d6c3': 'failed',
+};
+
+// How far a two-hop leg got: { state, text, destTx, guid, stuck: { retryable, msgValue } }. States as scanState's, and 'stuck' when
+// the composer holds the coins after hop 2 failed, 'refunded' once they are back on Polygon.
+export async function meshState(leg, t, { reader, W }) {
+  if (leg.refund_hash) {
+    const s = scanState(await scanMessage(leg.refund_hash));
+    return s.state === 'delivered' ? { state: 'refunded', text: 'Returned to your wallet on Polygon.', destTx: s.destTx }
+      : { ...s, state: s.state === 'problem' ? 'problem' : 'refunding', text: `Going back to Polygon. ${s.text}` };
+  }
+  const m1 = await scanMessage(leg.hash);
+  const s1 = scanState(m1);
+  if (!m1 || s1.state === 'problem') return s1;
+  const compose = m1.destination?.lzCompose;
+  const composeTx = compose?.txs?.[0]?.txHash;
+  if (s1.state !== 'delivered' || compose?.status !== 'SUCCEEDED' || !composeTx) {
+    return { state: 'verifying', guid: m1.guid, hop1: s1.state === 'delivered', text: s1.state === 'delivered' ? 'Hop 1 reached Arbitrum. Waiting for the composer to send hop 2…' : `Hop 1, Polygon to Arbitrum. ${s1.text}` };
+  }
+  // A retried hop 2 is its own message, sent by the retry.
+  const m2 = await scanMessage(leg.retry_hash ?? composeTx);
+  if (m2) {
+    const s2 = scanState(m2);
+    return { ...s2, guid: m1.guid, hop1: true, text: s2.state === 'delivered' ? `Delivered on ${t.name}.` : `Hop 2, Arbitrum to ${t.name}. ${s2.text}` };
+  }
+  if (leg.retry_hash) return { state: 'verifying', guid: m1.guid, hop1: true, text: `Hop 2 sent again. Waiting for LayerZero to see it…` };
+  const arb = reader(ARBITRUM);
+  const r = await arb.rpc('eth_getTransactionReceipt', [composeTx]);
+  const events = (r?.logs ?? []).filter((l) => l.address.toLowerCase() === COMPOSER.toLowerCase()).map((l) => COMPOSER_EVENTS[l.topics[0]]);
+  if (!events.includes('failed')) return { state: 'verifying', guid: m1.guid, hop1: true, text: `Hop 2 sent from Arbitrum. Waiting for LayerZero to see it…` };
+  const f = await arb.call(COMPOSER, W.build_mesh_call('failed', m1.guid));
+  if (wordAt(f, 2) === 0n) {
+    // Failed, and no longer held: someone (anyone may) has already retried or refunded it.
+    return { state: 'problem', guid: m1.guid, hop1: true, text: `Hop 2 failed on Arbitrum, and someone has since retried or refunded it. Check your wallet on Polygon and on ${t.name}, and LayerZero Scan.` };
+  }
+  const retryable = wordAt(f, 0) !== 0n;
+  return {
+    state: 'stuck', guid: m1.guid, hop1: true, stuck: { retryable, msgValue: wordAt(f, 4).toString() },
+    text: `Hop 2 failed on Arbitrum, so USDT0's composer is holding the ${cents(BigInt(leg.amount), 6)} USDT0 for you. Nothing is lost: send it back to your wallet on Polygon${retryable ? `, or try hop 2 to ${t.name} again` : ''}. Either needs a little ETH on Arbitrum for gas.`,
+  };
+}
+
+// A held leg's way out, as a call from any Arbitrum wallet: `refund` sends it back through USDT0's Arbitrum OFT to the Polygon
+// address that sent it, `retry` sends hop 2 again. Each pays LayerZero from the ETH the composer kept from hop 1, and the caller
+// adds what that falls short of today's quote, with a tenth more.
+export async function meshRescueCall(kind, leg, t, owner, { reader, W }) {
+  const arb = reader(ARBITRUM);
+  const f = await arb.call(COMPOSER, W.build_mesh_call('failed', leg.guid));
+  if (wordAt(f, 2) === 0n) throw new Error('The composer no longer holds this transfer: it has been retried or refunded already.');
+  const kept = wordAt(f, 4);
+  const amount = BigInt(leg.amount);
+  const quote = kind === 'refund'
+    ? await arb.call(ARBITRUM_OFT, W.build_oft_quote_call(POLYGON_EID, owner, amount.toString()))
+    : await arb.call(MESH_ADAPTER, W.build_mesh_quote_call(t.mesh, leg.mesh.to, amount.toString(), leg.mesh.options));
+  const need = wordAt(quote, 0);
+  const value = need > kept ? ((need - kept) * 11n) / 10n : 0n;
+  return { to: COMPOSER, data: W.build_mesh_call(kind, leg.guid), value: `0x${value.toString(16)}`, chain: ARBITRUM, extra: value };
+}
