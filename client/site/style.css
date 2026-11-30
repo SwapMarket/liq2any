@@ -88,6 +88,10 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 .btn:disabled { background: #545c65; color: #1e2d3c; cursor: not-allowed; }
 .btn.quiet { background: transparent; color: var(--text); border: 1px solid var(--dim); }
 .btn.quiet:hover:not(:disabled) { background: var(--edge); }
+/* The file picker's own button, as a quiet button rather than the browser's grey. */
+input[type="file"]::file-selector-button { margin-right: 12px; padding: 8px 14px; border: 1px solid var(--dim); border-radius: var(--radius); background: transparent; color: var(--text); font: inherit; font-weight: 700; font-size: .8rem; text-transform: uppercase; cursor: pointer; }
+input[type="file"]::file-selector-button:hover { background: var(--edge); }
+input[type="file"] { color: var(--muted); }
 .wallets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .wallets .btn { flex: 1 1 45%; margin: 0; }
 
