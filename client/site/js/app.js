@@ -1154,24 +1154,21 @@ function slot(el, key, build) {
 }
 
 // The sizes this maker takes now: from its minimum up to the most it can pay for, which can be below its limit per swap.
-function sizeRange(o, direction, tiers, afford = null) {
+function sizeRange(o, direction, tiers) {
   const pair = pairOf(o, direction);
-  const most = largestFor({ maker: o.maker, tiers, min: BigInt(pair.min), max: capped(BigInt(pair.max)), available: available(o, direction) });
-  if (most === null) return 'none now';
-  const largest = afford !== null && afford < most ? afford : most;
+  const largest = largestFor({ maker: o.maker, tiers, min: BigInt(pair.min), max: capped(BigInt(pair.max)), available: available(o, direction) });
+  if (largest === null) return 'none now';
   return `≥${size(sizeUp(pair.min))}\n≤${size(sizeDown(largest))}`;
 }
 
 // What to show for one maker: with an order typed in, the price and size of that order, and otherwise what the maker quotes.
 function bookCells(o, direction, send, fills) {
-  // Only the prices this taker can reach: a tier that starts above what the connected wallet holds isn't one they can pay for. Only
-  // a P→L swap's wallet is known; the Liquid side's isn't.
+  // The maker's own offer: its tiers up to the largest swap it can pay now (its limit and its funds), whatever the taker's wallet
+  // holds (the user's decision, 2026-11-30). The taker's balance caps the form's Max and the order, not the book.
   const all = tiersOf(o, direction);
-  const holds = direction === 'P2L' && sourceOf() === R.HERE && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
-  // Prices and size stop at what the wallet can afford, both alike, once it can afford the maker's least; below that, capping would
-  // only hide the offer, so the book shows it whole and the form's Max says what the wallet holds.
-  const afford = holds !== null && holds >= BigInt(pairOf(o, direction).min) ? holds : null;
-  const tiers = afford === null ? all : all.filter((t, i) => i === 0 || all[i - 1].up_to < afford);
+  const pair = pairOf(o, direction);
+  const most = largestFor({ maker: o.maker, tiers: all, min: BigInt(pair.min), max: capped(BigInt(pair.max)), available: available(o, direction) });
+  const tiers = most === null ? all : all.filter((t, i) => i === 0 || all[i - 1].up_to < most);
   const ladder = tiers.map((t) => `up to ${size(sizeDown(t.up_to))}: ${price(t.bps)}`).join('\n');
   const max = BigInt(pairOf(o, direction).max);
   if (fills.length) {
@@ -1181,14 +1178,14 @@ function bookCells(o, direction, send, fills) {
     return { rate: effectivePrice(fills).toFixed(4), ladder, size: size(sizeDown(sent) > 0n ? sizeDown(sent) : sizeUp(sent)) };
   }
   if (send && send > 0n) {
-    // What can be swapped of it: no more than the maker takes, nor than the wallet holds.
-    const reach = [max, afford].filter((v) => v !== null).reduce((a, b) => (b < a ? b : a), send);
+    // No more than the maker takes. (The amount given here is already what the wallet can pay: updateForm plans no more.)
+    const reach = send < max ? send : max;
     return { rate: price(bpsAt(tiers, reach) ?? tiers[0].bps), ladder, size: '–' };
   }
   return {
     rate: tiers.length > 1 ? tiers.map((t, i) => (i ? `>${size(sizeDown(tiers[i - 1].up_to))}` : `≤${size(sizeDown(t.up_to))}`) + `: ${price(t.bps)}`).join('\n') : price(tiers[0].bps),
     ladder,
-    size: sizeRange(o, direction, all, afford),
+    size: sizeRange(o, direction, all),
   };
 }
 
