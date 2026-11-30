@@ -178,13 +178,20 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   if (t.oneclick && !refundTo) errors.push('Connect your Polygon wallet to quote NEAR Intents: it needs your address for a refund');
   // The least a refusing route named, if any did: the form shows it as Min.
   const mins = settled.filter((r) => r.status === 'rejected' && r.reason?.min).map((r) => r.reason.min);
-  // Compared as dollars: amounts in their own decimals, POL at `polUsd` when known, else ignored beyond breaking ties.
-  const worth = (o) => Number(o.out) / 10 ** o.decimals - (deps.polUsd ? Number(o.feeWei) / 1e18 * deps.polUsd : 0);
-  // A route without custody first, whatever a custodial one would pay more; then the most arriving.
-  ok.sort((a, b) => Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || worth(b) - worth(a) || Number(a.feeWei - b.feeWei));
+  rankLegs(ok, deps.polUsd);
   // What each route keeps of the amount, in USDT0, where what arrives is a dollar coin too (not EURC): the amount less what arrives.
   if (t.token !== 'EURC') for (const o of ok) if ((o.decimals ?? 6) === 6 && BigInt(amount) > o.out) o.kept = { units: BigInt(amount) - o.out, token: 'USDT0' };
   return { options: ok, errors, mins };
+}
+
+// Sorts routes' quotes best first. A route without custody first, whatever a custodial one would pay more, unless its fee costs more
+// than what arrives (the user's decision, 2026-11-30): then it ranks with the custodial ones. Within a rank, the most worth in dollars:
+// amounts in their own decimals less the POL fee at `polUsd` when known (else fees only break ties).
+export function rankLegs(options, polUsd) {
+  const feeUsd = (o) => (polUsd ? Number(o.feeWei) / 1e18 * polUsd : 0);
+  const worth = (o) => Number(o.out) / 10 ** o.decimals - feeUsd(o);
+  const last = (o) => Number(CUSTODIAL.has(o.route) || feeUsd(o) > Number(o.out) / 10 ** o.decimals);
+  return options.sort((a, b) => last(a) - last(b) || worth(b) - worth(a) || Number(a.feeWei - b.feeWei));
 }
 
 // ---- Following a bridge leg: LayerZero Scan, from sol2tron's mesh.js (AGPL-3.0) ----

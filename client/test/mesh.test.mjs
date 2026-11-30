@@ -122,3 +122,19 @@ test('a rescue adds only what the kept ETH falls short of, with a tenth more, an
   assert.deepEqual([short.data, short.extra, short.value], [`retry:${GUID}`, 110n, '0x6e']);
   await assert.rejects(meshRescueCall('refund', stuck, tron, owner, world({})), /no longer holds/);
 });
+
+test('a route without custody goes first unless its fee is more than what arrives', async () => {
+  const { rankLegs } = await import('../site/js/routes.js');
+  const mesh = (out) => ({ route: 'mesh', out: BigInt(out) * 1000000n, decimals: 6, feeWei: 159n * 10n ** 18n });
+  const near = (out) => ({ route: 'oneclick', out: BigInt(out) * 1000000n, decimals: 6, feeWei: 0n });
+  // 159 POL at $0.08 is $12.72.
+  assert.deepEqual(rankLegs([near(999), mesh(1000)], 0.08).map((o) => o.route), ['mesh', 'oneclick']);
+  assert.deepEqual(rankLegs([near(19), mesh(20)], 0.08).map((o) => o.route), ['mesh', 'oneclick']);
+  assert.deepEqual(rankLegs([mesh(10), near(9)], 0.08).map((o) => o.route), ['oneclick', 'mesh']);
+  // Once ranked with the custodial routes, by what the taker ends with: the mesh's $12 arriving, less $12.72, is worth less than $1.
+  assert.deepEqual(rankLegs([mesh(12), near(1)], 0.08).map((o) => o.route), ['oneclick', 'mesh']);
+  // A cheap enough POL keeps the fee under what arrives.
+  assert.deepEqual(rankLegs([near(11), mesh(10)], 0.0001).map((o) => o.route), ['mesh', 'oneclick']);
+  // Without a POL price, the rule stands.
+  assert.deepEqual(rankLegs([near(9), mesh(10)], null).map((o) => o.route), ['mesh', 'oneclick']);
+});

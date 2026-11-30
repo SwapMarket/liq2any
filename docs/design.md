@@ -587,7 +587,9 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   (2026-11-28).
 - **Non-custodial first** (the user's decision, 2026-11-28): where a route without custody reaches a token, it is chosen and listed
   first, even when a custodial one would pay a little more, which is shown as the alternative; in the list too, targets a
-  non-custodial route reaches come first in each group.
+  non-custodial route reaches come first in each group. The exception (the user's decision, 2026-11-30): a route whose fee,
+  at NEAR Intents' POL price, is more than what arrives is ranked with the custodial ones by what the taker ends with, so a
+  cheaper custodial route goes first. Without a POL price the rule stands unchanged.
 - **EURC on Base, Avalanche and Ethereum, without custody** (P12): the taker's Polygon wallet swaps USDT0 for USDC on Uniswap v3's 0.01% pool, burns it with
   Circle's CCTP V2 to the same wallet on the EURC chain, with Circle's forwarding service minting it there, then swaps it for EURC:
   on Base on Aerodrome Slipstream when the wallet has ETH for gas, otherwise through a gasless CoW Protocol order, with a USDC permit
@@ -630,8 +632,8 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   no margin to Tron, whose price was fixed in every send seen, and 10% to Solana and TON, whose prices move; any excess goes to
   LayerZero's executor, not back. A Solana recipient without a USDT account gets its rent sent along; a token account is refused.
   Hop 2 failing is handled as in section 6.4. Figures and sources: assumptions section 10.6. To Tron this costs about 159 POL
-  ($12) whatever the amount, so NEAR Intents, shown beside it, is often cheaper; the non-custodial rule above still lists the mesh
-  first.
+  ($12) whatever the amount, so NEAR Intents, shown beside it, is often cheaper. Below about $12 sent the fee is more than arrives, and the mesh
+  then loses its place first ("Non-custodial first" above).
 - Tested by hand on mainnet by the user, with no automated tests for these legs (the user's decision, 2026-11-25).
 
 ## 7. What stays from liq2sol

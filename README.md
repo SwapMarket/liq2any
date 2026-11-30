@@ -10,7 +10,7 @@ From Polygon the taker's own wallet carries on, or brings funds in, by the route
 - **Circle's CCTP**: USDC on 21 chains, and EURC on Base, Avalanche and Ethereum;
 - **NEAR Intents**: anything it takes in or pays out. This route is custodial, and the page marks it in red.
 
-A route without custody is chosen first wherever one exists. The page also sends a bridge leg alone, with no Liquid step.
+A route without custody is chosen first wherever one exists, unless its fee is more than what arrives. The page also sends a bridge leg alone, with no Liquid step.
 
 **Status:** on mainnet since 2026-11-28, with at most 1000 USDT0 a swap. The bridge legs are tested by hand on mainnet. Nothing here
 has had an outside audit.
