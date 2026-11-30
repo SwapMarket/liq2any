@@ -1154,10 +1154,11 @@ function slot(el, key, build) {
 }
 
 // The sizes this maker takes now: from its minimum up to the most it can pay for, which can be below its limit per swap.
-function sizeRange(o, direction, tiers) {
+function sizeRange(o, direction, tiers, afford = null) {
   const pair = pairOf(o, direction);
-  const largest = largestFor({ maker: o.maker, tiers, min: BigInt(pair.min), max: capped(BigInt(pair.max)), available: available(o, direction) });
-  if (largest === null) return 'none now';
+  const most = largestFor({ maker: o.maker, tiers, min: BigInt(pair.min), max: capped(BigInt(pair.max)), available: available(o, direction) });
+  if (most === null) return 'none now';
+  const largest = afford !== null && afford < most ? afford : most;
   return `≥${size(sizeUp(pair.min))}\n≤${size(sizeDown(largest))}`;
 }
 
@@ -1166,7 +1167,10 @@ function bookCells(o, direction, send, fills) {
   // Only the prices this taker can reach: a tier that starts above what the connected wallet holds isn't one they can pay for. Only
   // a P→L swap's wallet is known; the Liquid side's isn't.
   const all = tiersOf(o, direction);
-  const afford = direction === 'P2L' && sourceOf() === R.HERE && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  const holds = direction === 'P2L' && sourceOf() === R.HERE && wallet && walletUsdt.address === wallet.address ? walletUsdt.units : null;
+  // Prices and size stop at what the wallet can afford, both alike, once it can afford the maker's least; below that, capping would
+  // only hide the offer, so the book shows it whole and the form's Max says what the wallet holds.
+  const afford = holds !== null && holds >= BigInt(pairOf(o, direction).min) ? holds : null;
   const tiers = afford === null ? all : all.filter((t, i) => i === 0 || all[i - 1].up_to < afford);
   const ladder = tiers.map((t) => `up to ${size(sizeDown(t.up_to))}: ${price(t.bps)}`).join('\n');
   const max = BigInt(pairOf(o, direction).max);
@@ -1184,7 +1188,7 @@ function bookCells(o, direction, send, fills) {
   return {
     rate: tiers.length > 1 ? tiers.map((t, i) => (i ? `>${size(sizeDown(tiers[i - 1].up_to))}` : `≤${size(sizeDown(t.up_to))}`) + `: ${price(t.bps)}`).join('\n') : price(tiers[0].bps),
     ladder,
-    size: sizeRange(o, direction, all),
+    size: sizeRange(o, direction, all, afford),
   };
 }
 
