@@ -35,12 +35,16 @@ liq2sol (`~/src/liq2sol`).
 - **Mainnet escrow (2026-11-28):** `0x6279706fC4aA57E79b6278fc6Fc06354B151125f`, deployed by the user from `65c8a78`, pinned in
   `shared/chain/src/polygon.rs` and the page. Bridge legs are tested by the user by hand on mainnet, with no automated tests (user's
   decision, 2026-11-25); exact approvals stay, not unlimited (user's decision, 2026-11-24).
-- **Routes (2026-11-30):** `docs/design.md` §6.7 and §8's status.
+- **Routes (2026-12-01):** `docs/design.md` §6.7 and §8's status.
   - Out of Polygon: USDT0 one hop, the Legacy Mesh in two hops to Tron, Solana and TON (with refund or retry of a failed hop 2),
     CCTP, EURC and NEAR Intents.
-  - Into Polygon: USDT0, CCTP and NEAR Intents.
+  - Into Polygon: USDT0, CCTP, NEAR Intents, and the Legacy Mesh in two hops from Tron and Solana (user's decision, 2026-12-01).
   - The claim key for L→P (P15), and legs with no Liquid step.
-  - Not built: inbound through the Legacy Mesh (NEAR Intents covers it); executing or retrying a stuck one-hop message.
+  - A route without custody loses its place first when its fee is more than what arrives (user's decision, 2026-11-30); a wallet
+    short of POL for a leg is told before the swap (user's decision, 2026-12-01).
+  - Not built: in from TON through the mesh (its contract refuses composed sends today, `docs/assumptions.md` §10.7); executing or
+    retrying a stuck one-hop message.
+- **Escrow verified (2026-12-01):** on Sourcify (by us) and Polygonscan (by the user).
 
 ## Environment
 
