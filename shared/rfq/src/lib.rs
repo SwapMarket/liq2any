@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod book;
 pub mod messages;
 #[cfg(feature = "native")]
 pub mod mock_relay;
