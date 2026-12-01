@@ -644,7 +644,8 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
 - **POL for a leg, checked before the swap** (the user's decision, 2026-12-01): the taker's wallet pays an onward leg's bridge fee
   in POL, and the maker's gas drop covers only the claim. So when the chosen route's fee and 0.2 POL of gas are more than the
   wallet holds, the form says how much it needs and doesn't start. Routes that take their cut from the amount need none.
-- **Tron, Solana and TON in, without custody, in two hops** (the user's decision, 2026-12-01; Tron and Solana built, TON next): the
+- **Tron, Solana and TON in, without custody, in two hops** (the user's decision, 2026-12-01; Tron and Solana built; TON not built: its mesh contract refuses composed sends today,
+  assumptions section 10.7): the
   taker's wallet on the source chain sends through the Legacy Mesh to USDT0's composer on Arbitrum, with hop 2 to its own Polygon
   wallet as the compose message, and the composer sends it on through USDT0's Arbitrum OFT. The compose message and hop 1's
   options are the same bytes from every chain, as in the real sends of this kind (assumptions section 10.7); each chain wraps them
@@ -688,7 +689,8 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 
 Status, 2026-11-30: 1–4 done; the mainnet escrow deployed by the user on 2026-11-28. Outbound: one hop to the USDT0 chains, two
 hops to Tron, Solana and TON, CCTP, EURC and NEAR Intents. Inbound: USDT0's bridge from its chains, CCTP and NEAR Intents.
-Inbound through the Legacy Mesh (2026-12-01): from Tron and Solana built; from TON being built (section 6.7).
+Inbound through the Legacy Mesh (2026-12-01): from Tron and Solana built. From TON not built: its mesh contract refuses every
+composed send today, in emulation (section 6.7); NEAR Intents brings TON in.
 
 ## 9. Decisions (accepted 2026-11-22)
 
