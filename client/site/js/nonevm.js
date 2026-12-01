@@ -264,7 +264,7 @@ export async function checkTronTx(tx, want) {
   if (d.owner !== want.owner) bad('sender');
   if (d.contract !== want.contract) bad('contract');
   if (d.data !== want.data.toLowerCase()) bad('call data');
-  if (d.callValue !== 0n) bad('TRX sent');
+  if (d.callValue !== BigInt(want.callValue ?? 0)) bad('TRX sent');
   if (d.feeLimit <= 0n || d.feeLimit > BigInt(want.maxFeeLimit)) bad('fee limit');
   if (d.permission !== 0) bad('permission');
   if (!(d.expiration > want.now && d.expiration <= want.now + 10 * 60_000)) bad('expiration');
@@ -281,10 +281,32 @@ export async function checkTronTx(tx, want) {
 // TRC-20 transfer(address,uint256) call data, hex without 0x.
 export const trc20Transfer = async (to, amount) => `a9059cbb${hex(await tronBody(to)).padStart(64, '0')}${BigInt(amount).toString(16).padStart(64, '0')}`;
 
+// TronGrid limits callers without a key (HTTP 429), so a refusal or an outage there is asked again of publicnode's node, which
+// sol2tron's page uses too.
+export const TRON_APIS = [TRON_API, 'https://tron-rpc.publicnode.com'];
 export async function tronApi(path, body, fetcher = fetch) {
-  const res = await fetcher(`${TRON_API}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  if (!res.ok) throw new Error(`TronGrid: HTTP ${res.status}`);
-  return res.json();
+  let last;
+  for (const base of TRON_APIS) {
+    try {
+      const res = await fetcher(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      if (res.ok) return res.json();
+      last = new Error(`${base === TRON_API ? 'TronGrid' : 'Tron node'}: HTTP ${res.status}`);
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last;
+}
+
+// A read-only call on Tron, as TronGrid runs it: the returned words as hex (no 0x) and the energy it used. Addresses are both
+// base58 (T…) or both hex with Tron's 41 prefix. Throws with Tron's own reason when the call would revert.
+export async function tronConstant(contract, data, owner, callValue = 0n, fetcher = fetch) {
+  const r = await tronApi('/wallet/triggerconstantcontract', { owner_address: owner, contract_address: contract, data: data.replace(/^0x/, ''), call_value: Number(callValue), visible: owner.startsWith('T') }, fetcher);
+  if (r?.result?.result !== true) {
+    const why = r?.result?.message ? new TextDecoder().decode(Uint8Array.from(r.result.message.match(/../g) ?? [], (x) => parseInt(x, 16))) : 'no reason given';
+    throw new Error(`Tron says the call would fail (${why || r?.result?.code}).`);
+  }
+  return { out: r.constant_result?.[0] ?? '', energy: BigInt(r.energy_used ?? 0) };
 }
 
 // Where a signed Solana transaction is sent: Pocket Network and publicnode, both of which take one from a page (checked 2026-11-29),

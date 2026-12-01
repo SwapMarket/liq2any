@@ -641,6 +641,23 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   Hop 2 failing is handled as in section 6.4. Figures and sources: assumptions section 10.6. To Tron this costs about 159 POL
   ($12) whatever the amount, so NEAR Intents, shown beside it, is often cheaper. Below about $12 sent the fee is more than arrives, and the mesh
   then loses its place first ("Non-custodial first" above).
+- **POL for a leg, checked before the swap** (the user's decision, 2026-12-01): the taker's wallet pays an onward leg's bridge fee
+  in POL, and the maker's gas drop covers only the claim. So when the chosen route's fee and 0.2 POL of gas are more than the
+  wallet holds, the form says how much it needs and doesn't start. Routes that take their cut from the amount need none.
+- **Tron, Solana and TON in, without custody, in two hops** (the user's decision, 2026-12-01; Tron built, Solana and TON next): the
+  taker's wallet on the source chain sends through the Legacy Mesh to USDT0's composer on Arbitrum, with hop 2 to its own Polygon
+  wallet as the compose message, and the composer sends it on through USDT0's Arbitrum OFT. The compose message and hop 1's
+  options are the same bytes from every chain, as in the real sends of this kind (assumptions section 10.7); each chain wraps them
+  in its own call.
+  - **Tron**: an exact approval of USDT for the mesh's OFT (cleared to zero first if USDT refuses to change it), then `send` with
+    the LayerZero fee in TRX, both built by TronGrid, checked field by field and signed through WalletConnect, as the NEAR
+    Intents deposit from Tron is. Before either, the page checks the wallet's USDT and its TRX against the fee and the energy both
+    burn. The fee limit is the node's energy estimate and a third more, at most 150 TRX (sol2tron). About 30 TRX with the energy,
+    whatever the amount.
+  - Hop 2's ETH is twice its quote, as every send seen carried. An amount above the mesh's `credits` toward Arbitrum is refused.
+  - Followed as a leg out is, by the source transaction on LayerZero Scan. A failed hop 2 waits in the composer; the card offers
+    to send it back to the sender on the source chain (`refund`) or hop 2 again (`retry`), from any wallet on Arbitrum.
+  - Ranked as a leg out is: first, unless its fee in dollars (TRX at NEAR Intents' price) is more than what arrives.
 - Tested by hand on mainnet by the user, with no automated tests for these legs (the user's decision, 2026-11-25).
 
 ## 7. What stays from liq2sol
@@ -667,8 +684,7 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 
 Status, 2026-11-30: 1–4 done; the mainnet escrow deployed by the user on 2026-11-28. Outbound: one hop to the USDT0 chains, two
 hops to Tron, Solana and TON, CCTP, EURC and NEAR Intents. Inbound: USDT0's bridge from its chains, CCTP and NEAR Intents.
-Inbound from Tron, Solana and TON through the Legacy Mesh, which needs sol2tron's send code on each chain, is not built: NEAR
-Intents brings those in.
+Inbound through the Legacy Mesh (2026-12-01): from Tron built; from Solana and TON being built (section 6.7).
 
 ## 9. Decisions (accepted 2026-11-22)
 

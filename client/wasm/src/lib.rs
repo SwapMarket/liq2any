@@ -1032,6 +1032,75 @@ fn hop1(dst_eid: u32, to: &str, amount: u128, options: &str, hop2_fee: u128) -> 
     Ok(send_param(ARBITRUM_EID, &address_word(&evm(COMPOSER)?), amount, amount, &hop1_options(hop2_fee), &compose))
 }
 
+// ---- Into Polygon through the Legacy Mesh: from Tron, Solana or TON to the composer, which sends on to Polygon through USDT0's
+// Arbitrum OFT (its `lzCompose` routes a message from the mesh adapter to `OFT_MESH`). The compose message and hop 1's options are
+// the same bytes on every source chain; each chain wraps them its own way. As in the sends seen on LayerZero Scan, 2026-12-01: hop 2
+// is `(30109, wallet, amount, min, 0x0003, "", "")`, where the composer then sets the amount to what arrived and the minimum to 0.
+
+/// Polygon's EID, where hop 2 lands.
+const POLYGON_EID: u32 = 30109;
+/// Hop 2's options in those sends: type 3 and nothing else (USDT0's enforced options apply).
+const HOP2_IN_OPTIONS: [u8; 2] = [0, 3];
+
+/// The compose message into Polygon: hop 2's `SendParam`, ABI-encoded as one tuple.
+fn compose_in(wallet: &str, amount: u128, min: u128) -> Res<Vec<u8>> {
+    let mut out = abi_word(32).to_vec();
+    out.extend(send_param(POLYGON_EID, &address_word(&evm(wallet)?), amount, min, &HOP2_IN_OPTIONS, &[]));
+    Ok(out)
+}
+
+/// Hop 1's `SendParam` from a mesh chain to the composer: `min` is what arrives on Arbitrum after the mesh's 0.03%.
+fn hop1_in(wallet: &str, amount: u128, min: u128, hop2_fee: u128) -> Res<Vec<u8>> {
+    Ok(send_param(ARBITRUM_EID, &address_word(&evm(COMPOSER)?), amount, min, &hop1_options(hop2_fee), &compose_in(wallet, amount, min)?))
+}
+
+/// The pieces a non-EVM chain wraps: `{"to": composer as 32 bytes, "options": hop 1's, "compose": the compose message}`, hex.
+/// `extra_receive` adds lzReceive gas to hop 1's options, as Tron's and TON's sends of this kind did; Solana's carried only the
+/// compose option (2026-12-01).
+#[wasm_bindgen]
+pub fn mesh_in_parts(wallet: &str, amount_units: &str, min_units: &str, hop2_fee_wei: &str, extra_receive: bool) -> Result<String, String> {
+    let (units, min, fee) = (amount(amount_units)?, amount(min_units)?, amount(hop2_fee_wei)?);
+    let mut options = hop1_options(fee);
+    if !extra_receive {
+        options.drain(2..2 + 3 + 17);
+    }
+    Ok(format!(
+        r#"{{"to":"{}","options":"{}","compose":"{}"}}"#,
+        data(&address_word(&evm(COMPOSER)?)),
+        data(&options),
+        data(&compose_in(wallet, units, min)?)
+    ))
+}
+
+/// On a mesh chain's EVM-like OFT (Tron's), `quoteSend(hop1, false)`: both hops' fee in that chain's coin, its first word.
+#[wasm_bindgen]
+pub fn build_mesh_in_quote_call(wallet: &str, amount_units: &str, min_units: &str, hop2_fee_wei: &str) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(QUOTE_SEND).to_vec();
+    out.extend_from_slice(&abi_word(2 * 32));
+    out.extend_from_slice(&abi_word(0));
+    out.extend(hop1_in(wallet, amount(amount_units)?, amount(min_units)?, amount(hop2_fee_wei)?)?);
+    Ok(data(&out))
+}
+
+/// There, `send(hop1, (nativeFee, 0), refund)`, sent with `nativeFee` as its value. `refund` is the sender's 20 bytes, as hex.
+#[wasm_bindgen]
+pub fn build_mesh_in_send_call(
+    wallet: &str,
+    amount_units: &str,
+    min_units: &str,
+    hop2_fee_wei: &str,
+    native_fee: &str,
+    refund: &str,
+) -> Result<String, String> {
+    let mut out = liq2any_chain::evm::selector(OFT_SEND).to_vec();
+    out.extend_from_slice(&abi_word(4 * 32));
+    out.extend_from_slice(&abi_word(amount(native_fee)?));
+    out.extend_from_slice(&abi_word(0));
+    out.extend_from_slice(&address_word(&evm(refund)?));
+    out.extend(hop1_in(wallet, amount(amount_units)?, amount(min_units)?, amount(hop2_fee_wei)?)?);
+    Ok(data(&out))
+}
+
 /// On Arbitrum's mesh adapter, `quoteSend(hop2, false)`: hop 2's fee in ETH wei, its first word. `options` is hop 2's own
 /// executor options ("0x" for none; for Solana, the rent of a new token account).
 #[wasm_bindgen]

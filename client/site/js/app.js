@@ -80,7 +80,7 @@ function coinPill(name) {
 }
 
 // ---- Onward legs, beyond Polygon (design section 6.7): mainnet only, since USDT0 and NEAR Intents exist only there ----
-const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, leg: null, pending: null, timer: null };
+const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, trxUsd: null, leg: null, pending: null, timer: null };
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
@@ -93,7 +93,7 @@ async function loadOneclick() {
   try {
     const list = await OC.tokens();
     const checked = R.checkOneclickList(list);
-    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null });
+    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null });
     if (checked.bad.length) log('warn', `NEAR Intents' list no longer matches for ${checked.bad.join(', ')}, so those aren't offered through it`);
   } catch (e) {
     log('warn', `NEAR Intents' list: ${e.message}`);
@@ -111,7 +111,7 @@ const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd });
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -391,6 +391,17 @@ async function startInbound() {
     render();
     return;
   }
+  if (best?.route === 'mesh-in') {
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'mesh-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
+      owner: wallet.address, to: ui.to.trim(), direct: !!form.direct, expected: best.out.toString(), fee: best.nativeFee.toString(), created_at: now(), state: 'start',
+      text: `Ready: send it from your wallet on ${src.name} to your Polygon wallet, through the Legacy Mesh and USDT0's bridge.`,
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+    return;
+  }
   if (best?.route === 'usdt0-in') {
     const rec = {
       id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'usdt0-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
@@ -489,6 +500,7 @@ async function continueInbound(rec) {
 function inboundCard(rec) {
   if (rec.route === 'cctp-in') return cctpInCard(rec);
   if (rec.route === 'usdt0-in') return usdt0InCard(rec);
+  if (rec.route === 'mesh-in') return meshInCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -926,6 +938,199 @@ function usdt0InCard(rec) {
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered) backToForm(); else { ui.inbound = null; render(); } } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
 }
 
+// ---- In without custody through the Legacy Mesh: the taker's wallet on Tron sends to USDT0's composer on Arbitrum, which sends
+// on to its Polygon wallet; then the atomic swap ----
+
+// The TRX a Tron call burns beyond the account's free energy and bandwidth, at the chain's prices, and what the account holds.
+async function tronResources(owner) {
+  const [account, resources, params] = await Promise.all([
+    NE.tronApi('/wallet/getaccount', { address: owner, visible: true }),
+    NE.tronApi('/wallet/getaccountresource', { address: owner, visible: true }),
+    NE.tronApi('/wallet/getchainparameters', {}),
+  ]);
+  const p = Object.fromEntries((params.chainParameter ?? []).map(({ key, value }) => [key, BigInt(value ?? 0)]));
+  const n = (k) => BigInt(resources?.[k] ?? 0);
+  const freeEnergy = n('EnergyLimit') > n('EnergyUsed') ? n('EnergyLimit') - n('EnergyUsed') : 0n;
+  const freeBandwidth = [n('NetLimit') - n('NetUsed'), n('freeNetLimit') - n('freeNetUsed')].reduce((a, b) => (b > a ? b : a), 0n);
+  const burn = (energy, bytes, free = true) => ((free && energy <= freeEnergy) ? 0n : (free ? energy - freeEnergy : energy) * p.getEnergyFee) + (free && bytes <= freeBandwidth ? 0n : bytes * p.getTransactionFee);
+  return { trx: BigInt(account?.balance ?? 0), energyFee: p.getEnergyFee, burn };
+}
+
+// Builds a Tron call, checks it field by field before the wallet sees it, has it signed, broadcasts it and waits for it to confirm.
+// Returns its id. As sol2tron's: the fee limit is the node's energy estimate and a third more, at most 150 TRX.
+async function tronSend({ owner, contract, data, callValue = 0n, energyFee, title, detail, say }) {
+  const est = await NE.tronConstant(contract, data, owner, callValue);
+  const feeLimit = [((est.energy * 13n) / 10n) * energyFee, 10_000_000n].reduce((a, b) => (b > a ? b : a));
+  if (feeLimit > 150_000_000n) throw new Error(`This would burn more than 150 TRX of energy on Tron. Nothing was sent.`);
+  const built = await NE.tronApi('/wallet/triggersmartcontract', { owner_address: owner, contract_address: contract, data: data.replace(/^0x/, ''), call_value: Number(callValue), fee_limit: Number(feeLimit), visible: true });
+  if (built?.result?.result !== true) throw new Error('The Tron node refused to build the transaction. Nothing was sent.');
+  const tx = built.transaction;
+  await NE.checkTronTx(tx, { owner, contract, data: data.replace(/^0x/, ''), callValue, maxFeeLimit: feeLimit, now: Date.now() });
+  say(`In ${wallet.name}, on Tron: ${detail}`);
+  const signed = await wallet.signTron(tx, { title, detail });
+  if (signed.txID !== tx.txID || signed.raw_data_hex !== tx.raw_data_hex) throw new Error('The wallet changed the transaction. Nothing was sent.');
+  say('Sending on Tron…');
+  const sent = await NE.tronApi('/wallet/broadcasttransaction', signed);
+  if (sent?.result !== true && !/DUP_TRANSACTION/.test(sent?.code ?? '')) throw new Error(`Tron refused the transaction: ${sent?.code ?? 'no reason given'}.`);
+  const expires = tx.raw_data.expiration;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const info = await NE.tronApi('/wallet/gettransactioninfobyid', { value: tx.txID }).catch(() => null);
+    if (info?.receipt) {
+      if (info.receipt.result && info.receipt.result !== 'SUCCESS') throw new Error(`It failed on Tron (${info.receipt.result}). The USDT didn't move; the energy it burned is spent.`);
+      return tx.txID;
+    }
+    if (Date.now() > expires + 90_000) throw new Error('It expired before Tron confirmed it, so nothing was spent. Try again.');
+  }
+}
+
+// Approve exactly the amount if the mesh may not take it yet, then send. The follower takes it on from there.
+async function runMeshIn(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  const owner = wallet.accounts?.tron;
+  if (!owner || !wallet.signTron) throw new Error('Connect a wallet that holds the USDT on Tron, through WalletConnect, with its Tron account shared.');
+  if (rec.hash) return;
+  const amount = BigInt(rec.amount);
+  const held = await NE.tronTokenBalance(R.TRON_USDT_B58, owner);
+  if (held < amount) throw new Error(`Your wallet on Tron holds ${show(held)} USDT, less than ${show(amount)}. Nothing was sent.`);
+  say('Checking the fees…');
+  const fresh = await R.quoteMeshIn(src, amount, rec.owner, legDeps());
+  if (fresh.nativeFee > BigInt(rec.fee) + BigInt(rec.fee) / 5n) throw new Error(`The fee rose to ${(Number(fresh.nativeFee) / 1e6).toFixed(2)} TRX. Start again to see it. Nothing was sent.`);
+  if (fresh.min < BigInt(rec.expected)) throw new Error(`Now ${show(fresh.min)} would arrive, less than ${show(BigInt(rec.expected))}. Start again to see it. Nothing was sent.`);
+  const spender = hexOfTron(R.TRON_MESH_OFT);
+  const allowance = BigInt(`0x${(await NE.tronConstant(R.TRON_USDT_B58, `0xdd62ed3e${hexOfTron(await NE.tronBody(owner))}${spender}`, owner)).out.slice(0, 64) || '0'}`);
+  const res = await tronResources(owner);
+  const approving = allowance < amount;
+  const need = fresh.nativeFee + (approving ? res.burn(R.TRON_ENERGY.approve, 350n) : 0n) + res.burn(R.TRON_ENERGY.send, 800n, !approving);
+  if (res.trx < need) throw new Error(`Your wallet on Tron has ${(Number(res.trx) / 1e6).toFixed(2)} TRX. Sending needs about ${(Number(need) / 1e6).toFixed(2)}: the LayerZero fee and the energy${approving ? ' of an approval and the send' : ''}. Nothing was sent.`);
+  const steps = approving ? 2 : 1;
+  if (approving) {
+    const approve = (v) => W.build_approve_call(`0x${spender.slice(24)}`, v.toString());
+    // Tether's USDT on Tron refuses to change an allowance that isn't zero, as on Ethereum: then it is set to zero first.
+    if (allowance > 0n && await NE.tronConstant(R.TRON_USDT_B58, approve(amount), owner).then(() => false, () => true)) {
+      await tronSend({ owner, contract: R.TRON_USDT_B58, data: approve(0n), energyFee: res.energyFee, say, title: 'Clear the approval on Tron', detail: `first, clear the ${show(allowance)} USDT left approved for the Legacy Mesh.` });
+    }
+    await tronSend({ owner, contract: R.TRON_USDT_B58, data: approve(amount), energyFee: res.energyFee, say, title: 'Approve on Tron', detail: `step 1 of 2, approve: it lets the Legacy Mesh take ${show(amount)} USDT. Nothing moves yet.` });
+  }
+  const data = W.build_mesh_in_send_call(rec.owner, amount.toString(), fresh.min.toString(), fresh.hop2Fee.toString(), fresh.nativeFee.toString(), `0x${hexOfTron(await NE.tronBody(owner)).slice(24)}`);
+  const txid = await tronSend({
+    owner, contract: R.TRON_MESH_OFT_B58, data, callValue: fresh.nativeFee, energyFee: res.energyFee, say, title: 'Legacy Mesh from Tron',
+    detail: `step ${steps} of ${steps}, send ${show(amount)} USDT to your Polygon wallet ${short(rec.owner)}, through the Legacy Mesh and USDT0's bridge, with ${(Number(fresh.nativeFee) / 1e6).toFixed(2)} TRX for both hops.`,
+  });
+  save({ hash: `0x${txid}`, from: owner, from_word: `0x${hexOfTron(await NE.tronBody(owner))}`, min: fresh.min.toString(), sent_at: now(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…' });
+}
+
+// 20 bytes as a 32-byte word's hex, no 0x; or a hex address with Tron's 41 prefix, likewise.
+function hexOfTron(x) {
+  const h = typeof x === 'string' ? x.replace(/^41/, '') : Array.from(x, (b) => b.toString(16).padStart(2, '0')).join('');
+  return h.padStart(64, '0');
+}
+
+const meshInFollowing = new Set();
+
+// Hop 1 on Scan by the Tron transaction, the composer, then hop 2 to Polygon; a stuck one is asked again every 20 seconds.
+function followMeshIn(id) {
+  if (meshInFollowing.has(id)) return;
+  meshInFollowing.add(id);
+  const step = async () => {
+    const rec = loadInbound()[id];
+    if (!rec.hash || ['delivered', 'refunded'].includes(rec.state)) {
+      meshInFollowing.delete(id);
+      return;
+    }
+    try {
+      const src = R.SOURCES.find((t) => t.id === rec.source);
+      const st = await R.meshInState(rec, src, legDeps());
+      const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.min ?? rec.expected))} USDT0 in your Polygon wallet.` : st.text;
+      if (st.state !== rec.state || text !== rec.text || (st.guid && st.guid !== rec.guid)) {
+        saveInbound({ ...rec, state: st.state, text, guid: st.guid ?? rec.guid ?? null, stuck: st.stuck ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.hop1 && !rec.hop1_at ? { hop1_at: now() } : {}), ...(st.state === 'delivered' ? { amount_out: rec.min ?? rec.expected, delivered_at: now() } : {}) });
+        if (ui.inbound === id) render();
+      }
+      if (['delivered', 'refunded'].includes(st.state)) {
+        meshInFollowing.delete(id);
+        return;
+      }
+    } catch (e) {
+      log('warn', `following the Legacy Mesh: ${e.message}`);
+    }
+    setTimeout(step, rec.state === 'stuck' ? 20000 : 10000);
+  };
+  step();
+}
+
+// A held way in: back to the sender on Tron, or hop 2 to Polygon again, from the connected wallet on Arbitrum.
+function meshInRescue(rec, src) {
+  const status = h('p', { class: 'status', id: 'mesh-rescue-status' });
+  const go = async (kind, button) => {
+    button.disabled = true;
+    try {
+      if (!wallet) throw new Error('Connect a wallet first. Any wallet with a little ETH on Arbitrum can do this.');
+      status.textContent = 'Checking what the composer holds…';
+      const call = await R.meshInRescueCall(kind, rec, src, legDeps());
+      const arb = readerFor(R.ARBITRUM);
+      const eth = await arb.balance(wallet.address);
+      if (eth <= call.extra) throw new Error(`Your wallet has ${(Number(eth) / 1e18).toFixed(6)} ETH on Arbitrum. It needs a little more than ${(Number(call.extra) / 1e18).toFixed(6)} for this and its gas.`);
+      await arb.simulate({ from: wallet.address, ...call });
+      status.textContent = `Waiting for ${wallet.name}, on Arbitrum…`;
+      const what = kind === 'refund' ? { title: `Return it to ${src.name}`, detail: `Asks USDT0's composer on Arbitrum to send the USDT back through the Legacy Mesh to ${rec.from} on ${src.name}.` }
+        : { title: 'Try hop 2 to Polygon again', detail: `Asks USDT0's composer on Arbitrum to send it on through USDT0's bridge to ${short(rec.owner)} on Polygon.` };
+      const hash = await wallet.send(call, what);
+      saveInbound({ ...loadInbound()[rec.id], [`${kind}_hash`]: hash, state: kind === 'refund' ? 'refunding' : 'verifying', text: kind === 'refund' ? `Going back to ${src.name}. Waiting for LayerZero to see it…` : 'Hop 2 sent again. Waiting for LayerZero to see it…' });
+      followMeshIn(rec.id);
+      status.textContent = '';
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  return h('div', { class: 'mesh-rescue' },
+    h('button', { class: 'btn', id: 'mesh-refund', onclick: (e) => go('refund', e.currentTarget) }, `Return it to my wallet on ${src.name}`),
+    rec.stuck?.retryable && h('button', { class: 'btn quiet', id: 'mesh-retry', onclick: (e) => go('retry', e.currentTarget) }, 'Try hop 2 to Polygon again'),
+    status);
+}
+
+function meshInCard(rec) {
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  if (rec.hash) followMeshIn(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const canSign = !!wallet?.signTron && !!wallet?.accounts?.tron;
+  const next = !rec.hash && `Send from your wallet on ${src.name} (needs about ${(Number(BigInt(rec.fee)) / 1e6 + 35).toFixed(0)} TRX for fees and energy)`;
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runMeshIn(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, `From ${R.label(src)}`),
+    checklist(rec.created_at, [
+      [`Send ${show(BigInt(rec.amount))} USDT on ${src.name} through the Legacy Mesh, after an approval if needed`, !!rec.hash, rec.sent_at],
+      ['Hop 1 reaches USDT0\'s composer on Arbitrum', !!rec.hop1_at || delivered, rec.hop1_at],
+      ['Hop 2 delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
+      !rec.direct && [`Swap to L-USDt, to ${short(rec.to)}`, false],
+    ].filter(Boolean)),
+    h('p', { class: 'note' }, trustIn('mesh-in', rec.direct)),
+    h('p', { class: delivered || rec.state === 'refunded' ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'stuck'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
+    rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
+    rec.state === 'stuck' && meshInRescue(rec, src),
+    next && [walletView(), !canSign && wallet && h('p', { class: 'note' }, `The connected wallet shares no Tron account. Connect one through WalletConnect that holds the USDT on Tron, such as Trust Wallet.`), h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered || rec.state === 'refunded') backToForm(); else { ui.inbound = null; render(); } } }, delivered || rec.state === 'refunded' ? 'Close' : 'Hide this. What was sent still arrives'));
+}
+
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
 function quoteLegSoon(t, amount, recipient) {
   // The wallet is part of it: NEAR Intents needs its address for a refund, so connecting one quotes again.
@@ -956,6 +1161,11 @@ const usd = (wei) => {
 };
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
+// What an estimate made for a stand-in address can't know of the taker's own, only where the route's quote reads the address.
+// NEAR Intents' moves whatever the address, so it says only that.
+const estimateNote = (o, t) => (o.route === 'eurc' ? `Until you enter your address. The route on ${o.dest} depends on whether that wallet holds ETH there.`
+  : o.route === 'mesh' && t.chain === 'sol' ? 'Until you enter your address. A wallet with no USDT account yet adds about 0.002 SOL of rent to the fee.'
+    : o.route === 'oneclick' ? 'Quote moves with the market.' : '');
 const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? (o.kept.units < 10000n ? `, keeps under 0.01 ${o.kept.token}` : `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}`) : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
 
 function fail(e) {
@@ -1129,6 +1339,8 @@ function refreshWalletUsdt() {
 }
 
 const pol = (wei) => `${(Number(wei) / 1e18).toFixed(4)} POL`;
+// What a leg's send needs in POL beyond the bridge's fee, for its own gas and an approval: checked before the swap and again at the send.
+const LEG_GAS_WEI = 200000000000000000n;
 
 // The connected wallet's USDT0 and POL, once read.
 function balancesText() {
@@ -1466,7 +1678,7 @@ async function walletConnect() {
 // These two stay the same elements across updates. New offers arrive every few seconds, and rebuilding an input could lose what
 // was being typed into it at that moment.
 const amountInput = h('input', {
-  class: 'amount', inputMode: 'decimal', placeholder: '0', id: 'amount',
+  class: 'amount', inputMode: 'decimal', placeholder: '0', id: 'amount', autocomplete: 'off',
   oninput: (e) => { ui.amount = e.target.value; updateForm(); },
 });
 // Empties the amount, and shows only when there's something to empty.
@@ -1480,7 +1692,7 @@ const clearAmount = h('button', {
   },
 }, '×');
 const toInput = h('input', {
-  class: 'input', id: 'to', placeholder: NETWORK.addressHint,
+  class: 'input', id: 'to', placeholder: NETWORK.addressHint, autocomplete: 'off', spellcheck: false,
   oninput: (e) => { ui.to = e.target.value; updateForm(); },
 });
 // Where a deposit returns on its own chain, if NEAR Intents doesn't fill it.
@@ -1566,6 +1778,22 @@ function routeMinOf(key, read) {
   }
   return routeMins.get(key);
 }
+// What one unit of a source arrives as on Polygon, from a quote of 1,000 of it, asked at most once a minute: for limits in that token
+// before an amount is typed. Near the sizes Max is about, since a route's fixed fees weigh less on more. { out, in } of that quote,
+// or undefined until it answers.
+const sourceRates = new Map();
+function sourceRateOf(src) {
+  const c = sourceRates.get(src.id);
+  if (!c || (!c.reading && Date.now() - c.at > 60_000)) {
+    const entry = { value: c?.value, at: Date.now(), reading: true };
+    sourceRates.set(src.id, entry);
+    const amount = 1_000_000_000n;
+    R.quoteInbound(src, amount.toString(), R.STAND_IN.evm, R.STAND_IN[src.format] ?? null, legDeps())
+      .then((q) => { const best = q.options.find((o) => !R.CUSTODIAL.has(o.route)) ?? q.options[0]; if (best) entry.value = { out: best.out, in: amount }; }, () => {})
+      .finally(() => { entry.reading = false; entry.at = Date.now(); if (form.el.isConnected) updateForm(); });
+  }
+  return sourceRates.get(src.id).value;
+}
 // Settings opens over whatever is showing, from the gear on the swap form or on a swap's card.
 const gear = () => h('button', { class: 'gear', type: 'button', title: 'Settings', 'aria-label': 'Settings', onclick: () => settingsDialog() }, '⚙');
 
@@ -1631,6 +1859,11 @@ function updateForm() {
   const leg = onwards && onward.leg?.key === legKey ? onward.leg : null;
   // The route chosen from the alternatives, or the first: one without custody, else the best payout.
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
+  // The step on from Polygon is sent by this wallet, which pays the bridge's fee in POL; the maker's POL covers only the claim. So a
+  // wallet short of it is told before the swap, not after (the user's decision, 2026-12-01). Routes that take their cut from the amount
+  // need none.
+  const legPolNeed = onwards && best?.feeWei > 0n ? best.feeWei + LEG_GAS_WEI : 0n;
+  const polShort = legPolNeed && wallet && walletUsdt.address === wallet.address && walletUsdt.wei !== null && walletUsdt.wei < legPolNeed ? legPolNeed : 0n;
   const legReady = !onwards || !!best;
   // No more than the wallet holds: on Polygon for an atomic swap, or on the other chain when the wallet itself sends from there. A
   // deposit address can be paid from anywhere, so NEAR Intents' route isn't held to it.
@@ -1665,15 +1898,17 @@ function updateForm() {
   ]);
   book.el.hidden = noLiquid;
   setPolygonToNote(!!polygonTo);
-  const ready = form.connects || (agreed && !overHeld && !gasShort && !polygonToProblem && filled && (!noLiquid || direct) && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
+  const ready = form.connects || (agreed && !overHeld && !gasShort && !polShort && !polygonToProblem && filled && (!noLiquid || direct) && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
   // From another EVM chain the one wallet sends there and receives on Polygon; from elsewhere it only receives on Polygon.
   const label = form.connects ? (inbound && src.format === 'evm' && src.chain !== 'pol' ? 'Connect an EVM wallet' : 'Connect a Polygon wallet')
     : noLiquid && !direct ? (ui.direction === 'L2P' ? 'Choose what you receive' : 'Choose what you send')
     : !hasAmount ? 'Enter an amount'
     : polygonToProblem ? polygonToProblem.replace(/\.$/, '')
-    : gasShort ? `Needs about ${nativeText(gasShort.need, chainOfSrc.symbol)} on ${chainOfSrc.name} for gas`
+    // What the wallet lacks of the token itself first: without it, its gas is beside the point.
     : overHeld ? (inbound ? `This wallet holds ${R.cents(heldUnits, 6)} ${src.token} on ${src.name}` : `This wallet holds ${R.cents(holdsPolygon, 6)} ${NETWORK.tokenName}`)
+    : gasShort ? `Needs about ${nativeText(gasShort.need, chainOfSrc.symbol)} on ${chainOfSrc.name} for gas`
+    : polShort ? `Needs about ${(Number(polShort) / 1e18).toFixed(2)} POL in this wallet for the step to ${t.name}`
     : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !direct && !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
         : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '')
@@ -1685,9 +1920,13 @@ function updateForm() {
   clearAmount.hidden = !ui.amount;
   amountInput.setAttribute('aria-label', `You send, in ${from}`);
   form.receive.setAttribute('aria-label', `You receive, in ${to}`);
-  // What arrives, rounded down to cents: after the onward leg when there is one.
-  const received = !filled ? '' : direct && !onwards ? R.cents(inBest.out, 6) : !onwards ? R.cents(plan.receive, 6) : best ? `${standIn ? '≈ ' : ''}${R.cents(best.out, best.decimals)}` : '…';
+  // What arrives, rounded down to cents: after the onward leg when there is one. While a route is being quoted, it says so; when
+  // none can quote, it stays empty and the button says why. A way in the wallet itself sends brings only what the wallet holds.
+  const estimating = hasAmount && ((inbound && !inQuote) || (onwards && filled && !leg));
+  const inArrives = inBest && overHeld ? (inBest.out * (heldUnits ?? 0n)) / srcAmount : inBest?.out;
+  const received = estimating ? 'Estimating…' : !filled ? '' : direct && !onwards ? R.cents(inArrives, 6) : !onwards ? R.cents(plan.receive, 6) : best ? `${standIn && estimateNote(best, t) ? '≈ ' : ''}${R.cents(best.out, best.decimals)}` : '';
   if (form.receive.value !== received) form.receive.value = received;
+  form.receive.classList.toggle('estimating', estimating);
   slot(form.fromCoin, `${currentPair().from}|${onward.ready}`, () => (onward.ready ? tokenButton('from') : coinPill(from)));
   refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : inbound ? R.addressHint(src) : '';
   slot(form.toCoin, `${currentPair().to}|${onward.ready}`, () => (onward.ready ? tokenButton('to') : coinPill(to)));
@@ -1718,7 +1957,8 @@ function updateForm() {
     leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
-    best && standIn && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your address. It can differ a little for yours.'))));
+    // Only where the address can change the quote: elsewhere a stand-in gives exactly what the taker's own would.
+    best && standIn && estimateNote(best, t) && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, estimateNote(best, t)))));
   const partial = filled && plan.unfilled > 0n;
   slot(form.unfilled, partial ? `${planned}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(planned - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
@@ -1735,7 +1975,28 @@ function updateForm() {
     const max = held ?? (NETWORK.name === 'mainnet' ? BigInt(W.mainnet_max_per_swap()) : null);
     form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true, cap: held == null } : null;
   }
-  form.links.hidden = !form.limits || (inbound && !direct);
+  // A way in, then the swap: the book's limits, which are in USDT0, in the token sent. USDT, USDT0 and USDC arrive at about one for
+  // one; EURC at the route's quoted rate, once there is a quote. The least the way in itself takes raises the Min; what the wallet
+  // holds there, once known, caps the Max.
+  if (inbound && !direct && (src.oneclick?.decimals ?? 6) === 6) {
+    const book = currentLimits(false);
+    // Before an amount is typed, EURC's rate comes from a quote of 1,000 EURC.
+    const rate = src.token !== 'EURC' ? null : inBest && srcAmount > 0n ? { out: inBest.out, in: srcAmount } : sourceRateOf(src);
+    const inSrc = (v) => (src.token !== 'EURC' ? v : rate ? (v * rate.in) / rate.out : null);
+    // A rate moves a little with the amount and the market, so a converted Max stays a tenth of a percent under it: what it fills in
+    // then arrives within the book rather than just over it.
+    const underMax = (v) => (src.token !== 'EURC' || v === null ? v : v - v / 1000n);
+    const routeMin = routeMinOf(`in|${src.id}`, () => R.inboundMin(src));
+    // Converted ones to whole cents: the Min up, the Max down.
+    const cent = 10000n;
+    const bookMin = book ? inSrc(book.min) : null;
+    const min = [bookMin === null ? null : ((bookMin + cent - 1n) / cent) * cent, routeMin].filter((v) => v !== null && v !== undefined).reduce((a, b) => (b > a ? b : a), null);
+    const bookMax = book && inSrc(book.max) !== null ? (underMax(inSrc(book.max)) / cent) * cent : null;
+    const capped = bookMax !== null && heldUnits !== undefined && heldUnits < bookMax;
+    const max = capped ? heldUnits : bookMax;
+    form.limits = min !== null || max !== null ? { min, max, inbound: true, capped } : null;
+  }
+  form.links.hidden = !form.limits;
   form.minLabel.hidden = form.sendMin.hidden = !form.limits?.min;
   form.maxLabel.hidden = form.sendMax.hidden = form.limits?.max === null || form.limits?.max === undefined;
   // The balance line: of the token sent from another chain, or of USDT0 sent from Polygon with no Liquid step.
@@ -1763,6 +2024,9 @@ function updateForm() {
   if (form.limits?.direct) {
     if (form.limits.min) setText(form.sendMin, limitText(form.limits.min), 'The least the routes without custody take');
     if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), form.limits.cap ? `The most one swap may move.${!wallet && (ui.direction === 'L2P' || src.format === 'evm') ? ' Connect a wallet to cap it at what you hold.' : ''}` : `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
+  } else if (form.limits?.inbound) {
+    if (form.limits.min !== null) setText(form.sendMin, limitText(form.limits.min), `The smallest order the makers shown below can fill, in ${src.token}, and no less than the route in takes`);
+    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), form.limits.capped ? `All the ${src.token} this wallet holds on ${src.name}. The makers shown below could fill more.` : `The largest order the makers shown below can fill, in ${src.token}.${wallet ? '' : ' Connect a wallet to cap it at what you hold.'}`);
   } else if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
     setText(form.sendMax, limitText(form.limits.max), form.limits.capped
@@ -2826,7 +3090,7 @@ async function sendOnward(order, t, recipient, amount, best, say) {
     const fresh = await R.quoteBridge(t, amount, recipient, { polygon, W });
     if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${pol(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
     // The send itself is about 515–566k gas (assumptions section 5.3): about 0.2 POL at 350 gwei.
-    if (pols < fresh.feeWei + 200000000000000000n) throw new Error(`This wallet needs ${pol(fresh.feeWei + 200000000000000000n)} for the bridge fee and gas. Nothing was sent.`);
+    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${pol(fresh.feeWei + LEG_GAS_WEI)} for the bridge fee and gas. Nothing was sent.`);
     const call = { from: wallet.address, to: R.POLYGON_OFT, data: W.build_oft_send_call(t.eid, recipient, amount.toString(), fresh.feeWei.toString(), wallet.address), value: `0x${fresh.feeWei.toString(16)}` };
     await polygon.simulate(call);
     say(`Waiting for ${wallet.name}…`);
@@ -2840,7 +3104,7 @@ async function sendOnward(order, t, recipient, amount, best, say) {
     if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${pol(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
     if (fresh.out < best.out) throw new Error(`Now ${R.cents(fresh.out, 6)} would arrive, less than the ${R.cents(best.out, 6)} quoted. Quote again to see it. Nothing was sent.`);
     // The send is 360–570k gas (assumptions section 5.3, and a fork run of a two-hop send): about 0.2 POL at 350 gwei.
-    if (pols < fresh.feeWei + 200000000000000000n) throw new Error(`This wallet needs ${pol(fresh.feeWei + 200000000000000000n)} for both hops' fees and gas. Nothing was sent.`);
+    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${pol(fresh.feeWei + LEG_GAS_WEI)} for both hops' fees and gas. Nothing was sent.`);
     const { to, options, hop2Fee } = fresh.mesh;
     const call = { from: wallet.address, to: R.POLYGON_OFT, data: W.build_two_hop_send_call(t.mesh, to, amount.toString(), options, hop2Fee, fresh.feeWei.toString(), wallet.address), value: `0x${fresh.feeWei.toString(16)}` };
     await polygon.simulate(call);

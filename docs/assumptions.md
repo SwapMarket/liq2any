@@ -579,6 +579,21 @@ What the page's two-hop route rests on, read again before building it (design se
 | Celo | Not offered: the page has no USDT target on Celo | |
 | A transfer end to end | **UNVERIFIED**: for the user to test by hand on mainnet (the user's decision, 2026-11-25) | |
 
+### 10.7 In from Tron, Solana and TON in two hops (2026-12-01)
+
+| Item | Finding | Source |
+|---|---|---|
+| The composer, the other way | `lzCompose` takes a message from either `ADAPTER_MESH` or `OFT_MESH` and sends it on through the other: a mesh message is sent on through USDT0's Arbitrum OFT, to whatever chain its compose message names. A failed one is refunded to the sender on the source chain (`composeFrom`) | The composer's source (section 10.6) |
+| Sends of this kind | From Tron: 329,901 USDT to Polygon, Tron transaction `65c5…6c6c`, delivered on Polygon 22 minutes after hop 1 arrived; others to X Layer (30274). From TON: 264.66 USDT to Polygon on 2026-11-28, delivered, though the compose on Arbitrum ran a day after hop 1. From Solana: several to X Layer, none to Polygon in the window read | Scan `/messages/oapp/30420/…`, `/30168/…`, `/30343/…`, payloads decoded; hop 2 by the compose transaction |
+| Hop 1's options | Tron and TON: lzReceive 300,000, compose 500,000. Solana: lzReceive 200,000, compose 500,000. The extra options are the same bytes the page sends from Polygon (100,000 and 500,000 over the enforced ones) | The same sends' `source.tx.options`, and the Tron call's own bytes |
+| Hop 2 | `(30109, wallet, amount, min, 0x0003, "", "")`; its fee carried as the compose value: 0.0000183 ETH in each send to Polygon, exactly twice today's quote of 0.0000091 on USDT0's Arbitrum OFT | Decoded compose messages; `quoteSend` on `0x14E4…8D92` |
+| The Tron call | `send` on the mesh's OFT `TFG4…zevLPt` with 5.10 TRX for 330,000 USDT; the page's encoder rebuilds it byte for byte from its values | TronGrid `gettransactionbyid`; the WASM crate's `tron_send_into_polygon_matches_a_real_one` |
+| Tron costs | That send burned 247,439 energy (24.7 TRX, a 68,976 penalty included) and 1.18 TRX of bandwidth. Quoted now for 1,000 USDT: 5.04 TRX of LayerZero fee; the mesh can take 2.2 million USDT toward Arbitrum (`credits(30110)`) | `gettransactioninfobyid`; `quoteSend` and `credits` on the Tron OFT |
+| Building on Tron | TronGrid builds the approval and the send (with its TRX) for any sender, and the page's field-by-field check accepts them and refuses a changed TRX value | A live run of the page's own code, nothing signed |
+| TronGrid | Refuses bursts of calls without a key (HTTP 429), so the page falls back to publicnode's node, which sol2tron's page uses | Seen in a live quote |
+| TON's payload | A jetton transfer to the mesh's OFT on TON (`0:1DDF…A35F`) with about 1.34 TON forwarded and a forward payload in LayerZero's TON class encoding (`OFTSend`, `OptionsV2`). USDT0 publishes no TON source | toncenter's trace of `0x18cc…a6d2`; npm and web searches |
+| End to end from the page | **UNVERIFIED**: for the user to test by hand on mainnet | |
+
 ## UNVERIFIED
 
 Updated after the verification pass of 2026-11-22. Settled since the first draft: the Safe owners' kind, permit signing with
@@ -605,3 +620,5 @@ Still open:
 12. That Base has no Tether-issued USDT (inferred from its absence in USDT0's list, not from Tether).
 13. That the Amoy faucets work for a fresh address.
 14. The two-hop route end to end, and a `refund` or `retry` of a failed hop 2, on mainnet (section 10.6).
+15. The ways in through the Legacy Mesh end to end, from the page, and a `refund` of a failed hop 2 back to the source chain
+    (section 10.7).

@@ -23,6 +23,32 @@ has had an outside audit.
   contract.
 - **Makers:** signed releases for Debian. `deploy/README.md` installs one.
 
+## Verify the Nostr copy
+
+The nsite is the same page, built reproducibly from a public commit, so anyone can check that what it serves is exactly that commit.
+
+1. **Whose it is.** The address's first 50 characters are the publishing key in base36. This prints SwapMarket's key in hex,
+   `35edf109…f0dfc01c8`, the key of `npub1xhklzztd83v34zsf9da2gvfrctj5wcsvsx09er9v26jy7r0uq8yq4vme7d`:
+
+   ```sh
+   python3 -c "print('%064x' % int('1cdzwdkc0uepk5ll8mhpcbyw3xh8gakldbfdq8fphhqnv503bc', 36))"
+   ```
+
+   A gateway serves only that key's signed manifest (a kind 35128 event mapping each file to its sha256), so the address alone
+   says whose site it is. It doesn't say the gateway serves it faithfully; step 2 does.
+2. **What it serves.** With Docker and a clone of this repository:
+
+   ```sh
+   scripts/check-page.sh https://1cdzwdkc0uepk5ll8mhpcbyw3xh8gakldbfdq8fphhqnv503bcliq2any.nwb.tf/
+   ```
+
+   It reads the commit from the page's footer, rebuilds that commit in the pinned container, and compares every file the nsite
+   serves with the rebuild, byte for byte. It ends with "the published page is exactly commit …" or names each file that differs.
+   The first run builds the toolchain image, about 20 minutes; later runs take about 5. Run it with no address to check GitHub
+   Pages the same way.
+
+More, including the gateways and Blossom servers: `client/reproducible/README.md`.
+
 | Document | Contents |
 |---|---|
 | [docs/prompt.md](docs/prompt.md) | Project brief |

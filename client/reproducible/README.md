@@ -1,9 +1,5 @@
 # Reproducible page build
 
-**Copied from liq2sol, and not yet in use here.** The scripts and workflows below (`scripts/build-page.sh`, `check-page.sh`,
-`publish-nsite.sh`, `.github/workflows/`) haven't been ported to liq2any. They come with its first release. Until then, the page runs
-on test networks only, served from the repository (`client/build.sh`, then any static server on `client/site`).
-
 The published page at https://swapmarket.github.io/liq2any/ is built here, in a container pinned to exact tools, so anyone can rebuild
 it from the commit it names and get the same bytes.
 
@@ -22,8 +18,7 @@ scripts/check-page.sh
 It reads the commit from the page's footer, rebuilds it with `scripts/build-page.sh`, and compares every file the site serves with the
 rebuild. The first run builds the toolchain image, which takes about 20 minutes. Later runs take about 5.
 
-`.github/workflows/check-live.yml` runs it every day against GitHub Pages and the nsite, and warns when the nsite names an
-older commit than GitHub Pages.
+For the nsite, give its address: `scripts/check-page.sh <nsite address>` (below). Nothing runs this on a schedule yet.
 
 ## Build one commit
 
