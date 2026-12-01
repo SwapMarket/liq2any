@@ -60,9 +60,10 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
 4. **Accept, irrevocably:** the page builds the whole transaction at the price shown, every input set not to signal RBF, blinds the
    outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the mid it used and the
    moment it saw it.
-5. **The maker** checks every output it can read against the terms, and the price against its own record of Bitfinex's mid at that
-   moment (`rules::check_trade_price`): within a small tolerance for the two feeds, and no older than 10 seconds. Within those
-   it must sign; it signs last, broadcasts, and hedges (section 4).
+5. **The maker settles at once** (the user's decision, 2026-12-01). It checks every output it can read against the terms, and the
+   price against its own record of Bitfinex's mid at the acceptance's moment (`rules::check_trade_price`): the moment no older
+   than 10 seconds, and the price within a small tolerance for the two feeds. If those hold, it has no choice left: it signs
+   last, broadcasts, and hedges as soon as its node accepts the broadcast, without waiting for a confirmation (section 4).
 6. **The cancel:** if the transaction isn't in the mempool within 15 seconds of the acceptance, the page spends the taker's input
    back to the taker. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.
 
@@ -112,7 +113,9 @@ standing offers.
 - **The reference:** the mid of Bitfinex's book for BTC/USDt, `tBTCUST` (the user's decision, 2026-12-01): halfway between the
   best bid and ask. The maker publishes a spread to it per side and keeps a record of the mid over time, against which it checks
   each acceptance.
-- **The hedge:** the maker trades on Bitfinex once it has broadcast the swap, not earlier: before that the taker may still cancel.
+- **The hedge:** immediately, as soon as the maker's node accepts its broadcast of the trade into the mempool: from then the taker's
+  cancel can't replace it, since neither signals RBF. Not earlier, since until then a cancel may have won; if the broadcast is
+  refused, there's nothing to hedge.
   Bitfinex deposits and withdraws L-BTC and L-USDt natively, which also serves rebalancing. Its API keys and orders are the
   maker's business; the maker's daemon gets a pricing component and a hedging hook, the hedging itself left to the operator.
 - **What the page shows:** the same book, read live, so the taker sees the quote against the market. Bitfinex's REST API refuses a
