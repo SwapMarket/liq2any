@@ -29,7 +29,7 @@ cryptography. So the price risk is taken off the cross-chain step instead.
    Liquid transaction whose outputs pay each side. It confirms whole or not at all: no lock, no window, no secret.
 2. **USDt against USDT0 across chains**, with the escrow's swap as built. Its option is on a pair at about 1:1, so worth nothing.
 
-Chained, through a key the page holds for the swap (as its swap keys are, and saved in the recovery file the same way):
+The first version is step 1 alone, L-BTC ↔ L-USDt (section 7). Later, chained, through a key the page holds for the swap (as its swap keys are, and saved in the recovery file the same way):
 
 - **USDT0 → L-BTC:** the atomic swap pays the L-USDt to the page's key; the page at once swaps it for L-BTC in one Liquid
   transaction, paying the L-BTC to the taker's own Liquid address.
@@ -146,4 +146,5 @@ standing offers.
 2. **The cancel window:** 15 seconds, or longer for slow phones (a longer window is a longer option for the maker).
 3. **The abandonment record:** shown in the book only, or also used to drop makers from the vetted list automatically.
 4. **A bond:** not now (recommended), or a Simplicity bond forfeited on abandonment.
-5. **Scope of the first version:** L-BTC ↔ L-USDt alone first, then chained with USDT0, or both together.
+5. **Scope of the first version:** decided (the user, 2026-12-01): **L-BTC ↔ L-USDt alone.** Chaining with USDT0 (section 2)
+   comes later.
