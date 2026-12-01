@@ -20,7 +20,13 @@ has had an outside audit.
 - **The same page on Nostr:** https://1cdzwdkc0uepk5ll8mhpcbyw3xh8gakldbfdq8fphhqnv503bcliq2any.nwb.tf/, an nsite signed by
   SwapMarket's key (`client/reproducible/README.md`).
 - **The mainnet escrow:** `0x6279706fC4aA57E79b6278fc6Fc06354B151125f` on Polygon. It is immutable, so a fix needs a new
-  contract.
+  contract. Its source is verified on [Sourcify](https://repo.sourcify.dev/137/0x6279706fC4aA57E79b6278fc6Fc06354B151125f),
+  creation and runtime code both matching, from commit `65c8a78` (`contracts/polygon/deployments/polygon.json`). It is built
+  without the compiler's metadata hash, so Sourcify calls it a match rather than an exact match. To check it yourself, with
+  Foundry: in `contracts/polygon`, `forge build`, then compare `out/Escrow.sol/Escrow.json`'s `bytecode.object`, followed by
+  `cast abi-encode "f(address,uint256,uint256)" 0xc2132D05D31c914a87C6611C10748AEb04B58e8F 806400 403200` without its `0x`, with
+  the input of the deployment transaction `0x9fb9464b…003b` (`cast tx <hash> input --rpc-url <a Polygon RPC>`). They are
+  identical.
 - **Makers:** signed releases for Debian. `deploy/README.md` installs one.
 
 ## Verify the Nostr copy
