@@ -368,6 +368,8 @@ impl Handler {
             | Body::MakerShare(_)
             | Body::EarlyRefundShare(_)
             | Body::Cancelled(_) => None,
+            // Trades on Liquid (docs/lbtc.md): not answered by this daemon yet, as a maker that doesn't trade wouldn't.
+            Body::TradeRequest(_) | Body::TradeQuote(_) | Body::TradeSigned(_) | Body::TradeDone(_) => None,
         }
     }
 

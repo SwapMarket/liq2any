@@ -329,6 +329,90 @@ pub struct Reject {
     pub reason: String,
 }
 
+// ---- Trades on Liquid: L-BTC against L-USDt in one transaction, signed by the taker first and the maker last (docs/lbtc.md) ----
+
+/// Which way the taker trades: `buy` gives L-USDt for L-BTC, `sell` gives L-BTC for L-USDt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TradeSide {
+    Buy,
+    Sell,
+}
+
+/// A maker's public trade offer: its own addressable event, which clients that don't trade ignore. Amounts are in base units of
+/// what the taker gives: L-USDt for `buy`, L-BTC for `sell`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeOffer {
+    pub v: u32,
+    pub network: String,
+    pub sides: Vec<TradeSideOffer>,
+    pub relays: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeSideOffer {
+    pub side: TradeSide,
+    pub min: Units,
+    pub max: Units,
+    pub available: Units,
+    /// What the maker adds to Bitfinex's average for the size, in basis points.
+    pub spread_bps: u32,
+}
+
+/// Taker to maker: a trade of `give`, in base units of what the taker gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeRequest {
+    pub side: TradeSide,
+    pub give: Units,
+}
+
+/// One of the maker's coins in a quote, with the secrets that open it, so the taker can build a balanced trade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeCoin {
+    pub txid: String,
+    pub vout: u32,
+    pub asset: String,
+    pub value: Units,
+    pub asset_bf: String,
+    pub value_bf: String,
+}
+
+/// Maker to taker: what it pays for the request, valid until `expiry` (seconds), with its coins and its confidential addresses.
+/// `reference` is Bitfinex's average for the size, in L-USDt base units per BTC, before the spread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeQuote {
+    pub give: Units,
+    pub get: Units,
+    pub fee: Units,
+    pub expiry: u64,
+    pub reference: Units,
+    pub coins: Vec<TradeCoin>,
+    pub pay_to: String,
+    pub change_to: String,
+}
+
+/// Taker to maker: the trade, built and signed by the taker over everything; the maker checks, signs last and broadcasts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeSigned {
+    /// The rumor id of the quote it fills.
+    pub quote_event: String,
+    pub tx: String,
+}
+
+/// Maker to taker: broadcast. A decline is an `RfqReject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeDone {
+    pub quote_event: String,
+    pub txid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "body", rename_all = "kebab-case")]
 pub enum Body {
@@ -348,6 +432,10 @@ pub enum Body {
     ReleaseAsk(ReleaseAsk),
     CancelAsk(CancelAsk),
     Cancelled(Cancelled),
+    TradeRequest(TradeRequest),
+    TradeQuote(TradeQuote),
+    TradeSigned(TradeSigned),
+    TradeDone(TradeDone),
 }
 
 /// Every private message. `id` is 32 random bytes in hex, set by the taker and repeated throughout a negotiation.

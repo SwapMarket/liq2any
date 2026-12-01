@@ -341,3 +341,62 @@ impl RateLimit {
         true
     }
 }
+
+// ---- Trades on Liquid (docs/lbtc.md) ----
+
+/// The longest a trade quote may be valid: seconds, since it is priced against a live book and filled at once.
+pub const MAX_TRADE_QUOTE_SECS: u64 = 30;
+/// The most a maker may name as the trade's fee, in sats. The maker pays it; this only bounds the shape the taker builds.
+pub const MAX_TRADE_FEE: u64 = 2_000;
+/// The most coins a maker may bring to one trade.
+pub const MAX_TRADE_COINS: usize = 8;
+
+fn plausible_address(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The taker's check of a quote against its request, before building anything. That the coins' secrets open the coins on chain,
+/// and that the addresses are confidential and of this network, are checked where those are read (`trade::secrets_open`,
+/// address parsing); what the quote pays against the market, by the page against Bitfinex's book.
+pub fn check_trade_quote(request: &TradeRequest, quote: &TradeQuote, now: u64) -> Result<(), Refused> {
+    if now > quote.expiry {
+        return Err(Refused::QuoteExpired);
+    }
+    if quote.expiry > now + MAX_TRADE_QUOTE_SECS {
+        return Err(Refused::Malformed("a trade quote valid too long"));
+    }
+    if quote.give != request.give || quote.get.0 == 0 || quote.reference.0 == 0 {
+        return Err(Refused::BadAmounts);
+    }
+    if quote.fee.0 == 0 || quote.fee.0 > MAX_TRADE_FEE {
+        return Err(Refused::Malformed("the trade's fee"));
+    }
+    if quote.coins.is_empty() || quote.coins.len() > MAX_TRADE_COINS {
+        return Err(Refused::Malformed("the maker's coins"));
+    }
+    for c in &quote.coins {
+        if hex32(&c.txid).is_none() || hex32(&c.asset).is_none() || hex32(&c.asset_bf).is_none() || hex32(&c.value_bf).is_none() || c.value.0 == 0 {
+            return Err(Refused::Malformed("a maker's coin"));
+        }
+    }
+    let mut outpoints: Vec<(&str, u32)> = quote.coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
+    outpoints.sort();
+    outpoints.dedup();
+    if outpoints.len() != quote.coins.len() {
+        return Err(Refused::Malformed("a maker's coin named twice"));
+    }
+    if !plausible_address(&quote.pay_to) || !plausible_address(&quote.change_to) {
+        return Err(Refused::Malformed("a maker's address"));
+    }
+    Ok(())
+}
+
+/// A trade offer's sides: each at most once, with sensible limits.
+pub fn trade_sides_ok(sides: &[TradeSideOffer]) -> bool {
+    let mut seen = vec![];
+    sides.iter().all(|s| {
+        let fresh = !seen.contains(&s.side);
+        seen.push(s.side);
+        fresh && s.min.0 > 0 && s.min <= s.max && s.spread_bps <= 1_000
+    })
+}

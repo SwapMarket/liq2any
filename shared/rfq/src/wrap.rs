@@ -185,3 +185,32 @@ pub fn read_offer(event: &Event, network: &str, now: u64) -> Option<Offer> {
     let usable = crate::rules::pairs_ok(&offer.pairs);
     (offer.v == VERSION && offer.network == network && usable).then_some(offer)
 }
+
+/// A maker's trade offer, addressable apart from its swap offer, so clients that don't trade never see a body they can't read.
+pub fn trade_offer_event(maker: &Keys, offer: &TradeOffer, now: u64, ttl_secs: u64) -> Result<Event, WrapError> {
+    let content = serde_json::to_string(offer).map_err(|_| WrapError::Malformed)?;
+    EventBuilder::new(Kind::from(OFFER_KIND), content)
+        .tags([
+            Tag::identifier(format!("liq2any-trade-v{VERSION}-{}", offer.network)),
+            Tag::expiration(Timestamp::from(now + ttl_secs)),
+            Tag::hashtag(TOPIC),
+        ])
+        .custom_created_at(Timestamp::from(now))
+        .finalize(maker)
+        .map_err(|_| WrapError::BadEvent)
+}
+
+/// Read a trade offer. Anything else, a swap offer included, is treated as absent, as is one past its expiry.
+pub fn read_trade_offer(event: &Event, network: &str, now: u64) -> Option<TradeOffer> {
+    if event.kind != Kind::from(OFFER_KIND) || event.verify().is_err() || event.as_json().len() > MAX_EVENT_BYTES {
+        return None;
+    }
+    if event.tags.identifier() != Some(format!("liq2any-trade-v{VERSION}-{network}")) {
+        return None;
+    }
+    if event.tags.expiration().map(|t| t.as_secs())? < now {
+        return None;
+    }
+    let offer: TradeOffer = serde_json::from_str(&event.content).ok()?;
+    (offer.v == VERSION && offer.network == network && crate::rules::trade_sides_ok(&offer.sides)).then_some(offer)
+}
