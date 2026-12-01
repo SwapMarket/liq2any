@@ -344,8 +344,9 @@ impl RateLimit {
 
 // ---- Trades on Liquid (docs/lbtc.md) ----
 
-/// How long a maker's coins for a trade stay offered: long enough to watch the price and decide, not to tie them up.
-pub const MAX_TRADE_READY_SECS: u64 = 300;
+/// How long a maker's firm offer of its coins for a trade lasts, and so how long they are reserved: a minute at most (the user's
+/// decision, 2026-12-01). Long enough to watch the live price and accept, not to tie coins up.
+pub const MAX_TRADE_READY_SECS: u64 = 60;
 /// The oldest acceptance a maker honours, in milliseconds: Nostr delays messages by seconds, and the taker's cancel follows 15
 /// seconds after it signs.
 pub const MAX_TRADE_ACCEPT_AGE_MS: u64 = 10_000;

@@ -27,7 +27,7 @@ fn prepare() -> TradePrepare {
 }
 
 fn ready() -> TradeReady {
-    TradeReady { give: Units(GIVE), fee: Units(112), valid_until: NOW + 120, coins: vec![coin(3)], pay_to: "tlq1qqmakerpay".into(), change_to: "tlq1qqmakerchange".into() }
+    TradeReady { give: Units(GIVE), fee: Units(112), valid_until: NOW + 60, coins: vec![coin(3)], pay_to: "tlq1qqmakerpay".into(), change_to: "tlq1qqmakerchange".into() }
 }
 
 fn signed(get: u64, mid: u64, at: u64) -> TradeSigned {

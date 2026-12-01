@@ -53,7 +53,8 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
 1. **The offer** carries, per side, the maker's spread to Bitfinex's BTC/USDt mid: its ask for a taker buying L-BTC, its bid for a
    taker selling. No price is sent in any message.
 2. **Prepare** (no price, so its delay doesn't matter): the taker asks for a trade of an amount; the maker answers with its coins
-   (and their secrets), its confidential addresses and the fee it pays, offered for a few minutes.
+   (and their secrets), its confidential addresses and the fee it pays: a firm offer good for one minute at most, and its coins reserved for that
+   minute only (the user's decision, 2026-12-01).
 3. **Live price:** the page reads Bitfinex's book over its WebSocket and shows what the trade pays now, the mid plus or minus the
    spread, to the unit, updating until the taker accepts. The formula is shared code (`rules::trade_get`), so the page and the
    maker agree exactly.
