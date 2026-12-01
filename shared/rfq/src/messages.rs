@@ -15,7 +15,7 @@ pub const TOPIC: &str = "liq2any";
 pub const MAX_EVENT_BYTES: usize = 32 * 1024;
 
 /// A base-unit amount, as a decimal string so it survives JSON parsers that lose precision on large numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Units(pub u64);
 
 impl Serialize for Units {
@@ -398,12 +398,24 @@ pub struct TradeReady {
 /// Taker to maker: the trade, built and signed by the taker over everything, which is its irrevocable acceptance. `mid` is
 /// Bitfinex's mid it priced at, in L-USDt base units per BTC, seen at `at` (milliseconds); `get` what that pays it at the offer's
 /// spread. The maker checks the price against its own record of the mid at `at`, signs last and broadcasts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Not the transaction itself: its range proofs, gift-wrapped, are far over a Nostr message's size. The taker built it from
+/// `seed` alone (`trade::build_from`), so the maker, with the taker's coins and address, builds the same bytes, adds the
+/// taker's signatures, and checks the result is `txid`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradeSigned {
     /// The rumor id of the `TradeReady` it uses.
     pub ready_event: String,
-    pub tx: String,
+    /// 32 bytes, hex: every blinding factor, nonce and proof of the transaction comes from it.
+    pub seed: String,
+    /// The taker's coins, in the order they are spent, with the secrets that open them.
+    pub coins: Vec<TradeCoin>,
+    /// The taker's confidential address: what it gets and its change go there.
+    pub to: String,
+    /// One signature per coin of the taker, in order, hex.
+    pub signatures: Vec<String>,
+    pub txid: String,
     pub get: Units,
     pub mid: Units,
     pub at: u64,

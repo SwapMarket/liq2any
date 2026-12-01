@@ -1671,11 +1671,121 @@ async function look() {
   await phone.context().close();
 }
 
+// ---- Trades, L-BTC against L-USDt (docs/lbtc.md), against the suite's trading maker and Bitfinex's live book ----
+
+const tradeOf = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), `liq2any.trade.${env.NETWORK_NAME}`);
+// What the node's wallet holds at this address, by asset, in base units, mempool included.
+async function heldAt(address) {
+  const coins = JSON.parse(await walletCli('listunspent', '0', '9999999', JSON.stringify([address])));
+  const sum = (asset) => coins.filter((c) => c.asset === asset).reduce((s, c) => s + BigInt(Math.round(c.amount * 1e8)), 0n);
+  return { usdt: sum(env.USDT), lbtc: sum(env.LBTC) };
+}
+const mineOne = async () => walletCli('generatetoaddress', '1', await walletCli('getnewaddress'));
+
+// Up to the coins at the one-time address, confirmed: the page offers a maker's firm offer next.
+async function tradeFunded(side, typed) {
+  const page = await newPage();
+  await page.locator('.tab[data-tab="lbtc"]').click();
+  await page.locator('#trade-book', { hasText: 'Bitfinex BTC/USDt mid' }).waitFor({ timeout: 30000 });
+  const to = await walletCli('getnewaddress');
+  await page.locator('#trade-side').selectOption(side);
+  await page.locator('#trade-amount').fill(typed);
+  await page.locator('#trade-to').fill(to);
+  // The maker's offer arrives once its signer's own view of the book is live.
+  await page.locator('#trade-quote', { hasText: 'Now about' }).waitFor({ timeout: 60000 });
+  await page.screenshot({ path: path.join(shots, `trade-${side}-form.png`) });
+  await page.locator('#trade-start').click();
+  const address = await page.locator('#trade-address').innerText({ timeout: 10000 });
+  const t = await tradeOf(page);
+  if (side === 'buy') {
+    await pay(address, Number(t.give), env.USDT);
+    await pay(address, 100, 'bitcoin');
+  } else {
+    await pay(address, Number(t.give), 'bitcoin');
+  }
+  await mineOne();
+  await page.locator('#trade-prepare:not(:disabled)').waitFor({ timeout: 30000 });
+  step(`${side}: the one-time address got the coins`);
+  return { page, to, give: BigInt(t.give) };
+}
+
+async function tradeOffered(page, side) {
+  await page.locator('#trade-prepare').click();
+  await page.locator('#trade-accept:not(:disabled)').waitFor({ timeout: 30000 });
+  await page.screenshot({ path: path.join(shots, `trade-${side}-offer.png`) });
+  step(`${side}: the maker's firm offer arrived, priced live`);
+}
+
+async function trades() {
+  for (const [side, typed] of [['buy', '20'], ['sell', '0.0003']]) {
+    const { page, to, give } = await tradeFunded(side, typed);
+    await tradeOffered(page, side);
+    await page.locator('#trade-accept').click();
+    await page.locator('#trade-done').waitFor({ timeout: 30000 });
+    await page.screenshot({ path: path.join(shots, `trade-${side}-done.png`) });
+    const t = await tradeOf(page);
+    // Exactly what was signed, at the taker's own address; with a buy, the cancel's 100 sats come back as change.
+    const held = await heldAt(to);
+    const want = side === 'buy' ? { usdt: 0n, lbtc: BigInt(t.signed.get) + 100n } : { usdt: BigInt(t.signed.get), lbtc: 0n };
+    if (held.usdt !== want.usdt || held.lbtc !== want.lbtc) throw new Error(`${side}: the taker holds ${held.usdt} L-USDt and ${held.lbtc} sats, not ${want.usdt} and ${want.lbtc}`);
+    step(`${side}: done, and the taker's address holds exactly what it signed for`);
+    console.log(`TRADE ${side} ${give} ${t.signed.get} ${t.signed.txid}`);
+    await checkNoErrors(page);
+    await page.context().close();
+  }
+
+  // Coins sent, no offer asked for: all of them back, less the fee.
+  {
+    const { page, to, give } = await tradeFunded('sell', '0.0002');
+    await page.locator('#trade-return').click();
+    await page.locator('#trade-cancelled').waitFor({ timeout: 30000 });
+    const held = await heldAt(to);
+    if (held.lbtc >= give || held.lbtc < give - 200n) throw new Error(`returned ${held.lbtc} of ${give} sats`);
+    step(`returned before any offer: ${held.lbtc} of ${give} sats back, a fee of ${give - held.lbtc}`);
+    await checkNoErrors(page);
+    await page.context().close();
+  }
+
+  // The maker stops answering once it has made its offer: the page signs, waits 15 seconds, and cancels.
+  {
+    const { page, to, give } = await tradeFunded('buy', '10');
+    await tradeOffered(page, 'abandoned');
+    const pid = Number(env.TRADE_DAEMON_PID);
+    process.kill(pid, 'SIGSTOP');
+    let t;
+    try {
+      await page.locator('#trade-accept').click();
+      await page.locator('#trade-cancelled', { hasText: 'skipped from now on' }).waitFor({ timeout: 40000 });
+      t = await tradeOf(page);
+      await page.screenshot({ path: path.join(shots, 'trade-abandoned.png') });
+    } finally {
+      process.kill(pid, 'SIGCONT');
+    }
+    const held = await heldAt(to);
+    if (held.usdt !== give || held.lbtc >= 100n) throw new Error(`after the cancel the taker holds ${held.usdt} L-USDt and ${held.lbtc} sats`);
+    step(`abandoned: the page cancelled after 15 seconds, and ${held.usdt} L-USDt came back`);
+    // Woken, the maker gets the signed trade late: its signer refuses it, and the cancel holds the coins anyway.
+    await new Promise((r) => setTimeout(r, 8000));
+    await mineOne();
+    if (await cli('getrawtransaction', t.signed.txid).then(() => true, () => false)) throw new Error('the abandoned trade went out after the cancel');
+    console.log(`ABANDONED ${t.signed.txid}`);
+    // The maker that abandoned it is skipped: with no other, nobody offers.
+    await page.getByRole('button', { name: 'New trade' }).click();
+    await page.locator('#trade-side').selectOption('buy');
+    await page.locator('#trade-amount').fill('10');
+    await page.locator('#trade-quote', { hasText: 'No maker offers' }).waitFor({ timeout: 5000 });
+    step('a maker that abandoned a trade is skipped from then on, and its trade never went out');
+    await checkNoErrors(page);
+    await page.context().close();
+  }
+}
+
 let code = 0;
 try {
-  for (const name of ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,walletless,late,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')]) {
+  const names = env.TRADE_DAEMON_PID ? ['trades'] : ['vetting', ...(env.BROWSER_SCENARIOS ?? 'look,cancelling,faucet,l2p,walletless,late,p2l,split,rescue,early,release,wrong,wrongEarly').split(',')];
+  for (const name of names) {
     console.log(`  == browser: ${name}`);
-    await { vetting, look, cancelling, faucet, l2p, walletless, late, p2l, rescue, split, early, release, wrong, wrongEarly }[name]();
+    await { vetting, look, cancelling, faucet, l2p, walletless, late, p2l, rescue, split, early, release, wrong, wrongEarly, trades }[name]();
   }
   console.log('BROWSER OK');
 } catch (e) {

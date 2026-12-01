@@ -141,7 +141,7 @@ async function accept(t) {
   const parents = await Promise.all(t.ready.coins.map((c) => es.txHex(c.txid)));
   const built = JSON.parse(ctx.W.build_trade(JSON.stringify({
     secret: t.key.secret, blinding: t.key.blinding, coins: coins.map((c) => ({ tx: c.hex, vout: c.vout })),
-    maker_coins: t.ready.coins, maker_parents: parents, maker_pay_to: t.ready.pay_to, to: t.to,
+    maker_coins: t.ready.coins, maker_parents: parents, maker_pay_to: t.ready.pay_to, maker_change_to: t.ready.change_to, to: t.to,
     side: t.side, give: t.give, get: price.get.toString(), fee: t.ready.fee, genesis: ctx.NETWORK.genesis,
   })));
   // Kept before it is sent: from here the page must be able to follow or cancel it, reloaded or not.
@@ -149,7 +149,11 @@ async function accept(t) {
   save({ ...t, state: 'signed', signed, coins: coins.map((c) => ({ tx: c.hex, vout: c.vout })) });
   const n = { id: t.n.id, nostr: t.n.nostr, maker: t.maker, onMessage: () => {} };
   ctx.negotiations.set(t.n.nostr.public, n);
-  ctx.sendTo(n, 'trade-signed', { ready_event: t.readyRumor, tx: built.tx, get: signed.get, mid: signed.mid, at: signed.at });
+  // Not the transaction, whose proofs are too big for a message: what the maker builds the same one from.
+  ctx.sendTo(n, 'trade-signed', {
+    ready_event: t.readyRumor, seed: built.seed, coins: built.coins, to: t.to, signatures: built.signatures, txid: built.txid,
+    get: signed.get, mid: signed.mid, at: signed.at,
+  });
 }
 
 // After signing: in the mempool or confirmed is done; not there 15 seconds after sending, cancelled.
@@ -228,7 +232,8 @@ function newForm(run, status) {
     start(side.value, give, to.value.trim());
     form = null;
   }) }, 'Start: get a one-time address');
-  const card = h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, 'L-BTC ↔ L-USDt'),
+  // data-live: placed whole, never morphed into what was on screen, which would take its fields out of it.
+  const card = h('div', { class: 'card trade', id: 'trade', 'data-live': '' }, h('h2', {}, 'L-BTC ↔ L-USDt'),
     h('p', { class: 'sub' }, 'One Liquid transaction, trustless: you sign first, the maker last, and it confirms whole or not at all. If the maker doesn\'t complete it within 15 seconds, the page cancels and your coins come back.'),
     book, side, amount, to, quote, go, status);
   return { card, book, update };

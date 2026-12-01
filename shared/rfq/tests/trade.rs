@@ -31,7 +31,43 @@ fn ready() -> TradeReady {
 }
 
 fn signed(get: u64, mid: u64, at: u64) -> TradeSigned {
-    TradeSigned { ready_event: hex(&[9; 32]), tx: "02ab".into(), get: Units(get), mid: Units(mid), at }
+    TradeSigned {
+        ready_event: hex(&[9; 32]),
+        seed: hex(&[5; 32]),
+        coins: vec![coin(4), coin(6)],
+        to: "el1qqtakerownaddress".into(),
+        signatures: vec![hex(&[0x51; 64]), hex(&[0x52; 64])],
+        txid: hex(&[8; 32]),
+        get: Units(get),
+        mid: Units(mid),
+        at,
+    }
+}
+
+#[test]
+fn a_signed_trade_is_checked_for_shape_and_fits_a_message_at_its_largest() {
+    assert_eq!(check_trade_signed(&signed(1, MID, NOW_MS)), Ok(()));
+    let bad = |f: fn(&mut TradeSigned)| {
+        let mut s = signed(1, MID, NOW_MS);
+        f(&mut s);
+        check_trade_signed(&s).is_err()
+    };
+    assert!(bad(|s| s.seed = "05".into()), "a short seed");
+    assert!(bad(|s| s.txid = String::new()), "no txid");
+    assert!(bad(|s| s.coins.clear()), "no coins");
+    assert!(bad(|s| s.coins = (0..=MAX_TRADE_COINS as u8).map(coin).collect()), "too many coins");
+    assert!(bad(|s| s.coins[1] = s.coins[0].clone()), "a coin named twice");
+    assert!(bad(|s| { s.signatures.pop(); }), "a signature short");
+    assert!(bad(|s| s.signatures[0] = hex(&[1; 63])), "a signature of the wrong size");
+    assert!(bad(|s| s.to = "el1 spaces".into()), "an address that can't be one");
+    // The largest a taker may send, gift-wrapped, is well within a message: the transaction itself was not (docs/lbtc.md).
+    let mut big = signed(u64::MAX, u64::MAX, NOW_MS);
+    big.coins = (0..MAX_TRADE_COINS as u8).map(coin).collect();
+    big.signatures = vec![hex(&[0x51; 65]); MAX_TRADE_COINS];
+    big.to = "x".repeat(120);
+    let (event, _) = wrap(&Keys::generate(), &Keys::generate().public_key(), &envelope(Body::TradeSigned(big)), NOW).unwrap();
+    let size = event.as_json().len();
+    assert!(size < MAX_EVENT_BYTES / 2, "{size} bytes");
 }
 
 #[test]

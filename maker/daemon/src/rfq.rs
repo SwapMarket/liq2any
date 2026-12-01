@@ -179,8 +179,17 @@ pub struct Handler {
     ids: polygon::Ids,
     /// Polygon's (base, priority) fee, and when it was read, for `gas_drop_auto`.
     fees: Option<((u128, u128), u64)>,
-    /// Firm trade offers sent, by the rumor id of the `TradeReady`: who asked, which way, how much, and the signer's id.
-    trades: HashMap<String, (PublicKey, TradeSide, u64, String)>,
+    /// Firm trade offers sent, by the rumor id of the `TradeReady`.
+    trades: HashMap<String, HeldTrade>,
+}
+
+/// A firm trade offer we sent: who asked, which way, the signer's id for it, and the offer, which the trade is rebuilt from.
+#[derive(Clone)]
+struct HeldTrade {
+    asker: PublicKey,
+    side: TradeSide,
+    signer_id: String,
+    ready: TradeReady,
 }
 
 /// How long a fee reading serves quotes: about 15 Polygon blocks.
@@ -208,8 +217,11 @@ pub fn load_keys(path: &std::path::Path) -> Result<Keys, String> {
 
 impl Handler {
     pub fn new(cfg: RfqConfig, maker: &crate::Config) -> Result<Self, String> {
-        if let Some(problem) = pairs_problem(&cfg.pairs, &maker.engine) {
-            return Err(format!("refusing to start: {problem}"));
+        // A maker may trade L-BTC alone, with no swap pairs; otherwise the pairs must be sound.
+        if !(cfg.pairs.is_empty() && cfg.trade.is_some()) {
+            if let Some(problem) = pairs_problem(&cfg.pairs, &maker.engine) {
+                return Err(format!("refusing to start: {problem}"));
+            }
         }
         let keys = load_keys(&cfg.nostr_key)?;
         let store = Store::open(&maker.db).map_err(|e| e.to_string())?;
@@ -440,22 +452,32 @@ impl Handler {
             }
         };
         let (signer_id, coins, pay_to, fee, valid_until) = ready;
-        let body = Body::TradeReady(TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to: pay_to.clone(), pay_to });
-        let (event, rumor) = self.reply(sender, id, body, now).ok()?;
-        self.trades.insert(rumor, (*sender, p.side, p.give.0, signer_id));
+        let ready = TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to: pay_to.clone(), pay_to };
+        let (event, rumor) = self.reply(sender, id, Body::TradeReady(ready.clone()), now).ok()?;
+        self.trades.retain(|_, h| h.ready.valid_until + 600 >= now);
+        self.trades.insert(rumor, HeldTrade { asker: *sender, side: p.side, signer_id, ready });
         Some(event)
     }
 
     /// The taker's irrevocable acceptance: the signer checks it and signs last; we broadcast at once and, as soon as the node takes
     /// it, hedge. Within the signer's checks there is no choice left (the user's decision, 2026-12-01).
     fn on_trade_signed(&mut self, sender: &PublicKey, id: &str, t: TradeSigned, now: u64) -> Option<Event> {
-        let Some((asker, side, give, signer_id)) = self.trades.get(&t.ready_event).cloned() else {
+        let Some(held) = self.trades.get(&t.ready_event).cloned() else {
             return self.reject(sender, id, "no firm offer of this maker matches", now);
         };
-        if asker != *sender {
+        if held.asker != *sender {
             return self.reject(sender, id, "no firm offer of this maker matches", now);
         }
-        let call = Call::SignTrade { id: signer_id, tx: t.tx.clone(), get: t.get.0, mid: t.mid.0, at: t.at };
+        if let Err(e) = rules::check_trade_signed(&t) {
+            return self.reject(sender, id, &format!("declined: {e:?}"), now);
+        }
+        let (side, give) = (held.side, held.ready.give.0);
+        // Whatever we build here, the signer checks it pays us the terms before it signs.
+        let tx = match self.rebuild_trade(&held, &t) {
+            Ok(tx) => tx,
+            Err(e) => return self.reject(sender, id, &format!("declined: {e}"), now),
+        };
+        let call = Call::SignTrade { id: held.signer_id, tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, mid: t.mid.0, at: t.at };
         let raw = match self.signer.call(&call) {
             Ok(Reply::SignedTrade(raw)) => raw,
             Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's record of the book has a gap at that moment; not traded", now),
@@ -488,6 +510,40 @@ impl Handler {
         }
         let body = Body::TradeDone(TradeDone { ready_event: t.ready_event, txid: txid.to_string() });
         self.reply(sender, id, body, now).ok().map(|(event, _)| event)
+    }
+
+    /// The transaction the taker signed, built again from its seed, its coins (read from the chain, which their secrets must open)
+    /// and ours as offered, with its signatures added: it must have the txid the taker named.
+    fn rebuild_trade(&self, held: &HeldTrade, t: &TradeSigned) -> Result<simplicityhl::elements::Transaction, String> {
+        use liq2any_chain::liquid::{lbtc, network, SecretCoin};
+        use liq2any_chain::trade::{named_coin, rebuild, secrets_from_text, Side, Terms as TradeTerms};
+        use simplicityhl::elements::{Address, Txid};
+        use std::str::FromStr;
+        let coin = |c: &TradeCoin| -> Result<SecretCoin, String> {
+            let parent = self.chain.tx(&Txid::from_str(&c.txid).map_err(|e| e.to_string())?)?;
+            named_coin(&parent, c.vout, secrets_from_text(&c.asset, c.value.0, &c.asset_bf, &c.value_bf)?)
+        };
+        let address = |s: &str| -> Result<Address, String> {
+            let a = Address::from_str(s).map_err(|_| format!("{s} isn't a Liquid address"))?;
+            if *a.params != *network().params || !a.is_blinded() {
+                return Err(format!("{s} isn't a confidential address of this network"));
+            }
+            Ok(a)
+        };
+        let taker = Side { coins: t.coins.iter().map(coin).collect::<Result<_, _>>()?, pay_to: address(&t.to)?, change_to: address(&t.to)? };
+        let maker = Side {
+            coins: held.ready.coins.iter().map(coin).collect::<Result<_, _>>()?,
+            pay_to: address(&held.ready.pay_to)?,
+            change_to: address(&held.ready.change_to)?,
+        };
+        let (give_asset, get_asset) = match held.side {
+            TradeSide::Buy => (usdt(), lbtc()),
+            TradeSide::Sell => (lbtc(), usdt()),
+        };
+        let terms = TradeTerms { give_asset, give: held.ready.give.0, get_asset, get: t.get.0, fee: held.ready.fee.0 };
+        let seed = hex32(&t.seed).ok_or("the seed isn't 32 bytes")?;
+        let signatures = t.signatures.iter().map(|s| from_hex(s)).collect::<Result<Vec<_>, _>>()?;
+        Ok(rebuild(&terms, &taker, &maker, &seed, &signatures, &t.txid)?.0)
     }
 
     fn on_request(&mut self, sender: &PublicKey, id: &str, request: Request, now: u64) -> Option<Event> {
@@ -853,14 +909,15 @@ fn run_relay(
             let balances_now = balances_changed.load(Ordering::SeqCst);
             if last_offer.is_none_or(|t| t.elapsed() >= offer_every) || balances_now != offered_for {
                 offered_for = balances_now;
-                let offer = handler.lock().map_err(|_| "poisoned".to_string()).and_then(|mut h| h.offer(now_secs()));
+                // No swap offer from a maker that only trades.
+                let offer = handler.lock().map_err(|_| "poisoned".to_string()).and_then(|mut h| if h.cfg.pairs.is_empty() { Ok(None) } else { h.offer(now_secs()).map(Some) });
                 // The trade offer beside it, only while the signer trades and its book is live.
                 if let Some(t) = handler.lock().ok().and_then(|mut h| h.trade_offer(now_secs())) {
                     if let Err(e) = relay.publish(&t) {
                         eprintln!("rfq: {url}: {e}");
                     }
                 }
-                match offer.and_then(|o| relay.publish(&o)) {
+                match offer.and_then(|o| o.map_or(Ok(()), |o| relay.publish(&o))) {
                     Ok(()) => last_offer = Some(Instant::now()),
                     Err(e) => {
                         eprintln!("rfq: {url}: {e}");

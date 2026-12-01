@@ -1434,6 +1434,7 @@ struct TradeArgs {
     maker_coins: Vec<msg::TradeCoin>,
     maker_parents: Vec<String>,
     maker_pay_to: String,
+    maker_change_to: String,
     /// The taker's own address: what it gets, and its change, go there.
     to: String,
     side: String,
@@ -1447,11 +1448,13 @@ fn one_time(secret_hex: &str, blinding_hex: &str) -> Res<liq2any_chain::liquid::
     Ok(liq2any_chain::liquid::Wallet { key: keypair_from(&arr(secret_hex)?)?, blinding: secret(blinding_hex)? })
 }
 
-/// The trade, built and signed by the taker over everything: `{ tx, txid }`. Each of the maker's coins must open with the secrets
-/// its offer gave, against the parent transaction read from the chain, or nothing is built.
+/// The trade, built from a fresh seed and signed by the taker over everything: `{ tx, txid, seed, coins, signatures }`. The
+/// maker gets the seed, the taker's coins with their secrets and the signatures, not the transaction, and builds the same one
+/// (`trade::rebuild`). Each of the maker's coins must open with the secrets its offer gave, against the parent transaction read
+/// from the chain, or nothing is built.
 #[wasm_bindgen]
 pub fn build_trade(args: &str) -> Result<String, String> {
-    use liq2any_chain::trade::{build, secrets_open, sign, Side, Terms};
+    use liq2any_chain::trade::{build_from, named_coin, secrets_from_text, sign, Side, Terms};
     let a: TradeArgs = parse(args)?;
     let w = one_time(&a.secret, &a.blinding)?;
     let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
@@ -1464,17 +1467,8 @@ pub fn build_trade(args: &str) -> Result<String, String> {
         if t.txid().to_string() != c.txid {
             return Err("a maker's coin's parent isn't the transaction it names".into());
         }
-        let out = t.output.get(c.vout as usize).ok_or("the maker named an output that isn't there")?.clone();
-        let s = simplicityhl::elements::TxOutSecrets::new(
-            AssetId::from_str(&c.asset).map_err(|e| e.to_string())?,
-            simplicityhl::elements::confidential::AssetBlindingFactor::from_str(&c.asset_bf).map_err(|e| e.to_string())?,
-            c.value.0,
-            simplicityhl::elements::confidential::ValueBlindingFactor::from_str(&c.value_bf).map_err(|e| e.to_string())?,
-        );
-        if !secrets_open(&out, &s) {
-            return Err("a maker's coin doesn't open with the secrets it gave".into());
-        }
-        maker_coins.push(SecretCoin { coin: Coin { outpoint: OutPoint::new(t.txid(), c.vout), out, height: None }, secrets: s });
+        let secrets = secrets_from_text(&c.asset, c.value.0, &c.asset_bf, &c.value_bf)?;
+        maker_coins.push(named_coin(&t, c.vout, secrets).map_err(|_| "a maker's coin doesn't open with the secrets it gave".to_string())?);
     }
     let n = |s: &str| s.parse::<u64>().map_err(|_| format!("{s:?} isn't a whole number"));
     let (give_asset, get_asset) = match trade_side(&a.side)? {
@@ -1483,14 +1477,26 @@ pub fn build_trade(args: &str) -> Result<String, String> {
     };
     let terms = Terms { give_asset, give: n(&a.give)?, get_asset, get: n(&a.get)?, fee: n(&a.fee)? };
     let to = payout_address(&a.to)?;
-    let maker_to = payout_address(&a.maker_pay_to)?;
     let taker = Side { coins: coins.clone(), pay_to: to.clone(), change_to: to };
-    let maker = Side { coins: maker_coins, pay_to: maker_to.clone(), change_to: maker_to };
-    let (mut t, utxos) = build(&terms, &taker, &maker)?;
+    let maker = Side { coins: maker_coins, pay_to: payout_address(&a.maker_pay_to)?, change_to: payout_address(&a.maker_change_to)? };
+    let seed = random32()?;
+    let (mut t, utxos) = build_from(&terms, &taker, &maker, &seed)?;
     let mine: Vec<OutPoint> = coins.iter().map(|c| c.coin.outpoint).collect();
     let script = w.address().script_pubkey();
     sign(&mut t, &utxos, &mine, |s| (*s == script).then_some(w.key), genesis(&a.genesis)?)?;
-    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string())
+    let shown: Vec<msg::TradeCoin> = coins
+        .iter()
+        .map(|c| msg::TradeCoin {
+            txid: c.coin.outpoint.txid.to_string(),
+            vout: c.coin.outpoint.vout,
+            asset: c.secrets.asset.to_string(),
+            value: msg::Units(c.secrets.value),
+            asset_bf: c.secrets.asset_bf.to_string(),
+            value_bf: c.secrets.value_bf.to_string(),
+        })
+        .collect();
+    let signatures: Vec<String> = t.input[..coins.len()].iter().map(|i| i.witness.script_witness.iter().next().map(hex).unwrap_or_default()).collect();
+    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string(), "seed": hex(&seed), "coins": shown, "signatures": signatures }).to_string())
 }
 
 #[derive(Deserialize)]

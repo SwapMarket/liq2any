@@ -1922,6 +1922,141 @@ fn browser_client(w: &mut World) -> Res<()> {
     Ok(())
 }
 
+/// A maker that trades L-BTC against L-USDt (docs/lbtc.md) and nothing else: the first one's configuration with no swap pairs, its
+/// own wallet, keys and stores, its signer on Bitfinex's live book, and a hedge command that only writes down what it was given.
+struct TradingMaker {
+    daemon: Proc,
+    _signer: Proc,
+    hedges: PathBuf,
+}
+
+fn start_trading_maker(w: &World) -> Res<TradingMaker> {
+    // One L-USDt in base units, which have 8 decimals.
+    const ONE_USDT: u64 = 100_000_000;
+    let first = w.daemon_config.parent().ok_or("no root")?;
+    let root = first.join("trading");
+    let keys = root.join("keys");
+    std::fs::create_dir_all(&keys).map_err(err)?;
+    // The signer needs a Polygon key to start; this maker never uses it.
+    std::fs::write(keys.join("polygon.key"), [7u8; 32]).map_err(err)?;
+    let read = |p: &Path| std::fs::read_to_string(p).map_err(err);
+    let mut signer: SignerConfig = serde_json::from_str(&read(&first.join("signer.json"))?).map_err(err)?;
+    let mut cfg: Config = serde_json::from_str(&read(&w.daemon_config)?).map_err(err)?;
+    let socket = std::env::temp_dir().join(format!("l2a-{}", std::process::id())).join("trading-signer.sock");
+    signer.socket = socket.clone();
+    signer.ledger = root.join("signer.db");
+    signer.keys_dir = keys;
+    signer.polygon.maker_vault = None;
+    signer.trade = Some(liq2any_signer::TradeConfig {
+        buy_spread_bps: 50,
+        sell_spread_bps: 50,
+        tolerance_bps: 30,
+        max_per_trade: 500 * ONE_USDT,
+        max_per_hour: 5_000 * ONE_USDT,
+    });
+    let signer_path = root.join("signer.json");
+    std::fs::write(&signer_path, serde_json::to_string(&signer).map_err(err)?).map_err(err)?;
+    let signer_proc = Proc { child: Command::new(signer_binary()).arg(&signer_path).spawn().map_err(err)? };
+    let mut client = w.wait_for("the trading signer", 60, || Ok(Client::connect(&socket).ok()))?;
+    let Reply::Identity { liquid_address, .. } = client.call(&Call::Identity)? else {
+        return Err("no identity".into());
+    };
+    w.wait_for("the trading signer's own view of Bitfinex's book", 60, || {
+        Ok(matches!(client.call(&Call::TradeTerms), Ok(Reply::TradeTerms { live: true, .. })).then_some(()))
+    })?;
+    // Coins of several sizes on both sides, so a trade picks some and leaves others.
+    for _ in 0..6 {
+        w.node.fund(&liquid_address, 1_000_000, "bitcoin");
+    }
+    for _ in 0..4 {
+        w.node.fund(&liquid_address, 50 * ONE_USDT, &usdt().to_string());
+    }
+
+    let hedges = root.join("hedges.log");
+    let hedge = root.join("hedge.sh");
+    std::fs::write(&hedge, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", hedges.display())).map_err(err)?;
+    std::fs::set_permissions(&hedge, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
+    cfg.db = root.join("maker.db");
+    cfg.signer_socket = socket;
+    cfg.pages = root.join("pages.log");
+    let rfq = cfg.rfq.as_mut().ok_or("no rfq config")?;
+    rfq.nostr_key = root.join("nostr.key");
+    rfq.pairs = vec![];
+    rfq.trade = Some(liq2any_maker::rfq::TradeRfqConfig {
+        buy_min: ONE_USDT,
+        buy_max: 200 * ONE_USDT,
+        sell_min: 10_000,
+        sell_max: 1_000_000,
+        hedge_command: Some(hedge),
+    });
+    let config = root.join("maker.json");
+    std::fs::write(&config, serde_json::to_string(&cfg).map_err(err)?).map_err(err)?;
+    let log = std::fs::File::create(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("trading-daemon.log")).map_err(err)?;
+    let daemon = Command::new(env!("CARGO_BIN_EXE_liq2any-maker")).arg(&config).stdout(log).spawn().map_err(err)?;
+    // Its trade offer on the relay, read as a page reads it, and no swap offer.
+    let me = load_keys(&root.join("nostr.key"))
+        .or_else(|_| w.wait_for("the trading maker's Nostr key", 30, || Ok(load_keys(&root.join("nostr.key")).ok())))?
+        .public_key();
+    let mut relay = Relay::connect(&w.relay_url, Duration::from_millis(200))?;
+    relay.subscribe("trade-offers", &[Kind::from(msg::OFFER_KIND)], None, now_secs() - 60)?;
+    let mut swap_offer = false;
+    w.wait_for("the trading maker's offer on the relay", 60, || {
+        let Some(RelayEvent::Event(e)) = relay.next_event()? else { return Ok(None) };
+        if e.pubkey != me {
+            return Ok(None);
+        }
+        swap_offer |= wrap::read_offer(&e, NETWORK, now_secs()).is_some();
+        Ok(wrap::read_trade_offer(&e, NETWORK, now_secs()))
+    })?;
+    check(!swap_offer, "a maker that only trades publishes no swap offer")?;
+    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges })
+}
+
+/// Trades in the real page (client/test/drive.mjs, `trades`): a buy and a sell completed, coins returned before any offer, and a
+/// maker that stops answering after the page signs, so the page cancels. Bitfinex's live book, for the page and the signer
+/// both, makes this one need the internet. Only with `CLIENT_TEST`, on anvil.
+fn browser_trades(w: &mut World) -> Res<()> {
+    if std::env::var("CLIENT_TEST").is_err() || w.evm.public() {
+        println!("    skipped: set CLIENT_TEST=1, on anvil");
+        return Ok(());
+    }
+    let maker = start_trading_maker(w)?;
+    let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../client"));
+    let output = Command::new("node")
+        .arg(dir.join("test/drive.mjs"))
+        .env("ELEMENTS_CLI", &w.node.rpc.cli)
+        .env("ELEMENTS_ARGS", serde_json::to_string(&w.node.rpc.args).map_err(err)?)
+        .env("USDT", usdt().to_string())
+        .env("LBTC", lbtc().to_string())
+        .env("NETWORK_NAME", NETWORK)
+        .env("RELAY_URL", &w.relay_url)
+        .env("POLYGON_RPC", &w.evm.url)
+        .env("ESCROW", w.evm.escrow.checksummed())
+        .env("TOKEN", w.evm.token.checksummed())
+        .env("TAKER_POLYGON", address_of(PAGE_KEY).checksummed())
+        .env("TRADE_DAEMON_PID", maker.daemon.child.id().to_string())
+        .env("SHOTS_DIR", PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(err)?;
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    print!("{text}");
+    check(output.status.success(), "the page ran every trade scenario")?;
+    // Each trade the page saw done was hedged, with what the page signed; the abandoned one never was.
+    let hedged = std::fs::read_to_string(&maker.hedges).unwrap_or_default();
+    let traded: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("TRADE ")).collect();
+    let abandoned: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("ABANDONED ")).collect();
+    check(traded.len() == 2 && abandoned.len() == 1, "two trades done and one abandoned")?;
+    for line in &traded {
+        // "<side> <give> <get> <txid>", the hedge's arguments.
+        check(hedged.lines().any(|h| h.trim() == line.trim()), &format!("the maker hedged {line}, as signed"))?;
+    }
+    check(hedged.lines().count() == traded.len(), "nothing else was hedged")?;
+    check(!hedged.contains(abandoned[0].trim()), "the abandoned trade was never hedged")?;
+    println!("    ok: the maker hedged each trade at once, with what the page signed, and nothing else");
+    Ok(())
+}
+
 /// A taker speaking the wire protocol by hand, so it can break the rules.
 struct RawTaker {
     keys: Keys,
@@ -2539,6 +2674,7 @@ fn the_daemon_runs_real_swaps() {
         ("RFQ P2L cancel", rfq_p2l_cancel),
         ("signer restarts under the daemon", signer_restarts),
         ("browser client", browser_client),
+        ("browser trades", browser_trades),
     ];
     let filter = std::env::var("SCENARIO").unwrap_or_default();
     let mut failures = vec![];

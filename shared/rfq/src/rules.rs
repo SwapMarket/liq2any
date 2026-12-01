@@ -395,19 +395,41 @@ pub fn check_trade_ready(prepare: &TradePrepare, ready: &TradeReady, now: u64) -
     if ready.coins.is_empty() || ready.coins.len() > MAX_TRADE_COINS {
         return Err(Refused::Malformed("the maker's coins"));
     }
-    for c in &ready.coins {
-        if hex32(&c.txid).is_none() || hex32(&c.asset).is_none() || hex32(&c.asset_bf).is_none() || hex32(&c.value_bf).is_none() || c.value.0 == 0 {
-            return Err(Refused::Malformed("a maker's coin"));
-        }
-    }
-    let mut outpoints: Vec<(&str, u32)> = ready.coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
-    outpoints.sort();
-    outpoints.dedup();
-    if outpoints.len() != ready.coins.len() {
-        return Err(Refused::Malformed("a maker's coin named twice"));
-    }
+    coins_ok(&ready.coins).ok_or(Refused::Malformed("a maker's coin"))?;
     if !plausible_address(&ready.pay_to) || !plausible_address(&ready.change_to) {
         return Err(Refused::Malformed("a maker's address"));
+    }
+    Ok(())
+}
+
+/// Each coin well formed, and none named twice.
+fn coins_ok(coins: &[TradeCoin]) -> Option<()> {
+    for c in coins {
+        if hex32(&c.txid).is_none() || hex32(&c.asset).is_none() || hex32(&c.asset_bf).is_none() || hex32(&c.value_bf).is_none() || c.value.0 == 0 {
+            return None;
+        }
+    }
+    let mut outpoints: Vec<(&str, u32)> = coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
+    outpoints.sort();
+    outpoints.dedup();
+    (outpoints.len() == coins.len()).then_some(())
+}
+
+/// The maker's check of a signed trade's shape, before reading anything on chain: a seed, the taker's coins (as many as a maker
+/// may bring), one Schnorr signature for each, an address and a txid.
+pub fn check_trade_signed(signed: &TradeSigned) -> Result<(), Refused> {
+    if hex32(&signed.seed).is_none() || hex32(&signed.txid).is_none() || hex32(&signed.ready_event).is_none() {
+        return Err(Refused::Malformed("the trade's seed or ids"));
+    }
+    if signed.coins.is_empty() || signed.coins.len() > MAX_TRADE_COINS || coins_ok(&signed.coins).is_none() {
+        return Err(Refused::Malformed("the taker's coins"));
+    }
+    let sig_ok = |s: &String| matches!(s.len(), 128 | 130) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if signed.signatures.len() != signed.coins.len() || !signed.signatures.iter().all(sig_ok) {
+        return Err(Refused::Malformed("the taker's signatures"));
+    }
+    if !plausible_address(&signed.to) {
+        return Err(Refused::Malformed("the taker's address"));
     }
     Ok(())
 }

@@ -4019,7 +4019,8 @@ function morph(old, node) {
     old.nodeValue = node.nodeValue;
     return true;
   }
-  if (old.nodeType !== Node.ELEMENT_NODE || ACTED_ON.has(old.nodeName) || 'live' in old.dataset) return false;
+  // A data-live element coming in is kept whole too: morphing would move its children out of it, and it may be drawn again.
+  if (old.nodeType !== Node.ELEMENT_NODE || ACTED_ON.has(old.nodeName) || 'live' in old.dataset || 'live' in node.dataset) return false;
   for (const { name } of [...old.attributes]) if (!node.hasAttribute(name)) old.removeAttribute(name);
   for (const { name, value } of [...node.attributes]) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   patch(old, [...node.childNodes]);

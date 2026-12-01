@@ -112,9 +112,18 @@ fn maker_change(terms: &Terms, maker: &Side) -> Res<Change> {
     Ok(change.into_iter().filter(|(_, v)| *v > 0).collect())
 }
 
-/// The unsigned trade, every output blinded but the fee, every input not signalling RBF. Also the outputs every input spends,
-/// in order, which signing needs.
+/// [`build_from`] with a fresh random seed.
 pub fn build(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Transaction, Vec<TxOut>)> {
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
+    build_from(terms, taker, maker, &seed)
+}
+
+/// The unsigned trade, every output blinded but the fee, every input not signalling RBF. Also the outputs every input spends,
+/// in order, which signing needs. Every blinding factor, nonce and proof comes from `seed` alone, so the same seed and sides
+/// give the same bytes: the taker sends the maker the seed and its signatures rather than the transaction, whose range proofs
+/// would not fit in a Nostr message (docs/lbtc.md).
+pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) -> Res<(Transaction, Vec<TxOut>)> {
     if terms.give_asset == terms.get_asset || terms.give == 0 || terms.get == 0 {
         return Err("a trade gives one asset for another, both more than zero".into());
     }
@@ -133,7 +142,7 @@ pub fn build(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Transaction, Vec
     let spent: Vec<TxOutSecrets> = coins.iter().map(|c| c.secrets).collect();
     let utxos: Vec<TxOut> = coins.iter().map(|c| c.coin.out.clone()).collect();
     let secp = Secp256k1::new();
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = <rand_chacha::ChaCha20Rng as rand::SeedableRng>::from_seed(*seed);
     let (last, rest) = payments.split_last().ok_or("nothing to pay")?;
     let mut output = vec![];
     let mut secrets = vec![];
@@ -193,6 +202,42 @@ pub fn sign(
         }
     }
     Ok(())
+}
+
+/// The trade as the taker signed it, from what it sent: the seed it built from, and one signature per coin of its own, in order.
+/// Built again here, it must be the transaction whose id the taker named, or it isn't the one the signatures are for.
+pub fn rebuild(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32], signatures: &[Vec<u8>], txid: &str) -> Res<(Transaction, Vec<TxOut>)> {
+    let (mut tx, utxos) = build_from(terms, taker, maker, seed)?;
+    if signatures.len() != taker.coins.len() || signatures.iter().any(|s| s.len() != 64 && s.len() != 65) {
+        return Err("one signature is needed per coin of the taker".into());
+    }
+    for (input, sig) in tx.input.iter_mut().zip(signatures) {
+        input.witness.script_witness = simplicityhl::elements::Witness::from_slice(&[sig]);
+    }
+    if tx.txid().to_string() != txid {
+        return Err("built from what the taker sent, the trade isn't the one it named".into());
+    }
+    Ok((tx, utxos))
+}
+
+/// A coin's secrets as messages carry them: the asset and blinding factors as hex, as their `Display` writes them.
+pub fn secrets_from_text(asset: &str, value: u64, asset_bf: &str, value_bf: &str) -> Res<TxOutSecrets> {
+    use std::str::FromStr;
+    Ok(TxOutSecrets::new(
+        AssetId::from_str(asset).map_err(|e| e.to_string())?,
+        AssetBlindingFactor::from_str(asset_bf).map_err(|e| e.to_string())?,
+        value,
+        ValueBlindingFactor::from_str(value_bf).map_err(|e| e.to_string())?,
+    ))
+}
+
+/// A coin named by its parent transaction and its secrets, which must open it: how either side reads the other's coins.
+pub fn named_coin(parent: &Transaction, vout: u32, secrets: TxOutSecrets) -> Res<SecretCoin> {
+    let out = parent.output.get(vout as usize).ok_or("a coin named an output that isn't there")?.clone();
+    if !secrets_open(&out, &secrets) {
+        return Err("a coin doesn't open with the secrets given for it".into());
+    }
+    Ok(SecretCoin { coin: crate::liquid::Coin { outpoint: OutPoint::new(parent.txid(), vout), out, height: None }, secrets })
 }
 
 /// Whether these secrets open this output's commitments: what a taker checks of the coins a maker names in its quote, since a
@@ -558,5 +603,33 @@ mod tests {
                 ..c.secrets
             }
         ));
+    }
+    #[test]
+    fn a_seed_gives_the_same_trade_and_the_maker_rebuilds_what_the_taker_signed() {
+        let (terms, taker, maker, t, m) = sides();
+        let seed = [9u8; 32];
+        let (a, utxos) = build_from(&terms, &taker, &maker, &seed).unwrap();
+        let (b, _) = build_from(&terms, &taker, &maker, &seed).unwrap();
+        assert_eq!(simplicityhl::elements::encode::serialize(&a), simplicityhl::elements::encode::serialize(&b), "proofs and all");
+        assert_ne!(a.txid(), build_from(&terms, &taker, &maker, &[8u8; 32]).unwrap().0.txid());
+        // The taker signs; it sends the seed, its signature and the txid.
+        let mut signed = a.clone();
+        let genesis = BlockHash::from_str(&"00".repeat(32)).unwrap();
+        sign(&mut signed, &utxos, &[taker.coins[0].coin.outpoint], |s| (*s == t.address().script_pubkey()).then_some(t.key), genesis).unwrap();
+        let sigs: Vec<Vec<u8>> = vec![signed.input[0].witness.script_witness[0].to_vec()];
+        let txid = signed.txid().to_string();
+        let (again, _) = rebuild(&terms, &taker, &maker, &seed, &sigs, &txid).unwrap();
+        assert_eq!(again, signed, "the maker has the very transaction the taker signed");
+        maker_check(&again, &terms, &maker, &m.blinding).unwrap();
+        // Anything else: another seed, another price, a missing signature, or a txid that isn't this one.
+        assert!(rebuild(&terms, &taker, &maker, &[8u8; 32], &sigs, &txid).is_err());
+        assert!(rebuild(&Terms { get: terms.get - 1, ..terms.clone() }, &taker, &maker, &seed, &sigs, &txid).is_err());
+        assert!(rebuild(&terms, &taker, &maker, &seed, &[], &txid).is_err());
+        assert!(rebuild(&terms, &taker, &maker, &seed, &[vec![0; 10]], &txid).is_err());
+        // A coin named with secrets that don't open it.
+        let parent = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![maker.coins[0].coin.out.clone()] };
+        assert!(named_coin(&parent, 0, maker.coins[0].secrets).is_ok());
+        assert!(named_coin(&parent, 0, TxOutSecrets { value: 1, ..maker.coins[0].secrets }).is_err());
+        assert!(named_coin(&parent, 1, maker.coins[0].secrets).is_err());
     }
 }

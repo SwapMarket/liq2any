@@ -819,7 +819,7 @@ impl Signer {
         }
         .ok_or(Stop::Refused(Refusal::TradeNoBook))?;
         let now_ms = live.bitfinex_now().ok_or(Stop::Refused(Refusal::TradeNoBook))?;
-        let signed = TradeSigned { ready_event: String::new(), tx: String::new(), get: Units(get), mid: Units(mid), at };
+        let signed = TradeSigned { get: Units(get), mid: Units(mid), at, ..Default::default() };
         check_trade_price(side, give, &signed, spread, hedge, t.tolerance_bps, now_ms).map_err(|e| Stop::Refused(Refusal::TradeMismatch(format!("price: {e:?}"))))?;
 
         let mut tx: LiquidTx = deserialize(&unhex(tx_hex)?).map_err(|e| e.to_string())?;

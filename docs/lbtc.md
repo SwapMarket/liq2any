@@ -60,7 +60,14 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
    maker agree exactly.
 4. **Accept, irrevocably:** the page builds the whole transaction at the price shown, every input set not to signal RBF, blinds the
    outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the mid it used and the
-   moment it saw it.
+   moment it saw it. It sends what the transaction is built from rather than the transaction itself (the user's decision,
+   2026-12-01): each blinded output carries a range proof of about 4 KB, so a trade is about 21 KB, and gift-wrapped (hex, then
+   two layers of NIP-44) a 77 KB event, over the protocol's 32 KB and close to NIP-44's limit of 65,535 bytes per encryption. Every
+   blinding factor, nonce and proof comes from a 32-byte seed through ChaCha20 (`trade::build_from`), so the page sends the seed,
+   its coins with their secrets, its address, its signatures and the txid, a few KB; the maker reads the taker's coins from the
+   chain, checks the secrets open them, builds the same bytes, adds the signatures and checks the txid (`trade::rebuild`). The
+   signature commits to the proofs (Elements' taproot sighash covers the outputs' witnesses), so nothing else would do. The maker
+   learns the amounts at the one-time address, which are what the trade moves.
 5. **The maker settles at once** (the user's decision, 2026-12-01). It checks every output it can read against the terms, and the
    price against what it can hedge at, from its own record of Bitfinex's book at the acceptance's moment
    (`rules::check_trade_price`, the user's decision, 2026-12-01): the ask walked for the size when the taker buys L-BTC, the bid
@@ -160,6 +167,8 @@ standing offers.
 | Bitfinex's ping, checksum and clock | Pongs in 42 to 47 ms; 888 book updates in 20 seconds against one heartbeat; with checksums on, all 5 sent in 20 seconds matched a local book kept from the updates (signed CRC32 of the top 25 bids and asks, interleaved, `price:amount`); Bitfinex's clock from 10 pongs within -4.5 to 11 ms of this machine's | Node's WebSocket, 2026-12-01 |
 | Liquid's replacement policy | Elements v23.3.4 has opt-in RBF only (BIP125), no `-mempoolfullrbf`: a transaction not signalling RBF isn't replaced, and the first seen wins | `elementsd -help` of the binary on this machine |
 | A trade and its race, on a node | On a regtest Elements node (`shared/chain/tests/trade.rs`): a trade of 3 inputs and 5 outputs, every output but the fee blinded, confirmed whole, each side paid exactly its terms; 545 discount vbytes, 112 sats of fee at 0.2 sat/dvB. With the taker's cancel broadcast first the trade is refused (`txn-mempool-conflict`) and stays invalid once the cancel confirms; with the trade first the cancel is refused. A cancel is 251 discount vbytes | The test, run 2026-12-01 |
+| A trade rebuilt from its seed | The same seed and sides give the same bytes, proofs included; the page's WebAssembly and the maker's native build agree: in the browser test (below), the maker rebuilt each trade the page signed and the node accepted it | `shared/chain/src/trade.rs` tests; `client/wasm/tests/trade.rs` |
+| The page against a maker, on regtest | A buy of 20 L-USDt and a sell of 30,000 sats completed, each taker holding exactly what it signed for, each hedged at once with what was signed; coins returned before any offer (56 sats of fee); a maker paused after its offer: the page cancelled at 15 seconds, the coins came back, the maker, woken, refused the late acceptance as stale, and the page skips it from then on | `CLIENT_TEST=1 SCENARIO="browser trades"` (`maker/daemon/tests/e2e.rs`, `client/test/drive.mjs`), with Bitfinex's live book, 2026-12-01 |
 | Liquid's fee | 0.1 sat per discounted vbyte. 1 input and 2 outputs: 1,330 vbytes, 214 discounted, 22 sats; 18 inputs and 5 outputs: 1,555 discounted, 156 sats | Blockstream's Liquid API: fee estimates, and `discount_vsize` and `fee` of a block's transactions |
 
 **UNVERIFIED:**
@@ -182,6 +191,7 @@ standing offers.
 4. **The cancel window:** 15 seconds.
 5. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
 6. **A bond:** none.
+7. **The signed trade's message:** the seed and signatures, not the transaction, which doesn't fit (section 3.1, step 4).
 
 ## 8. Build order, on Liquid testnet first (the user's decision, 2026-12-01)
 
