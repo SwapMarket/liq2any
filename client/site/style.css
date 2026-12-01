@@ -282,3 +282,6 @@ body { padding-bottom: var(--wallet-wait, 0px); }
 .pick-held:empty { display: none; }
 .pick-item > small { max-width: 14em; text-align: right; }
 .pick-item .or-alt { white-space: nowrap; }
+/* A route that refused, beside the ones that quoted: quieter, and not a link. */
+.leg-refused dd { color: var(--dim); }
+.leg-refused .custodial { opacity: .75; }

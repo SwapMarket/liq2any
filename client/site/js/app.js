@@ -1024,10 +1024,12 @@ async function tronSend({ owner, contract, data, callValue = 0n, energyFee, titl
 }
 
 // The send from the source chain's wallet, by chain. The follower takes it on from there.
+// Any connected wallet that shares the source chain's account may send: what arrives goes to the Polygon wallet stored in the record,
+// whichever wallet signs on Tron or Solana.
 async function runMeshIn(id, say) {
   const rec = loadInbound()[id];
   const src = R.SOURCES.find((t) => t.id === rec.source);
-  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  if (!wallet) throw new Error(`Connect a wallet that holds the USDT on ${src.name}.`);
   if (rec.hash) return;
   return src.meshIn.chain === 'sol' ? runMeshInSolana(rec, src, say) : runMeshInTron(rec, src, say);
 }
@@ -1233,7 +1235,10 @@ function meshInCard(rec) {
     h('p', { class: delivered || rec.state === 'refunded' ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'stuck'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
     rec.state === 'stuck' && meshInRescue(rec, src),
-    next && [walletView(), !canSign && wallet && h('p', { class: 'note' }, `The connected wallet shares no ${src.name} account. Connect one through WalletConnect that holds the USDT on ${src.name}, such as Trust Wallet.`), h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    next && [wallet && walletView(), !canSign && [
+      h('p', { class: 'note' }, `${wallet ? `${wallet.name} shares no ${src.name} account. ` : ''}Connect a phone wallet that holds the USDT on ${src.name}, such as Trust Wallet, with a QR code. What arrives still goes to ${short(rec.owner)} on Polygon.`),
+      h('button', { class: 'btn', id: 'connect-source-wallet', type: 'button', onclick: async () => { wallet = null; rememberWallet(null); await qrConnect(); render(); } }, `Connect your ${src.name} wallet with a QR code`),
+    ], h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered || rec.state === 'refunded') backToForm(); else { ui.inbound = null; render(); } } }, delivered || rec.state === 'refunded' ? 'Close' : 'Hide this. What was sent still arrives'));
 }
@@ -1268,6 +1273,18 @@ const usd = (wei) => {
 };
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
+// Why NEAR Intents didn't quote, in a few words, from the route errors; null if it wasn't asked or isn't offered here. Its own
+// "minimum swap amount is $100" reads as its minimum now; ours, "Too little for NEAR Intents: at least 1.83 USDT", as that least.
+function nearRefusal(errors = []) {
+  const e = errors.find((x) => /^(Too little for )?NEAR Intents/.test(x));
+  if (!e) return null;
+  const min = /minimum swap amount is \$?([\d.,]+)/i.exec(e);
+  if (min) return `its minimum now: $${min[1]}`;
+  const least = /^Too little for NEAR Intents: (at least .+)$/.exec(e);
+  if (least) return least[1];
+  return e.replace(/^NEAR Intents:\s*/, '').replace(/\.$/, '').replace(/^\w/, (c) => c.toLowerCase());
+}
+
 // What an estimate made for a stand-in address can't know of the taker's own, only where the route's quote reads the address.
 // NEAR Intents' moves whatever the address, so it says only that.
 const estimateNote = (o, t) => (o.route === 'eurc' ? `Until you enter your address. The route on ${o.dest} depends on whether that wallet holds ETH there.`
@@ -2052,17 +2069,23 @@ function updateForm() {
   const filledBy = filled && (plan.fills.length === 1 ? short(plan.fills[0].maker) : `${plan.fills.length} separate swaps`);
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
-  slot(form.facts, `${direct}|${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}`, () => filled && h('dl', { class: 'facts' },
+  // NEAR Intents refusing while another route quotes: said in a quiet row, so it doesn't just vanish.
+  const nearOut = leg?.options.length && !leg.options.some((o) => o.route === 'oneclick') ? nearRefusal(leg.errors) : null;
+  const nearIn = inQuote?.options.length && !inQuote.options.some((o) => o.route === 'oneclick') ? nearRefusal(inQuote.errors) : null;
+  const refusedRow = (why) => why && h('div', { class: 'leg-other leg-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'NEAR Intents'), ` (${why})`));
+  slot(form.facts, `${direct}|${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}|${nearIn}`, () => filled && h('dl', { class: 'facts' },
     !direct && h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     !direct && h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && !direct && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
     inBest && h('div', { id: 'inbound-leg' }, h('dt', {}, direct ? 'Route' : 'First'), h('dd', {}, legLine({ ...inBest, feeWei: 0n }, `: ${R.cents(inBest.out, 6)} USDT0 to your Polygon wallet`))),
     inQuote?.options.filter((o) => o !== inBest).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.inRoute = o.route; updateForm(); } }, legLine({ ...o, feeWei: 0n }, `: ${R.cents(o.out, 6)}`))))),
+    refusedRow(nearIn),
     inBest && needsRefund && !refundTo && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, 'Until you enter your refund address.')),
     best && h('div', { id: 'leg-best' }, h('dt', {}, direct ? 'Route' : 'Then'), h('dd', {}, legLine(best))),
     leg?.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.route = o.route; updateForm(); } }, legLine(o, `: ${R.cents(o.out, o.decimals)}`))))),
+    refusedRow(nearOut),
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
     // Only where the address can change the quote: elsewhere a stand-in gives exactly what the taker's own would.
     best && standIn && estimateNote(best, t) && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, estimateNote(best, t)))));
