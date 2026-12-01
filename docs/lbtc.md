@@ -1,0 +1,148 @@
+# L-BTC swaps: design draft (branch `lbtc-design`, 2026-12-01)
+
+Swaps between Liquid BTC (L-BTC) and USDt, to and from Liquid, trustless, with no option worth having for either side, and makers
+quoting a spread to Bitfinex's bid or ask for the size they hedge. **A draft for the user's review: nothing here is built.**
+
+## 1. Why not a cross-chain BTC swap
+
+The escrow's swap (design section 3) is a hash-locked exchange across two chains. Whoever holds the secret decides, after the other
+side has locked, whether and when to claim: an American option until the claim window closes. The windows are long by necessity:
+in L→P the taker's claim is on Polygon, whose single block producer can delay it for a span of about 2.7 hours, so the window is
+3 hours; in P→L the Liquid lock runs about 8 hours (design section 3.4).
+
+For USDt against USDT0 the option is worth nothing: both are dollars. For BTC at about 50% annual volatility, an at-the-money
+option is worth roughly 0.4 × σ × √T of the amount:
+
+| Window | Worth |
+|---|---|
+| 8 hours | about 0.6% |
+| 3 hours | about 0.35% |
+| 30 minutes | about 0.15% |
+| 75 seconds | about 0.03% |
+
+A premium can pay for it, and timed commitments can remove it, but both need new contracts on both chains, and the second heavy
+cryptography. So the price risk is taken off the cross-chain step instead.
+
+## 2. The design: two steps, each without a valuable option
+
+1. **BTC against USDt on Liquid, in one transaction.** The maker's L-BTC and the taker's L-USDt (or the reverse) are inputs of one
+   Liquid transaction whose outputs pay each side. It confirms whole or not at all: no lock, no window, no secret.
+2. **USDt against USDT0 across chains**, with the escrow's swap as built. Its option is on a pair at about 1:1, so worth nothing.
+
+Chained, through a key the page holds for the swap (as its swap keys are, and saved in the recovery file the same way):
+
+- **USDT0 → L-BTC:** the atomic swap pays the L-USDt to the page's key; the page at once swaps it for L-BTC in one Liquid
+  transaction, paying the L-BTC to the taker's own Liquid address.
+- **L-BTC → USDT0:** the taker sends L-BTC once to the page's key; the page swaps it for L-USDt in one transaction, then funds the
+  atomic swap to USDT0 from that key.
+
+The taker's own wallet never signs anything but one plain Liquid send (L-BTC → USDT0) or nothing at all (USDT0 → L-BTC).
+
+## 3. The one-transaction swap
+
+### 3.1 Who signs last
+
+Someone always signs last, and the last signer holds an option until the other side can take its coins back: a fair exchange
+between two parties needs a referee (Cleve, 1986), and a blockchain referees only through time. Liquid's script, Simplicity
+included, can say "not before" a height but never "not after" one, since a transaction must not become invalid with time. So the
+window can't be closed by the chain; it can only be kept short and closed by the exposed side.
+
+**The maker signs last** (the user's point, 2026-12-01: a maker facing every taker would be drained if takers held the option):
+
+1. RFQ over Nostr, encrypted, as RFQ v3 already is: the taker asks for an amount; the maker answers with a price, its inputs, and
+   its output scripts, valid for a few seconds.
+2. The page builds the whole transaction: both sides' inputs, the taker's output, the maker's output, change, the fee. Every input
+   is set not to signal RBF. It blinds the outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and
+   sends the transaction to the maker.
+3. The maker checks every output against its quote, signs its inputs, and broadcasts. It hedges then (section 4).
+4. The page watches Liquid. If the transaction isn't in the mempool within about 15 seconds, it spends the taker's input back to
+   the taker: the cancel. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.
+
+The maker's option is at most those 15 seconds and the propagation of the cancel. A maker could still decline to complete when
+the price moved against it in that time. The page keeps a record of every quote a maker didn't complete, per maker, shows it in the
+book, and the vetted list can use it. A bond forfeited on abandonment is possible later, with a Simplicity contract; the record is
+cheaper and probably enough.
+
+### 3.2 What can go wrong
+
+| Case | Result |
+|---|---|
+| The maker never answers the quote request | Nothing was signed; the page asks another maker |
+| The maker never signs | The cancel after 15 seconds; the taker pays one Liquid fee |
+| The maker broadcasts as the cancel goes out | One confirms, the other is invalid; either way nothing is lost but a fee |
+| The maker signs a different transaction | Impossible: the taker's signature covers every input and output |
+| The maker's inputs were already spent | The transaction is invalid; the cancel isn't even needed, but is harmless |
+| The page is closed after signing | The recovery file has the key; reopening the page cancels or follows, as it does for swaps |
+
+### 3.3 Cost
+
+Liquid's fee is 0.1 sat/vB (Blockstream's estimates, 2026-12-01). A confidential transaction of 2 inputs and 4 outputs seen that
+day was 3,766 vbytes and paid 377 sats; the swap, with 2 to 4 inputs and 4 to 5 outputs, should be similar, and a cancel smaller:
+a few hundred sats, $0.15 to $0.25. The maker pays the swap's fee from its spread or the taker pays it as an output, a choice for
+the user (section 7).
+
+### 3.4 Confidentiality
+
+Each side's outputs are blinded, and the transaction's blinding factors must balance, so the page, which builds it, balances the
+last output. For that the maker gives, with its quote, its inputs' amounts and blinding factors: they are its own coins, and the
+amounts are the ones it quoted. The maker's output is blinded to the maker's blinding key, also in the quote. The maker then
+checks what it can see and needs: its own output (it unblinds it), that its inputs are the ones it named, and that the explicit fee
+is what was agreed. The taker's output stays blinded to the maker, and needn't be checked by it: the balance of the transaction
+means no value can leave but through the outputs both signed. The page already blinds Liquid outputs for the swap.
+
+### 3.5 Not chosen: standing offers in Simplicity
+
+A Simplicity contract could hold the maker's L-BTC for anyone who pays enough L-USDt to the maker in the same transaction: a
+standing, partially fillable offer that the maker needn't sign or be online for. Rejected for quotes that follow Bitfinex: every
+repricing is a transaction and a minute, and in that minute anyone can fill the old price, so a fast trader drains the maker
+(the user's point, 2026-12-01). Simplicity stays useful for a maker's abandonment bond, and for makers who want fixed-price
+standing offers.
+
+## 4. Pricing against Bitfinex
+
+- **The reference:** Bitfinex's book for BTC/USDt, `tBTCUST`. The maker walks it for exactly the hedge size and averages: the bid
+  side when it buys BTC from the taker, the ask side when it sells. It quotes that average with its spread added.
+- **The hedge:** the maker trades on Bitfinex once it has broadcast the swap, not earlier: before that the taker may still cancel.
+  Bitfinex deposits and withdraws L-BTC and L-USDt natively, which also serves rebalancing. Its API keys and orders are the
+  maker's business; the maker's daemon gets a pricing component and a hedging hook, the hedging itself left to the operator.
+- **What the page shows:** the same book, read live, so the taker sees the quote against the market. Bitfinex's REST API refuses a
+  page (no `Access-Control-Allow-Origin`); its WebSocket API serves one: a 50-level snapshot of `tBTCUST` read from a page's origin
+  in headless Chromium, 2026-12-01. The page's content-security policy already allows `wss:`.
+
+## 5. What it takes
+
+- **Messages:** RFQ v3 gets an L-BTC/L-USDt pair and the quote-and-sign exchange of section 3.1, with the quote's validity in
+  seconds.
+- **The maker:** L-BTC inventory; the pricing component; checking and signing the page's transaction; the hedging hook.
+- **The page:** the transaction built, blinded, checked and signed with the swap key; the 15-second watch and cancel; the
+  abandonment record; the chaining of section 2; Bitfinex's book beside the quote.
+- **Shared code:** Liquid's swap code is pinned to L-USDt today (`MAINNET_USDT` in `shared/chain/src/liquid.rs`), though nothing in
+  the transaction depends on the asset.
+- **Tests**, adversarial ones included: a transaction paying anything but the quote is refused by the maker; the maker's signature
+  on a changed transaction is impossible; the cancel after 15 seconds; a race between swap and cancel on a test network; a quote
+  past its validity refused; the abandonment record.
+
+## 6. Checked so far (2026-12-01)
+
+| Item | Finding | Source |
+|---|---|---|
+| Bitfinex's BTC/USDt book | `tBTCUST` exists; REST and WebSocket serve its book | `api-pub.bitfinex.com/v2/conf/pub:list:pair:exchange`, `/v2/book/tBTCUST/P0` |
+| Bitfinex from a page | REST blocked by CORS; WebSocket works, 50 levels | Headless Chromium on the page's origin |
+| Liquid's replacement policy | Elements v23.3.4 has opt-in RBF only (BIP125), no `-mempoolfullrbf`: a transaction not signalling RBF isn't replaced, and the first seen wins | `elementsd -help` of the binary on this machine |
+| Liquid's fee | 0.1 sat/vB; a 3,766-vbyte confidential transaction paid 377 sats | Blockstream's Liquid API, fee estimates and a block's transaction |
+
+**UNVERIFIED:**
+
+1. The Elements version and mempool policy of Liquid's functionaries, which produce the blocks.
+2. How fast a transaction propagates between Liquid nodes, so how long the swap-or-cancel race really lasts.
+3. Whether common Liquid wallets (AQUA, Green, SideSwap) can send to the page's key and receive the L-BTC as section 2 assumes:
+   they should, since both are plain sends.
+4. Bitfinex's minimums and fees for L-BTC and L-USDt deposits and withdrawals.
+
+## 7. Decisions for the user
+
+1. **Who pays the swap's Liquid fee:** the maker, inside its spread (simplest for the taker), or the taker, as an output.
+2. **The cancel window:** 15 seconds, or longer for slow phones (a longer window is a longer option for the maker).
+3. **The abandonment record:** shown in the book only, or also used to drop makers from the vetted list automatically.
+4. **A bond:** not now (recommended), or a Simplicity bond forfeited on abandonment.
+5. **Scope of the first version:** L-BTC ↔ L-USDt alone first, then chained with USDT0, or both together.
