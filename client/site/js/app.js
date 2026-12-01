@@ -224,7 +224,7 @@ function pickSource() {
   const dialog = h('dialog', { class: 'picker' });
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => { close(); pickToken('from', id); };
-  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
+  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : t.meshIn ? 'the Legacy Mesh and USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
   const via = (t) => [own(t), own(t) && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
@@ -235,7 +235,7 @@ function pickSource() {
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
   dialog.append(...[
     h('h3', {}, 'You send'),
-    h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
+    h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge, Tether\'s Legacy Mesh or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     hubGroups('from', close),
     group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
