@@ -76,10 +76,11 @@ cheaper and probably enough.
 
 ### 3.3 Cost
 
-Liquid's fee is 0.1 sat/vB (Blockstream's estimates, 2026-12-01). A confidential transaction of 2 inputs and 4 outputs seen that
-day was 3,766 vbytes and paid 377 sats; the swap, with 2 to 4 inputs and 4 to 5 outputs, should be similar, and a cancel smaller:
-a few hundred sats, $0.15 to $0.25. The maker pays the swap's fee from its spread or the taker pays it as an output, a choice for
-the user (section 7).
+Liquid's fee is 0.1 sat per discounted vbyte (Blockstream's estimates, 2026-12-01). Fees are charged on a discounted vsize that
+leaves out most of the confidential proofs (`discount_vsize` in Blockstream's API): a transaction of 1 input and 2 outputs, the
+shape of a cancel, was 1,330 vbytes but 214 discounted, and paid 22 sats. So a cancel costs about 20 to 30 sats, a couple of
+cents, and the swap, with 2 to 4 inputs and 4 to 5 outputs (about 400 to 600 discounted vbytes), about 40 to 60 sats. The maker pays
+the swap's fee from its spread or the taker pays it as an output, a choice for the user (section 7).
 
 ### 3.4 Confidentiality
 
@@ -129,7 +130,7 @@ standing offers.
 | Bitfinex's BTC/USDt book | `tBTCUST` exists; REST and WebSocket serve its book | `api-pub.bitfinex.com/v2/conf/pub:list:pair:exchange`, `/v2/book/tBTCUST/P0` |
 | Bitfinex from a page | REST blocked by CORS; WebSocket works, 50 levels | Headless Chromium on the page's origin |
 | Liquid's replacement policy | Elements v23.3.4 has opt-in RBF only (BIP125), no `-mempoolfullrbf`: a transaction not signalling RBF isn't replaced, and the first seen wins | `elementsd -help` of the binary on this machine |
-| Liquid's fee | 0.1 sat/vB; a 3,766-vbyte confidential transaction paid 377 sats | Blockstream's Liquid API, fee estimates and a block's transaction |
+| Liquid's fee | 0.1 sat per discounted vbyte. 1 input and 2 outputs: 1,330 vbytes, 214 discounted, 22 sats; 18 inputs and 5 outputs: 1,555 discounted, 156 sats | Blockstream's Liquid API: fee estimates, and `discount_vsize` and `fee` of a block's transactions |
 
 **UNVERIFIED:**
 
