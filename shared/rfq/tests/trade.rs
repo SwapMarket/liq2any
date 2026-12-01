@@ -104,28 +104,32 @@ fn the_taker_checks_every_field_of_the_makers_coins() {
 }
 
 #[test]
-fn the_maker_honours_the_price_at_acceptance_within_its_tolerance() {
+fn the_maker_settles_when_the_trade_covers_its_hedge_within_its_tolerance() {
+    // Bitfinex at 60,804 mid; the ask walked for 0.0164 BTC is 60,810 (1 bp above), the bid 60,798 (1 bp below).
+    let (ask, bid) = (60_810 * 100_000_000, 60_798 * 100_000_000);
     let fair = trade_get(TradeSide::Buy, GIVE, MID, 25).unwrap();
-    let check = |s: &TradeSigned, maker_mid: u64, now_ms: u64| check_trade_price(TradeSide::Buy, GIVE, s, 25, maker_mid, 5, now_ms);
-    // The taker priced at the same mid the maker recorded, and its message took 4 seconds: the maker must sign.
-    check(&signed(fair, MID, NOW_MS), MID, NOW_MS + 4_000).unwrap();
-    // The page's feed read a mid 3 bps lower than the maker's: within 5 bps, so still honoured.
-    let lower = MID - MID / 10_000 * 3;
-    check(&signed(trade_get(TradeSide::Buy, GIVE, lower, 25).unwrap(), lower, NOW_MS), MID, NOW_MS).unwrap();
-    // 8 bps lower: more than the tolerance, declined.
-    let far = MID - MID / 10_000 * 8;
-    assert_eq!(check(&signed(trade_get(TradeSide::Buy, GIVE, far, 25).unwrap(), far, NOW_MS), MID, NOW_MS), Err(Refused::BadAmounts));
+    let buy = |s: &TradeSigned, hedge: u64, tol: u32, now_ms: u64| check_trade_price(TradeSide::Buy, GIVE, s, 25, hedge, tol, now_ms);
+    // The taker priced at the mid plus 25 bps, the maker can buy back at 1 bp over the mid: covered, even with no tolerance.
+    buy(&signed(fair, MID, NOW_MS), ask, 0, NOW_MS + 4_000).unwrap();
+    // The book moved: the ask walked for the size is now 30 bps over the mid, more than the spread. Not covered with no tolerance;
+    // covered with 10 bps.
+    let moved = MID + MID / 10_000 * 30;
+    assert_eq!(buy(&signed(fair, MID, NOW_MS), moved, 0, NOW_MS), Err(Refused::BadAmounts));
+    buy(&signed(fair, MID, NOW_MS), moved, 10, NOW_MS).unwrap();
     // A `get` that isn't what its own mid gives, even by one sat.
-    assert_eq!(check(&signed(fair + 1, MID, NOW_MS), MID, NOW_MS), Err(Refused::BadAmounts));
-    // Accepted 11 seconds ago, or in the future beyond the clock skew allowed: stale.
-    assert_eq!(check(&signed(fair, MID, NOW_MS), MID, NOW_MS + MAX_TRADE_ACCEPT_AGE_MS + 1), Err(Refused::Stale));
-    assert_eq!(check(&signed(fair, MID, NOW_MS + 200_000), MID, NOW_MS), Err(Refused::Stale));
-    // A taker selling is held to the bid side the same way.
+    assert_eq!(buy(&signed(fair + 1, MID, NOW_MS), ask, 100, NOW_MS), Err(Refused::BadAmounts));
+    // Accepted more than 10 seconds before, or in the future beyond the clock skew allowed: stale.
+    assert_eq!(buy(&signed(fair, MID, NOW_MS), ask, 100, NOW_MS + MAX_TRADE_ACCEPT_AGE_MS + 1), Err(Refused::Stale));
+    assert_eq!(buy(&signed(fair, MID, NOW_MS + 200_000), ask, 100, NOW_MS), Err(Refused::Stale));
+    // A taker selling is held to the bid the maker can sell at.
     let sold = trade_get(TradeSide::Sell, 1_640_000, MID, 25).unwrap();
-    check_trade_price(TradeSide::Sell, 1_640_000, &signed(sold, MID, NOW_MS), 25, MID, 5, NOW_MS).unwrap();
-    let rich = MID + MID / 10_000 * 8;
-    let greedy = signed(trade_get(TradeSide::Sell, 1_640_000, rich, 25).unwrap(), rich, NOW_MS);
-    assert_eq!(check_trade_price(TradeSide::Sell, 1_640_000, &greedy, 25, MID, 5, NOW_MS), Err(Refused::BadAmounts));
+    check_trade_price(TradeSide::Sell, 1_640_000, &signed(sold, MID, NOW_MS), 25, bid, 0, NOW_MS).unwrap();
+    let crashed = MID - MID / 10_000 * 40;
+    assert_eq!(check_trade_price(TradeSide::Sell, 1_640_000, &signed(sold, MID, NOW_MS), 25, crashed, 10, NOW_MS), Err(Refused::BadAmounts));
+    check_trade_price(TradeSide::Sell, 1_640_000, &signed(sold, MID, NOW_MS), 25, crashed, 20, NOW_MS).unwrap();
+    // Nonsense refused.
+    assert_eq!(buy(&signed(fair, MID, NOW_MS), 0, 10, NOW_MS), Err(Refused::BadAmounts));
+    assert_eq!(buy(&signed(fair, MID, NOW_MS), ask, 10_000, NOW_MS), Err(Refused::BadAmounts));
 }
 
 #[test]

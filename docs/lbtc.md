@@ -61,8 +61,10 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
    outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the mid it used and the
    moment it saw it.
 5. **The maker settles at once** (the user's decision, 2026-12-01). It checks every output it can read against the terms, and the
-   price against its own record of Bitfinex's mid at the acceptance's moment (`rules::check_trade_price`): the moment no older
-   than 10 seconds, and the price within a small tolerance for the two feeds. If those hold, it has no choice left: it signs
+   price against what it can hedge at, from its own record of Bitfinex's book at the acceptance's moment
+   (`rules::check_trade_price`, the user's decision, 2026-12-01): the ask walked for the size when the taker buys L-BTC, the bid
+   when it sells. The moment must be no older than 10 seconds, and the trade must cover that hedge within the maker's tolerance,
+   in basis points, a setting in its own config. If those hold, it has no choice left: it signs
    last, broadcasts, and hedges as soon as its node accepts the broadcast, without waiting for a confirmation (section 4).
 6. **The cancel:** if the transaction isn't in the mempool within 15 seconds of the acceptance, the page spends the taker's input
    back to the taker. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.

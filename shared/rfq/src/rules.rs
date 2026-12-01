@@ -411,22 +411,30 @@ pub fn check_trade_ready(prepare: &TradePrepare, ready: &TradeReady, now: u64) -
     Ok(())
 }
 
-/// The maker's check of the price a taker accepted at, before it signs. `now_ms` is the maker's clock, `maker_mid` Bitfinex's mid
-/// at the acceptance's `at` in the maker's own record, `tolerance_bps` how far the two feeds may differ. Within those, the maker
-/// must sign: declining then is the abandonment the page records.
-pub fn check_trade_price(side: TradeSide, give: u64, signed: &TradeSigned, spread_bps: u32, maker_mid: u64, tolerance_bps: u32, now_ms: u64) -> Result<(), Refused> {
+/// The maker's check of the price a taker accepted at, before it signs (the user's decision, 2026-12-01). `hedge` is the price the
+/// maker could hedge at the acceptance's `at`, from its own record of Bitfinex's book: the ask walked for the size when the taker
+/// buys L-BTC (the maker buys it back), the bid when the taker sells (the maker sells it on), in L-USDt base units per BTC.
+/// `tolerance_bps`, the maker's own setting, is how far the trade may fall short of that hedge. Within those, and no older than
+/// `MAX_TRADE_ACCEPT_AGE_MS`, the maker must settle and hedge at once: declining then is the abandonment the page records.
+pub fn check_trade_price(side: TradeSide, give: u64, signed: &TradeSigned, spread_bps: u32, hedge: u64, tolerance_bps: u32, now_ms: u64) -> Result<(), Refused> {
     if signed.at > now_ms + MAX_CLOCK_SKEW_SECS * 1_000 || now_ms > signed.at + MAX_TRADE_ACCEPT_AGE_MS {
         return Err(Refused::Stale);
     }
-    let fair = trade_get(side, give, maker_mid, spread_bps).ok_or(Refused::BadAmounts)?;
     // The taker's own arithmetic, at the mid it saw: it must be what it signed for.
     if trade_get(side, give, signed.mid.0, spread_bps) != Some(signed.get.0) {
         return Err(Refused::BadAmounts);
     }
-    if u128::from(signed.get.0) * 10_000 > u128::from(fair) * (10_000 + u128::from(tolerance_bps)) {
+    let (give, get, hedge, tol) = (u128::from(give), u128::from(signed.get.0), u128::from(hedge), u128::from(tolerance_bps));
+    if hedge == 0 || tol >= 10_000 {
         return Err(Refused::BadAmounts);
     }
-    Ok(())
+    let covered = match side {
+        // The maker receives `give` L-USDt and buys back `get` sats at the ask: give >= get * ask * (1 - tol).
+        TradeSide::Buy => give * COIN * 10_000 >= get * hedge * (10_000 - tol),
+        // The maker pays `get` L-USDt and sells the `give` sats at the bid: get <= give * bid * (1 + tol).
+        TradeSide::Sell => get * COIN * 10_000 <= give * hedge * (10_000 + tol),
+    };
+    covered.then_some(()).ok_or(Refused::BadAmounts)
 }
 
 /// A trade offer's sides: each at most once, with sensible limits.
