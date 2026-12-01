@@ -80,7 +80,7 @@ Liquid's fee is 0.1 sat per discounted vbyte (Blockstream's estimates, 2026-12-0
 leaves out most of the confidential proofs (`discount_vsize` in Blockstream's API): a transaction of 1 input and 2 outputs, the
 shape of a cancel, was 1,330 vbytes but 214 discounted, and paid 22 sats. So a cancel costs about 20 to 30 sats, a couple of
 cents, and the swap, with 2 to 4 inputs and 4 to 5 outputs (about 400 to 600 discounted vbytes), about 40 to 60 sats. The maker pays
-the swap's fee from its spread or the taker pays it as an output, a choice for the user (section 7).
+the swap's fee, inside its spread (section 7).
 
 ### 3.4 Confidentiality
 
