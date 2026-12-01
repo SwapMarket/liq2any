@@ -142,9 +142,15 @@ standing offers.
 
 ## 7. Decisions for the user
 
-1. **Who pays the swap's Liquid fee:** the maker, inside its spread (simplest for the taker), or the taker, as an output.
-2. **The cancel window:** 15 seconds, or longer for slow phones (a longer window is a longer option for the maker).
-3. **The abandonment record:** shown in the book only, or also used to drop makers from the vetted list automatically.
-4. **A bond:** not now (recommended), or a Simplicity bond forfeited on abandonment.
+Decided by the user, 2026-12-01:
+
+1. **The swap's Liquid fee:** paid by the maker, inside its spread. (A cancel's fee is the taker's, from the page's key.)
+2. **The cancel window:** 15 seconds.
+3. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
+4. **A bond:** none.
+6. **How the taker's side is signed:** by the page's key. The taker sends L-BTC or L-USDt to a one-time address the page holds,
+   with any wallet, as a plain send; the page then makes the swap and pays the taker's own Liquid address. One extra Liquid
+   transaction (about a minute, a few sats); the recovery file keeps the key, as for swaps. Signing in the taker's own wallet,
+   which few Liquid wallets can, is left for later.
 5. **Scope of the first version:** decided (the user, 2026-12-01): **L-BTC ↔ L-USDt alone.** Chaining with USDT0 (section 2)
    comes later.
