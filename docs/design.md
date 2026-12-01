@@ -549,6 +549,13 @@ connected wallet on Arbitrum, adding only what the ETH the composer kept falls s
 has already done either, the page says so. Executing a verified message, the endpoint's retry and the `OFTReceived` check are not
 built: for those the page shows Scan's status and links Scan.
 
+**Estimates without a wallet (2026-12-01).** Every route, out and in, is quoted before a wallet is connected or an address entered,
+with stand-in addresses in the dry quotes, which create nothing: Foundry's second test account on EVM chains and as NEAR Intents'
+refund address (1Click refuses a burn address), and on Stellar an account that held a USDC trustline. The form marks the result as
+an estimate. Checked live that day for all 55 targets and the 37 ways in left. When no route can quote, the button says why before it asks
+for a wallet. USDC on HyperEVM and on Stellar are destinations only: NEAR Intents doesn't take HyperEVM's in, and wants a memo
+deposit from Stellar, which the page refuses.
+
 ### 6.5 Test networks
 
 - Amoy with the stand-in token: the atomic swap only.

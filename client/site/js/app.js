@@ -175,7 +175,7 @@ function hubGroups(side, close) {
     h('small', {}, note));
   return [
     h('h4', {}, 'On Liquid'), h('div', { class: 'pick-list' }, item('liquid', 'L-USDt · Liquid', h('span', { class: 'good-text' }, 'Atomic swap'))),
-    h('h4', {}, 'On Polygon'), h('div', { class: 'pick-list' }, item('here', `${NETWORK.tokenName} · Polygon`, 'Your Polygon wallet')),
+    h('h4', {}, 'On Polygon'), h('div', { class: 'pick-list' }, item('here', `${NETWORK.tokenName} · Polygon`, h('span', { class: 'good-text' }, 'Atomic swap'))),
   ];
 }
 
@@ -186,8 +186,8 @@ function pickTarget() {
   // Each route by name, a custodial one marked in red; a target only a custodial route reaches gets a red edge too.
   const custodial = (text) => h('span', { class: 'custodial' }, text);
   const via = (t) => (t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
-    : [[t.eid && 'USDT0 bridge', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
-      t.oneclick && (t.eid || t.cctp !== undefined || t.chain === 'pol') && ' or ', t.oneclick && custodial('NEAR Intents')].filter(Boolean));
+    : [[t.eid && 'USDT0 bridge', t.mesh && 'USDT0 bridge and Legacy Mesh', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
+      t.oneclick && R.nonCustodialRoute(t) && ' or ', t.oneclick && custodial('NEAR Intents')].filter(Boolean));
   const item = (t) => h('button', { class: `pick-item${currentPair().to === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
@@ -197,7 +197,7 @@ function pickTarget() {
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialRoute(a)) - Number(b !== R.HERE && !R.nonCustodialRoute(b))).map(item))];
   dialog.append(...[
     h('h3', {}, 'You receive'),
-    h('p', { class: 'note' }, 'The swap itself is atomic and pays USDT0 to your Polygon wallet. Anything else is a second step from that wallet, through a bridge you trust instead.'),
+    h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. Anything else is a second step from that wallet, through a bridge you trust instead.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     hubGroups('to', close),
     group('USDT, issued by Tether', R.TARGETS.filter((t) => t.token === 'USDT')),
@@ -234,7 +234,7 @@ function pickSource() {
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
   dialog.append(...[
     h('h3', {}, 'You send'),
-    h('p', { class: 'note' }, 'The swap to Liquid is atomic, from USDT0 in your Polygon wallet. From anything else, the USDT0 first arrives there: sent by your wallet through USDT0\'s own bridge or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
+    h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     hubGroups('from', close),
     group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
@@ -338,13 +338,15 @@ function unitsIn(text, decimals) {
 
 // The inbound leg's dry quote: what arrives as USDT0 on Polygon, a moment after the form settles.
 function quoteInboundSoon(src, amount, refundTo) {
-  const key = `${src.id}|${amount}|${refundTo}|${wallet?.address}`;
+  // Before a wallet is connected, a stand-in is the Polygon recipient: the quote is only an estimate, and creates nothing.
+  const to = wallet?.address ?? R.STAND_IN.evm;
+  const key = `${src.id}|${amount}|${refundTo}|${to}`;
   if (onward.inbound?.key === key || onward.inPending === key) return;
   clearTimeout(onward.inTimer);
   onward.inTimer = setTimeout(async () => {
     onward.inPending = key;
     try {
-      onward.inbound = { key, ...(await R.quoteInbound(src, amount.toString(), wallet.address, refundTo, legDeps())) };
+      onward.inbound = { key, ...(await R.quoteInbound(src, amount.toString(), to, refundTo, legDeps())) };
     } catch (e) {
       onward.inbound = { key, options: [], errors: [e.message] };
     } finally {
@@ -933,8 +935,8 @@ function quoteLegSoon(t, amount, recipient) {
   onward.timer = setTimeout(async () => {
     onward.pending = key;
     try {
-      // A dry quote creates nothing, so before a wallet is connected an EVM recipient can stand in as the refund address.
-      const refundTo = wallet?.address ?? (t.format === 'evm' ? recipient : null);
+      // A dry quote creates nothing, so before a wallet is connected an EVM recipient, or else a stand-in, is the refund address.
+      const refundTo = wallet?.address ?? (t.format === 'evm' ? recipient : R.REFUND_STAND_IN);
       const got = await R.quoteLeg(t, amount, recipient, refundTo, legDeps());
       onward.leg = { key, ...got };
     } catch (e) {
@@ -1588,8 +1590,8 @@ function updateForm() {
   const refundTo = inbound ? ui.refund.trim() || ownRefund : '';
   const refundProblem = inbound && refundTo ? R.addressProblem(src, refundTo, W.polygon_address_problem) : '';
   const refundQuote = refundTo || (inbound ? R.STAND_IN[src.format] ?? '' : '');
-  if (inbound && wallet && srcAmount > 0n && refundQuote && !refundProblem) quoteInboundSoon(src, srcAmount, refundQuote);
-  const inQuote = inbound && wallet && onward.inbound?.key === `${src.id}|${srcAmount}|${refundQuote}|${wallet.address}` ? onward.inbound : null;
+  if (inbound && srcAmount > 0n && refundQuote && !refundProblem) quoteInboundSoon(src, srcAmount, refundQuote);
+  const inQuote = inbound && onward.inbound?.key === `${src.id}|${srcAmount}|${refundQuote}|${wallet?.address ?? R.STAND_IN.evm}` ? onward.inbound : null;
   // The route in chosen from the alternatives, or the first: one without custody, else the most arriving.
   const inBest = inQuote?.options.find((o) => o.route === ui.inRoute) ?? inQuote?.options[0];
   // Only NEAR Intents refunds to an address on the source chain; a route without custody stays in the taker's own wallet.
@@ -1639,7 +1641,9 @@ function updateForm() {
   const walletless = ui.direction === 'L2P' && !onwards && !wallet && !noLiquid;
   const polygonTo = walletless ? ui.polygonTo.trim() : '';
   const polygonToProblem = polygonTo ? W.polygon_address_problem(polygonTo) : '';
-  form.connects = !wallet && !polygonTo;
+  // When no route can quote this (an amount under a route's minimum, say), saying why comes before asking for a wallet.
+  const refused = (inbound && inQuote && !inBest) || (onwards && leg && !best);
+  form.connects = !wallet && !polygonTo && !refused;
   form.direct = direct;
   setText(form.title, noLiquid ? (ui.direction === 'L2P' ? 'Send from Polygon' : 'Bring to Polygon') : 'Create Atomic Swap');
   // With no Liquid leg, nothing here is the atomic swap: the subtitle and the hero below the form are about that, so they step aside.
@@ -1663,7 +1667,8 @@ function updateForm() {
   setPolygonToNote(!!polygonTo);
   const ready = form.connects || (agreed && !overHeld && !gasShort && !polygonToProblem && filled && (!noLiquid || direct) && (!needsAddress || (ui.to.trim() && !toProblem)) && (!onwards || (recipient && !recipientProblem && legReady))
     && (!inbound || (inBest && (!needsRefund || (refundTo && !refundProblem)))));
-  const label = form.connects ? 'Connect a Polygon wallet'
+  // From another EVM chain the one wallet sends there and receives on Polygon; from elsewhere it only receives on Polygon.
+  const label = form.connects ? (inbound && src.format === 'evm' && src.chain !== 'pol' ? 'Connect an EVM wallet' : 'Connect a Polygon wallet')
     : noLiquid && !direct ? (ui.direction === 'L2P' ? 'Choose what you receive' : 'Choose what you send')
     : !hasAmount ? 'Enter an amount'
     : polygonToProblem ? polygonToProblem.replace(/\.$/, '')
@@ -1725,9 +1730,10 @@ function updateForm() {
     const quoted = ui.direction === 'L2P' ? leg : inQuote;
     const named = quoted && !quoted.options.length && quoted.mins?.length ? quoted.mins.reduce((a, b) => (b < a ? b : a)) : null;
     const min = named && (!known || named > known) ? named : known;
-    // The exact balance, not rounded, so Max sends all of it.
-    const max = ui.direction === 'L2P' ? holdsPolygon : heldUnits;
-    form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true } : null;
+    // The exact balance, not rounded, so Max sends all of it; before a wallet says what it holds, the most one swap may move.
+    const held = ui.direction === 'L2P' ? holdsPolygon : heldUnits;
+    const max = held ?? (NETWORK.name === 'mainnet' ? BigInt(W.mainnet_max_per_swap()) : null);
+    form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true, cap: held == null } : null;
   }
   form.links.hidden = !form.limits || (inbound && !direct);
   form.minLabel.hidden = form.sendMin.hidden = !form.limits?.min;
@@ -1756,7 +1762,7 @@ function updateForm() {
   ]);
   if (form.limits?.direct) {
     if (form.limits.min) setText(form.sendMin, limitText(form.limits.min), 'The least the routes without custody take');
-    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
+    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), form.limits.cap ? `The most one swap may move.${!wallet && (ui.direction === 'L2P' || src.format === 'evm') ? ' Connect a wallet to cap it at what you hold.' : ''}` : `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
   } else if (form.limits) {
     setText(form.sendMin, limitText(form.limits.min), 'The smallest order the makers shown below can fill');
     setText(form.sendMax, limitText(form.limits.max), form.limits.capped

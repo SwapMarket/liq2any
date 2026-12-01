@@ -40,7 +40,7 @@ use std::str::FromStr;
 use liq2any_chain::evm::{from_hex, to_hex, Address as EvmAddress};
 use liq2any_chain::liquid::{
     build_swap_spend, keypair_from, lbtc, random32, read_output, sign_keypath, usdt, use_network, Coin, NetworkConfig,
-    SecretCoin, LIQUID_MAINNET_GENESIS, MAINNET_USDT,
+    SecretCoin, LIQUID_MAINNET_GENESIS, MAINNET_MAX_PER_SWAP, MAINNET_USDT,
 };
 use liq2any_chain::polygon::{approve_call, claim_call, lock_call, lock_id as id_of, refund_call, Lock, State as LockState};
 use liq2any_chain::swap::{answer_claim_with, EarlyRefund, swap_address, swap_output, taker_fee_address, SignedClaim, TakerClaim};
@@ -227,6 +227,12 @@ fn payout_address(address: &str) -> Res<Address> {
         return Err("Use a confidential address, so the amount stays hidden.".into());
     }
     Ok(a)
+}
+
+/// The most one swap may move on mainnet, in USDT0 base units: the page's Max where no maker or wallet sets a smaller one.
+#[wasm_bindgen]
+pub fn mainnet_max_per_swap() -> String {
+    MAINNET_MAX_PER_SWAP.to_string()
 }
 
 /// What is wrong with an address to be paid at, or nothing.

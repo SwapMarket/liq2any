@@ -81,15 +81,22 @@ export const TARGETS = [
 ];
 
 // Stand-in recipients, only to show an estimate before the taker enters an address: a dry quote creates nothing. Each was accepted
-// by 1Click's quote on 2026-11-28. None for Stellar, whose recipient needs a USDC trustline, so only a real one can be quoted.
+// by 1Click's quote on 2026-11-28, EVM and Stellar on 2026-12-01. A Stellar recipient needs a USDC trustline, so its stand-in is an
+// account that held one then (found on Horizon; Circle's issuer is refused); if it drops it, Stellar shows no estimate until an
+// address is entered, as before.
 export const STAND_IN = {
+  evm: '0x70997970C51812dc3A010C7d01b50e0d17dc79C8', // Foundry's second test account, accepted on 2026-12-01
   tron: 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi',
   solana: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
   ton: 'EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N',
   aptos: '0x0000000000000000000000000000000000000000000000000000000000000001',
   near: 'near',
   sui: '0x0000000000000000000000000000000000000000000000000000000000000005',
+  stellar: 'GA2227KIWUQ4WBKNLR53PUFJFX6G5ERZQFMAQWS3FBERXB7QNUEOLCMO',
 };
+// The refund address for NEAR Intents' dry quotes before a wallet is connected: a dry quote creates nothing, and 1Click refuses a
+// burn address (2026-12-01), so Foundry's well-known second test account. A real quote always takes the wallet's own.
+export const REFUND_STAND_IN = STAND_IN.evm;
 export const RECIPIENT_NOTE = { stellar: 'It needs a trustline for USDC, or NEAR Intents can\'t pay it.' };
 
 // The default: USDT0 on Polygon itself, which the atomic swap pays.
@@ -439,7 +446,10 @@ for (const t of TARGETS) if ((t.token === 'USDC' || t.token === 'EURC') && CCTP_
 TARGETS.find((t) => t.id === 'usdc-pol').uniIn = true;
 
 // What a P→L swap can start from: USDT0 on Polygon itself, a token a route without custody brings in, or one NEAR Intents takes in.
-export const SOURCES = TARGETS.filter((t) => t.oneclick || t.cctpIn || t.uniIn);
+// NEAR Intents pays out to these but takes nothing in from them (2026-12-01): HyperEVM's USDC "is not supported as origin asset", and
+// Stellar's wants a deposit with a memo, which the page refuses (oneclick.js checkQuote).
+const ONECLICK_PAYS_ONLY = new Set(['usdc-hyperevm', 'usdc-stellar']);
+export const SOURCES = TARGETS.filter((t) => (t.oneclick && !ONECLICK_PAYS_ONLY.has(t.id)) || t.cctpIn || t.uniIn);
 export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn || !!t.uniIn;
 
 // CCTP from `domain` to Polygon, fast: Circle's fee in basis points, rounded up, and the forwarding service's "high" tier.
