@@ -9,9 +9,12 @@
 //! - [`relay`]: a small client for talking to relays.
 //! - [`taker`]: the taker's side of a negotiation.
 //! - [`mock_relay`]: a local relay for tests, which can also misbehave.
+//! - [`book`]: Bitfinex's BTC/USDt book and its liveness, for L-BTC trades; [`bitfinex`]: the maker's live connection to it.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "native")]
+pub mod bitfinex;
 pub mod book;
 pub mod messages;
 #[cfg(feature = "native")]

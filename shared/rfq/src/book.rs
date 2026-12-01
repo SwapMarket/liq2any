@@ -311,3 +311,141 @@ mod tests {
         assert!(short.at(1_500).is_none());
     }
 }
+
+/// When the feed counts as live (the user's decision, 2026-12-01, docs/lbtc.md section 4): a ping every `ping_every_ms`, each
+/// answered within `pong_within_ms`, and never `silent_ms` without a message; the record kept for `keep_ms`.
+#[derive(Debug, Clone, Copy)]
+pub struct FeedConfig {
+    pub ping_every_ms: u64,
+    pub pong_within_ms: u64,
+    pub silent_ms: u64,
+    pub keep_ms: u64,
+}
+
+impl Default for FeedConfig {
+    fn default() -> Self {
+        Self { ping_every_ms: 1_000, pong_within_ms: 2_000, silent_ms: 5_000, keep_ms: 120_000 }
+    }
+}
+
+/// What the connection must do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Do {
+    Send(String),
+    /// Drop the connection and open a new one: stale, out of sync, or refused.
+    Reconnect,
+}
+
+/// The feed's logic, with no I/O: the connection gives it what arrives and the local clock in milliseconds, and does what it
+/// says. It keeps the book, the record, and Bitfinex's clock, from pongs.
+#[derive(Debug)]
+pub struct Feed {
+    cfg: FeedConfig,
+    book: Book,
+    history: History,
+    chan: Option<String>,
+    synced: bool,
+    /// Bitfinex's milliseconds less ours, from the latest pong.
+    offset: Option<i64>,
+    heard: u64,
+    last_ping: u64,
+    pending: Option<u64>,
+}
+
+impl Feed {
+    pub fn new(cfg: FeedConfig) -> Self {
+        Self { cfg, book: Book::default(), history: History::new(cfg.keep_ms), chan: None, synced: false, offset: None, heard: 0, last_ping: 0, pending: None }
+    }
+
+    fn break_off(&mut self) -> Option<Do> {
+        self.history.broken();
+        self.synced = false;
+        Some(Do::Reconnect)
+    }
+
+    /// A new connection: what to send first. The record starts over, since nothing in between was seen.
+    pub fn opened(&mut self, local: u64) -> Vec<String> {
+        self.book = Book::default();
+        self.history.broken();
+        (self.chan, self.synced, self.pending) = (None, false, None);
+        (self.heard, self.last_ping) = (local, local);
+        vec![
+            r#"{"event":"conf","flags":163840}"#.to_string(),
+            r#"{"event":"subscribe","channel":"book","symbol":"tBTCUST","prec":"P0","len":"25"}"#.to_string(),
+        ]
+    }
+
+    /// A text message from Bitfinex, at our `local` milliseconds.
+    pub fn on_text(&mut self, local: u64, text: &str) -> Option<Do> {
+        self.heard = local;
+        if text.starts_with('{') {
+            let v: serde_json::Value = serde_json::from_str(text).ok()?;
+            match v["event"].as_str() {
+                Some("subscribed") if v["channel"] == "book" && v["symbol"] == "tBTCUST" => self.chan = Some(v["chanId"].to_string()),
+                Some("pong") if v["cid"].as_u64().is_some() && v["cid"].as_u64() == self.pending => {
+                    let sent = self.pending.take()?;
+                    let ts = v["ts"].as_u64()?;
+                    // Halfway through the round trip is when Bitfinex stamped it.
+                    let offset = ts as i64 - (sent + local.saturating_sub(sent) / 2) as i64;
+                    self.offset = Some(offset);
+                    self.history.alive(ts);
+                }
+                Some("error") => return self.break_off(),
+                Some("conf") if v["status"] != "OK" => return self.break_off(),
+                _ => {}
+            }
+            return None;
+        }
+        let chan = self.chan.as_deref()?;
+        if !text.strip_prefix('[').is_some_and(|t| t.starts_with(chan) && t[chan.len()..].starts_with(',')) {
+            return None;
+        }
+        match self.book.read(text) {
+            Ok(Msg::Changed(at)) => {
+                self.synced = true;
+                self.history.record(at, self.book.top());
+                None
+            }
+            Ok(Msg::Checksum { ok: false, .. }) => self.break_off(),
+            Ok(Msg::Checksum { at, ok: true }) | Ok(Msg::Heartbeat(at)) => {
+                self.history.alive(at);
+                None
+            }
+            Err(_) => self.break_off(),
+        }
+    }
+
+    /// Called often (every few hundred milliseconds): pings, and notices a feed gone quiet or a pong that never came.
+    pub fn on_tick(&mut self, local: u64) -> Option<Do> {
+        if local.saturating_sub(self.heard) > self.cfg.silent_ms {
+            return self.break_off();
+        }
+        if let Some(sent) = self.pending {
+            if local.saturating_sub(sent) > self.cfg.pong_within_ms {
+                return self.break_off();
+            }
+        } else if local.saturating_sub(self.last_ping) >= self.cfg.ping_every_ms {
+            (self.pending, self.last_ping) = (Some(local), local);
+            return Some(Do::Send(format!(r#"{{"event":"ping","cid":{local}}}"#)));
+        }
+        None
+    }
+
+    /// Bitfinex's time now, in milliseconds, once a pong has given its clock.
+    pub fn bitfinex_now(&self, local: u64) -> Option<u64> {
+        u64::try_from(local as i64 + self.offset?).ok()
+    }
+
+    /// The book now, if live: synced, and heard from within `silent_ms`.
+    pub fn live(&self, local: u64) -> Option<&Top> {
+        if !self.synced {
+            return None;
+        }
+        self.history.now(self.bitfinex_now(local)?, self.cfg.silent_ms)
+    }
+
+    /// The book as it was at `at`, Bitfinex's milliseconds, if the record was unbroken then.
+    pub fn at(&self, at: u64) -> Option<&Top> {
+        self.history.at(at)
+    }
+}
