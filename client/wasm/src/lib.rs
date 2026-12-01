@@ -1366,3 +1366,200 @@ pub fn build_lz_receive_call(src_eid: u32, sender: &str, nonce: &str, receiver: 
 pub fn keccak_text(text: &str) -> String {
     data(&liq2any_chain::evm::keccak256(text.as_bytes()))
 }
+
+// ---- Trades on Liquid: L-BTC against L-USDt in one transaction (docs/lbtc.md) ----
+// The page keeps a one-time key for the taker's coins, reads Bitfinex's book through `BookFeed`, prices live with `trade_get`,
+// builds and signs the trade with `build_trade`, and cancels with `build_trade_cancel`. What arrives, and any change, pays the
+// taker's own address, so nothing stays on the one-time key.
+
+/// A one-time key for a trade's coins: `{ secret, blinding, address }`, the address confidential. Kept like a swap's keys.
+#[wasm_bindgen]
+pub fn new_trade_key() -> Result<String, String> {
+    let (key, blinding) = (random32()?, random32()?);
+    let w = liq2any_chain::liquid::Wallet { key: keypair_from(&key)?, blinding: SecretKey::from_slice(&blinding).map_err(|e| e.to_string())? };
+    Ok(json!({ "secret": hex(&key), "blinding": hex(&blinding), "address": w.address().to_string() }).to_string())
+}
+
+fn trade_side(side: &str) -> Res<msg::TradeSide> {
+    match side {
+        "buy" => Ok(msg::TradeSide::Buy),
+        "sell" => Ok(msg::TradeSide::Sell),
+        _ => Err(format!("a trade is \"buy\" or \"sell\", not {side:?}")),
+    }
+}
+
+/// What the trade pays the taker, in base units, from Bitfinex's mid and the maker's spread: the same function the maker runs.
+#[wasm_bindgen]
+pub fn trade_get(side: &str, give: &str, mid: &str, spread_bps: u32) -> Result<String, String> {
+    let n = |s: &str| s.parse::<u64>().map_err(|_| format!("{s:?} isn't a whole number"));
+    liq2any_rfq::rules::trade_get(trade_side(side)?, n(give)?, n(mid)?, spread_bps).map(|g| g.to_string()).ok_or_else(|| "nothing to trade at that price".into())
+}
+
+/// A maker's trade offer from its event, or `null`: `{ maker, created_at, offer }`.
+#[wasm_bindgen]
+pub fn read_trade_offer(event: &str, network: &str, now: u64) -> Result<String, String> {
+    let Ok(event) = Event::from_json(event) else { return Ok("null".into()) };
+    let Some(offer) = wrap::read_trade_offer(&event, network, now) else { return Ok("null".into()) };
+    Ok(json!({ "maker": event.pubkey.to_hex(), "created_at": event.created_at.as_secs(), "offer": offer }).to_string())
+}
+
+/// The taker's check of a maker's firm offer against its request: the reason it fails, or "".
+#[wasm_bindgen]
+pub fn check_trade_ready(prepare: &str, ready: &str, now: u64) -> Result<String, String> {
+    let p: msg::TradePrepare = parse(prepare)?;
+    let r: msg::TradeReady = parse(ready)?;
+    Ok(liq2any_rfq::rules::check_trade_ready(&p, &r, now).err().map(|e| format!("{e:?}")).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct ParentCoin {
+    tx: String,
+    vout: u32,
+}
+
+#[derive(Deserialize)]
+struct TradeArgs {
+    secret: String,
+    blinding: String,
+    /// The one-time key's coins, by their parent transactions.
+    coins: Vec<ParentCoin>,
+    /// The maker's coins as its firm offer gives them, and their parent transactions in the same order.
+    maker_coins: Vec<msg::TradeCoin>,
+    maker_parents: Vec<String>,
+    maker_pay_to: String,
+    /// The taker's own address: what it gets, and its change, go there.
+    to: String,
+    side: String,
+    give: String,
+    get: String,
+    fee: String,
+    genesis: String,
+}
+
+fn one_time(secret_hex: &str, blinding_hex: &str) -> Res<liq2any_chain::liquid::Wallet> {
+    Ok(liq2any_chain::liquid::Wallet { key: keypair_from(&arr(secret_hex)?)?, blinding: secret(blinding_hex)? })
+}
+
+/// The trade, built and signed by the taker over everything: `{ tx, txid }`. Each of the maker's coins must open with the secrets
+/// its offer gave, against the parent transaction read from the chain, or nothing is built.
+#[wasm_bindgen]
+pub fn build_trade(args: &str) -> Result<String, String> {
+    use liq2any_chain::trade::{build, secrets_open, sign, Side, Terms};
+    let a: TradeArgs = parse(args)?;
+    let w = one_time(&a.secret, &a.blinding)?;
+    let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
+    if a.maker_coins.len() != a.maker_parents.len() {
+        return Err("one parent transaction is needed per maker's coin".into());
+    }
+    let mut maker_coins = vec![];
+    for (c, parent) in a.maker_coins.iter().zip(&a.maker_parents) {
+        let t = tx(parent)?;
+        if t.txid().to_string() != c.txid {
+            return Err("a maker's coin's parent isn't the transaction it names".into());
+        }
+        let out = t.output.get(c.vout as usize).ok_or("the maker named an output that isn't there")?.clone();
+        let s = simplicityhl::elements::TxOutSecrets::new(
+            AssetId::from_str(&c.asset).map_err(|e| e.to_string())?,
+            simplicityhl::elements::confidential::AssetBlindingFactor::from_str(&c.asset_bf).map_err(|e| e.to_string())?,
+            c.value.0,
+            simplicityhl::elements::confidential::ValueBlindingFactor::from_str(&c.value_bf).map_err(|e| e.to_string())?,
+        );
+        if !secrets_open(&out, &s) {
+            return Err("a maker's coin doesn't open with the secrets it gave".into());
+        }
+        maker_coins.push(SecretCoin { coin: Coin { outpoint: OutPoint::new(t.txid(), c.vout), out, height: None }, secrets: s });
+    }
+    let n = |s: &str| s.parse::<u64>().map_err(|_| format!("{s:?} isn't a whole number"));
+    let (give_asset, get_asset) = match trade_side(&a.side)? {
+        msg::TradeSide::Buy => (usdt(), lbtc()),
+        msg::TradeSide::Sell => (lbtc(), usdt()),
+    };
+    let terms = Terms { give_asset, give: n(&a.give)?, get_asset, get: n(&a.get)?, fee: n(&a.fee)? };
+    let to = payout_address(&a.to)?;
+    let maker_to = payout_address(&a.maker_pay_to)?;
+    let taker = Side { coins: coins.clone(), pay_to: to.clone(), change_to: to };
+    let maker = Side { coins: maker_coins, pay_to: maker_to.clone(), change_to: maker_to };
+    let (mut t, utxos) = build(&terms, &taker, &maker)?;
+    let mine: Vec<OutPoint> = coins.iter().map(|c| c.coin.outpoint).collect();
+    let script = w.address().script_pubkey();
+    sign(&mut t, &utxos, &mine, |s| (*s == script).then_some(w.key), genesis(&a.genesis)?)?;
+    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string())
+}
+
+#[derive(Deserialize)]
+struct CancelArgs {
+    secret: String,
+    blinding: String,
+    coins: Vec<ParentCoin>,
+    to: String,
+    genesis: String,
+}
+
+/// The cancel: every coin of the one-time key, paid to the taker's own address, with the fee from its L-BTC. It spends what the
+/// trade spends, so once a node has it the trade can't go, and the other way round. Also how the coins come back if no trade
+/// is made. `{ tx, txid }`.
+#[wasm_bindgen]
+pub fn build_trade_cancel(args: &str) -> Result<String, String> {
+    let a: CancelArgs = parse(args)?;
+    let w = one_time(&a.secret, &a.blinding)?;
+    let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
+    let to = payout_address(&a.to)?;
+    let script = w.address().script_pubkey();
+    let key_for = |s: &simplicityhl::elements::Script| (*s == script).then_some(w.key);
+    let g = genesis(&a.genesis)?;
+    let usdt_total: u64 = coins.iter().filter(|c| c.secrets.asset == usdt()).map(|c| c.secrets.value).sum();
+    let t = if usdt_total > 0 {
+        liq2any_chain::liquid::pay_from_coins_with(&coins, &to, key_for, vec![liq2any_chain::liquid::Payment { asset: usdt(), amount: usdt_total, address: to.clone() }], g)?
+    } else {
+        liq2any_chain::liquid::sweep_lbtc_with(&coins, &to, key_for, g)?
+    };
+    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string())
+}
+
+/// Bitfinex's book for the page, as the maker keeps it (`liq2any_rfq::book::Feed`): the page opens the WebSocket, passes every
+/// message and a tick with its clock in milliseconds, and does what comes back (`{"send": text}` or `{"reconnect": true}`).
+#[wasm_bindgen]
+pub struct BookFeed(liq2any_rfq::book::Feed);
+
+#[wasm_bindgen]
+impl BookFeed {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> BookFeed {
+        BookFeed(liq2any_rfq::book::Feed::new(Default::default()))
+    }
+
+    /// A new connection: the messages to send first, as a JSON list.
+    pub fn opened(&mut self, local: f64) -> String {
+        json!(self.0.opened(local as u64)).to_string()
+    }
+
+    fn todo(d: Option<liq2any_rfq::book::Do>) -> String {
+        match d {
+            Some(liq2any_rfq::book::Do::Send(text)) => json!({ "send": text }).to_string(),
+            Some(liq2any_rfq::book::Do::Reconnect) => json!({ "reconnect": true }).to_string(),
+            None => "null".into(),
+        }
+    }
+
+    pub fn text(&mut self, local: f64, text: &str) -> String {
+        Self::todo(self.0.on_text(local as u64, text))
+    }
+
+    pub fn tick(&mut self, local: f64) -> String {
+        Self::todo(self.0.on_tick(local as u64))
+    }
+
+    /// The book now, if live: `{ at, mid, bid, ask }` in base units (L-USDt per BTC) with Bitfinex's time, or `null`.
+    pub fn live(&self, local: f64) -> String {
+        let local = local as u64;
+        let (Some(top), Some(at)) = (self.0.live(local), self.0.bitfinex_now(local)) else { return "null".into() };
+        let Some(mid) = top.mid() else { return "null".into() };
+        json!({ "at": at, "mid": mid.to_string(), "bid": top.bids[0].0.to_string(), "ask": top.asks[0].0.to_string() }).to_string()
+    }
+}
+
+impl Default for BookFeed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
