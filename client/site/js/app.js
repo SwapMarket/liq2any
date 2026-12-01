@@ -224,12 +224,12 @@ function pickSource() {
   const dialog = h('dialog', { class: 'picker' });
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => { close(); pickToken('from', id); };
-  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'the USDT0 bridge' : t.meshIn ? 'the Legacy Mesh and USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
+  const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'USDT0 bridge' : t.meshIn ? 'Legacy Mesh + USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
   const via = (t) => [own(t), own(t) && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t), heldLine(t)),
-    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : sourceReachable(t) ? ['First ', ...via(t)] : 'Not reachable now'));
+    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : sourceReachable(t) ? ['First: ', ...via(t)] : 'Not reachable now'));
   // Sources a route without custody brings in come first in each group.
   const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];

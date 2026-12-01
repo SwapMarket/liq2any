@@ -231,3 +231,25 @@ fn tron_send_into_polygon_matches_a_real_one() {
     assert!(solana.contains("\"options\":\"0x00030100230300000000000000000000000000000007a1200000000000000000000001ed9842f408\""), "{solana}");
     assert!(build_mesh_in_send_call("0x00", "1", "1", "1", "1", wallet).is_err());
 }
+
+/// Delivering a verified LayerZero message, against `cast` and a real one: USDT0 from Arbitrum to Polygon, nonce 10922, delivered by
+/// LayerZero's executor on 2026-12-01 with these very origin, guid and message.
+#[test]
+fn delivery_calls_match_cast() {
+    let sender = "0x00000000000000000000000014e4a1b13bf7f943c8ff7c51fb60fa964a298d92";
+    let receiver = "0x6BA10300f0DC58B7a1e4c0e41f5daBb7D7829e13";
+    let guid = "0xb9f8011ae074a275accc3c6aef8689bb7ce10c4bcffafeb8a7e5e6da6f7445e2";
+    let message = "0x0000000000000000000000007cdfa2fa7fefa8153bb643c34783af52e44b5399000000006ee09e70";
+    let ours = build_lz_receive_call(30110, sender, "10922", receiver, guid, message).unwrap();
+    let hash = lz_payload_hash(guid, message).unwrap();
+    let stored = build_inbound_hash_call(receiver, 30110, sender, "10922").unwrap();
+    let Some(want) = cast(&["calldata", "lzReceive((uint32,bytes32,uint64),address,bytes32,bytes,bytes)", &format!("(30110,{sender},10922)"), receiver, guid, message, "0x"]) else {
+        eprintln!("cast not installed: skipped");
+        return;
+    };
+    assert_eq!(ours, want);
+    assert_eq!(hash, cast(&["keccak", &format!("{guid}{}", &message[2..])]).unwrap());
+    assert_eq!(stored, cast(&["calldata", "inboundPayloadHash(address,uint32,bytes32,uint64)", receiver, "30110", sender, "10922"]).unwrap());
+    assert!(build_lz_receive_call(30110, sender, "x", receiver, guid, message).is_err());
+    assert!(build_lz_receive_call(30110, sender, "1", receiver, "0x00", message).is_err());
+}

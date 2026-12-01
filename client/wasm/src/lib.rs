@@ -1316,6 +1316,50 @@ pub fn build_permit_call(owner: &str, spender: &str, value: &str, deadline: u64,
     )))
 }
 
+// ---- Delivering a verified LayerZero message: EndpointV2's `lzReceive` has no caller check, so anyone may deliver a message its
+// verifiers approved and its executor didn't (assumptions section 5.4). Checked 2026-12-01 against a delivered USDT0 message to
+// Polygon: the executor passed Scan's origin, guid and payload as they are, with no extra data, and the endpoint's stored hash read
+// zero once it was delivered.
+
+fn nonce_of(text: &str) -> Res<u128> {
+    text.trim().parse::<u64>().map(u128::from).map_err(|_| format!("bad nonce {text:?}"))
+}
+
+/// `inboundPayloadHash(receiver, srcEid, sender, nonce)` on the destination's endpoint: set when the message is verified, cleared
+/// when it is delivered.
+#[wasm_bindgen]
+pub fn build_inbound_hash_call(receiver: &str, src_eid: u32, sender: &str, nonce: &str) -> Result<String, String> {
+    use liq2any_chain::evm::{calldata, Word};
+    Ok(data(&calldata(
+        "inboundPayloadHash(address,uint32,bytes32,uint64)",
+        &[Word::Address(evm(receiver)?), Word::Uint(u128::from(src_eid)), Word::Bytes32(bytes32(sender)?), Word::Uint(nonce_of(nonce)?)],
+    )))
+}
+
+/// keccak-256 of guid ‖ message: what the endpoint stores for a verified message until it is delivered.
+#[wasm_bindgen]
+pub fn lz_payload_hash(guid: &str, message: &str) -> Result<String, String> {
+    let mut b = bytes32(guid)?.to_vec();
+    b.extend(from_hex(message.trim())?);
+    Ok(data(&liq2any_chain::evm::keccak256(&b)))
+}
+
+/// `lzReceive((srcEid, sender, nonce), receiver, guid, message, "")`: delivers it, run by whoever sends it.
+#[wasm_bindgen]
+pub fn build_lz_receive_call(src_eid: u32, sender: &str, nonce: &str, receiver: &str, guid: &str, message: &str) -> Result<String, String> {
+    let message = padded(&from_hex(message.trim())?);
+    let mut out = liq2any_chain::evm::selector("lzReceive((uint32,bytes32,uint64),address,bytes32,bytes,bytes)").to_vec();
+    for w in [abi_word(u128::from(src_eid)), bytes32(sender)?, abi_word(nonce_of(nonce)?), address_word(&evm(receiver)?), bytes32(guid)?] {
+        out.extend_from_slice(&w);
+    }
+    let first = 7 * 32;
+    out.extend_from_slice(&abi_word(first as u128));
+    out.extend_from_slice(&abi_word((first + message.len()) as u128));
+    out.extend(message);
+    out.extend_from_slice(&abi_word(0));
+    Ok(data(&out))
+}
+
 /// keccak-256 of a text's UTF-8 bytes, as 0x-hex: the hash CoW Protocol's order signs for its app data, computed here rather than
 /// taken from CoW's quote.
 #[wasm_bindgen]
