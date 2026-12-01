@@ -831,7 +831,7 @@ function cctpInCard(rec) {
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     rec.state === 'delivered' && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (rec.state === 'delivered') backToForm(); else { ui.inbound = null; render(); } } }, rec.state === 'delivered' ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+    inboundCloseButton(rec));
 }
 
 // ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
@@ -942,6 +942,17 @@ function deliverView({ stalledAt, hash, reader, chain, where, onSent }) {
     status);
 }
 
+// A way in the taker's own wallet sends: before anything is sent, Cancel forgets it; once sent, it can be hidden and History keeps it;
+// once there or back, Close.
+function inboundCloseButton(rec) {
+  const done = ['delivered', 'refunded'].includes(rec.state);
+  const started = rec.state !== 'start' || !!(rec.hash || rec.burn_hash || rec.cow_uid);
+  const onclick = done ? () => { saveInbound({ ...rec, closed: true }); backToForm(); }
+    : !started ? () => { forgetInbound(rec.id); backToForm(); }
+      : () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
+  return h('button', { class: 'btn quiet', id: 'inbound-close', onclick }, done ? 'Close' : !started ? 'Cancel' : 'Hide this. It stays in History');
+}
+
 function usdt0InCard(rec) {
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const c = src.oftIn;
@@ -974,7 +985,7 @@ function usdt0InCard(rec) {
     !delivered && deliverView({ stalledAt: rec.stalled_at, hash: rec.hash, reader: polygon, where: 'Polygon', onSent: (tx) => saveInbound({ ...loadInbound()[rec.id], deliver_tx: tx }) }),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered) backToForm(); else { ui.inbound = null; render(); } } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
+    inboundCloseButton(rec));
 }
 
 // ---- In without custody through the Legacy Mesh: the taker's wallet on Tron sends to USDT0's composer on Arbitrum, which sends
@@ -1240,7 +1251,7 @@ function meshInCard(rec) {
       h('button', { class: 'btn', id: 'connect-source-wallet', type: 'button', onclick: async () => { wallet = null; rememberWallet(null); await qrConnect(); render(); } }, `Connect your ${src.name} wallet with a QR code`),
     ], h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
-    h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered || rec.state === 'refunded') backToForm(); else { ui.inbound = null; render(); } } }, delivered || rec.state === 'refunded' ? 'Close' : 'Hide this. What was sent still arrives'));
+    inboundCloseButton(rec));
 }
 
 // The onward leg's quotes for what the form would deliver, fetched a moment after the form settles, so typing doesn't flood anyone.
