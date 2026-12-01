@@ -151,3 +151,20 @@ standing offers.
 4. **The cancel window:** 15 seconds.
 5. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
 6. **A bond:** none.
+
+## 8. Build order, on Liquid testnet first (the user's decision, 2026-12-01)
+
+Liquid testnet and its test L-USDt carry the coins; the testnet maker prices against Bitfinex's real `tBTCUST` book, since Bitfinex
+has no testnet. Each step is tested before the next, on the regtest harness the swap already uses.
+
+1. **The trade transaction**, in the shared chain code (`shared/chain/src/trade.rs`): from the taker's coins, the maker's coins
+   (with their amounts and blinding factors, as the quote gives them), the two payments and the maker's fee, an unsigned
+   transaction with every output blinded and no input signalling RBF; the taker's signatures; the maker's check of what it can
+   see (its inputs, its outputs, the fee, the output count); the maker's signatures. Built from `pay_from_coins_with`'s parts.
+   Unit tests, adversarial ones included, then a regtest run that confirms one.
+2. **The messages**, in RFQ v3: a trade request, a quote with the maker's inputs and output script, the taker-signed transaction,
+   and the maker's answer (broadcast, or declined with why).
+3. **The maker:** its signer signs a trade only after its own check; the daemon prices against Bitfinex, picks coins, answers,
+   broadcasts, and leaves a hedging hook. Regtest end to end.
+4. **The page:** the one-time address for the taker's coins, the quote, building and signing in WebAssembly, the 15-second watch
+   and the cancel, the abandonment record, Bitfinex's book beside the quote. Browser tests on regtest, then testnet by hand.
