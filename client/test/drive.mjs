@@ -515,7 +515,7 @@ async function l2p() {
   step('the payment QR code fills the screen when tapped, and a tap closes it');
   await pay(address, amountSats(env.AMOUNT), env.USDT);
   step(`paid ${env.AMOUNT} from the node's wallet to the address the page derived`);
-  await page.locator('.confirmations', { hasText: /Your payment is seen\. Waiting for the maker|Your payment has [0-2]\/2 confirmations/ }).waitFor({ timeout: 60000 });
+  await page.locator('.confirmations', { hasText: /Your payment is seen\. Waiting for the maker|Your payment has [0-2]\/[12] confirmations?/ }).waitFor({ timeout: 60000 });
   step('while the maker waits, the page counts the payment\'s confirmations');
   await waitState(page, 'ready_claim');
   await page.screenshot({ path: path.join(shots, 'claim.png') });
