@@ -5,6 +5,7 @@
 // 1Click's token list, GET /v0/tokens, 2026-11-28.
 
 import * as NE from './nonevm.js';
+import * as SM from './solmesh.js';
 
 export const POLYGON_OFT = '0x6BA10300f0DC58B7a1e4c0e41f5daBb7D7829e13';
 export const POLYGON_USDT0_ONECLICK = 'nep141:pol-0xc2132d05d31c914a87c6611c10748aeb04b58e8f.omdep.near';
@@ -730,19 +731,55 @@ const HOP2_IN_MARGIN = 2n;
 // 99,764. Used only to say what it costs before the wallet's own estimate.
 export const TRON_ENERGY = { approve: 99_764n, send: 250_000n };
 for (const t of TARGETS) if (t.id === 'usdt-tron') t.meshIn = { eid: 30420, chain: 'tron' };
+for (const t of TARGETS) if (t.id === 'usdt-sol') t.meshIn = { eid: 30168, chain: 'sol' };
 
 const padWord = (evmAddress) => `0x${'0'.repeat(24)}${evmAddress.slice(2).toLowerCase()}`;
 
 // What arrives on Polygon (the mesh's 0.03% off at hop 1; hop 2 through USDT0 takes nothing), hop 2's fee in ETH, and both hops'
 // fee in the source chain's coin. `wallet` is the Polygon wallet it goes to.
-export async function quoteMeshIn(src, amount, wallet, { W, reader, trxUsd }) {
+export async function quoteMeshIn(src, amount, wallet, deps) {
+  return src.meshIn.chain === 'sol' ? quoteMeshInSolana(src, amount, wallet, deps) : quoteMeshInTron(src, amount, wallet, deps);
+}
+
+// Hop 2's fee in ETH on Arbitrum, to `wallet` on Polygon, with the margin real sends carry.
+async function hop2InFee(arb, W, wallet, min) {
+  return wordAt(await arb.call(ARBITRUM_OFT, W.build_mesh_quote_call(POLYGON_EID, padWord(wallet), min.toString(), HOP2_IN_OPTIONS)), 0) * HOP2_IN_MARGIN;
+}
+
+// From Solana: the mesh's own accounts read and checked, its share (fee_bps, 3 now) taken as the program takes it, and the fee
+// in lamports from simulating `quote_send` with a funded stand-in payer. `route` and `parts` are kept for the send.
+async function quoteMeshInSolana(src, amount, wallet, { W, reader, solUsd }) {
+  const route = await SM.loadRoute();
+  const units = BigInt(amount);
+  if (units > route.credit) throw new Error(`USDT0's Legacy Mesh can take at most ${cents(route.credit, 6)} USDT from Solana now`);
+  const min = units - (units * route.store.feeBps) / 10_000n;
+  const hop2Fee = await hop2InFee(reader(ARBITRUM), W, wallet, min);
+  const parts = JSON.parse(W.mesh_in_parts(wallet, units.toString(), min.toString(), hop2Fee.toString(), false));
+  const { value: { blockhash } } = await NE.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  const message = SM.compileV0(SM.QUOTE_PAYER, [...SM.computeBudget(1_400_000, 0n), SM.quoteSendIx(route, parts, units, min)], blockhash, route.lookupTables);
+  const sim = await NE.solanaRpc('simulateTransaction', [NE.b64(NE.withSignature(message)), { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'confirmed' }]);
+  if (sim.value?.err) throw new Error(`Solana's Legacy Mesh refused the quote (${JSON.stringify(sim.value.err)})`);
+  const nativeFee = SM.decodeQuoteReturn(SM.returnDataOf(sim.value)).nativeFee;
+  // The send's own fee: a base fee and a priority fee for its compute, at most this.
+  const all = nativeFee + SOLANA_SEND_FEE;
+  const feeUsd = solUsd ? (Number(all) / 1e9) * solUsd : undefined;
+  return {
+    route: 'mesh-in', out: min, secs: 1500, nativeFee, hop2Fee, min, feeUsd,
+    feeText: `about ${(Number(all) / 1e9).toFixed(4)} SOL for both hops${feeUsd ? ` (about $${feeUsd.toFixed(2)})` : ''}`,
+  };
+}
+// The send's compute: 283,000 units in the real send of this kind, so 400,000 at 50,000 micro-lamports each, and the base fee.
+export const SOLANA_SEND_CU = 400_000;
+export const SOLANA_SEND_PRIORITY = 50_000n;
+export const SOLANA_SEND_FEE = 5_000n + (BigInt(SOLANA_SEND_CU) * SOLANA_SEND_PRIORITY) / 1_000_000n;
+
+async function quoteMeshInTron(src, amount, wallet, { W, reader, trxUsd }) {
   const arb = reader(ARBITRUM);
   const call = (data) => NE.tronConstant(TRON_MESH_OFT, data, TRON_MESH_OFT);
   const [credits, oft] = await Promise.all([call(W.build_mesh_call('credits', '30110')), call(W.build_mesh_oft_quote_call(30110, COMPOSER_WORD, amount.toString()))]);
   if (BigInt(amount) > wordAt(`0x${credits.out}`, 0)) throw new Error(`USDT0's Legacy Mesh can take at most ${cents(wordAt(`0x${credits.out}`, 0), 6)} USDT from Tron now`);
   const min = wordAt(`0x${oft.out}`, 4);
-  const fee2 = await arb.call(ARBITRUM_OFT, W.build_mesh_quote_call(POLYGON_EID, padWord(wallet), min.toString(), HOP2_IN_OPTIONS));
-  const hop2Fee = wordAt(fee2, 0) * HOP2_IN_MARGIN;
+  const hop2Fee = await hop2InFee(arb, W, wallet, min);
   const total = await call(W.build_mesh_in_quote_call(wallet, amount.toString(), min.toString(), hop2Fee.toString()));
   const nativeFee = wordAt(`0x${total.out}`, 0);
   // In dollars, where NEAR Intents' price list gave TRX's: the fee and a send's energy, burned at Tron's 100 sun each.

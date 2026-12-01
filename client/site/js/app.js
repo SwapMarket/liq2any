@@ -6,6 +6,7 @@ import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan
 import * as R from './routes.js';
 import * as OC from './oneclick.js';
 import * as NE from './nonevm.js';
+import * as SM from './solmesh.js';
 import { Relays } from './relay.js';
 import { CANCELLABLE, CLAIM_GAS_FOR_QUOTE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { forgetDirect, forgetInbound, loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
@@ -80,7 +81,7 @@ function coinPill(name) {
 }
 
 // ---- Onward legs, beyond Polygon (design section 6.7): mainnet only, since USDT0 and NEAR Intents exist only there ----
-const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, trxUsd: null, leg: null, pending: null, timer: null };
+const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, trxUsd: null, solUsd: null, leg: null, pending: null, timer: null };
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
@@ -93,7 +94,7 @@ async function loadOneclick() {
   try {
     const list = await OC.tokens();
     const checked = R.checkOneclickList(list);
-    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null });
+    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null, solUsd: list.find((x) => x.assetId === 'nep141:sol.omft.near')?.price ?? null });
     if (checked.bad.length) log('warn', `NEAR Intents' list no longer matches for ${checked.bad.join(', ')}, so those aren't offered through it`);
   } catch (e) {
     log('warn', `NEAR Intents' list: ${e.message}`);
@@ -111,7 +112,7 @@ const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd });
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -984,15 +985,67 @@ async function tronSend({ owner, contract, data, callValue = 0n, energyFee, titl
   }
 }
 
-// Approve exactly the amount if the mesh may not take it yet, then send. The follower takes it on from there.
+// The send from the source chain's wallet, by chain. The follower takes it on from there.
 async function runMeshIn(id, say) {
-  let rec = loadInbound()[id];
-  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const rec = loadInbound()[id];
   const src = R.SOURCES.find((t) => t.id === rec.source);
   if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  if (rec.hash) return;
+  return src.meshIn.chain === 'sol' ? runMeshInSolana(rec, src, say) : runMeshInTron(rec, src, say);
+}
+
+// From Solana: one transaction, built here (solmesh.js), simulated, signed by the wallet, which must return exactly this message, and
+// sent, as the NEAR Intents deposit from Solana is. It expires about a minute after its blockhash; the follower forgets one that
+// never landed, so the card offers the send again.
+async function runMeshInSolana(rec, src, say) {
+  const save = (fields) => saveInbound({ ...loadInbound()[rec.id], ...fields });
+  const owner = wallet.accounts?.solana;
+  if (!owner || !wallet.signSolana) throw new Error('Connect a wallet that holds the USDT on Solana, through WalletConnect, with its Solana account shared.');
+  const amount = BigInt(rec.amount);
+  const held = await NE.solanaTokenBalance(SM.USDT_MINT, owner);
+  if (held < amount) throw new Error(`Your wallet on Solana holds ${show(held)} USDT, less than ${show(amount)}. Nothing was sent.`);
+  say('Checking the fees…');
+  const fresh = await R.quoteMeshIn(src, amount, rec.owner, legDeps());
+  if (fresh.nativeFee > BigInt(rec.fee) + BigInt(rec.fee) / 5n) throw new Error(`The fee rose to ${(Number(fresh.nativeFee) / 1e9).toFixed(4)} SOL. Start again to see it. Nothing was sent.`);
+  if (fresh.min < BigInt(rec.expected)) throw new Error(`Now ${show(fresh.min)} would arrive, less than ${show(BigInt(rec.expected))}. Start again to see it. Nothing was sent.`);
+  // The fee, the send's own fees, and what keeps the account above Solana's rent-exempt minimum.
+  const lamports = BigInt((await NE.solanaRpc('getBalance', [owner, { commitment: 'confirmed' }])).value);
+  const need = fresh.nativeFee + R.SOLANA_SEND_FEE + 1_000_000n;
+  if (lamports < need) throw new Error(`Your wallet on Solana has ${(Number(lamports) / 1e9).toFixed(4)} SOL. Sending needs about ${(Number(need) / 1e9).toFixed(4)}: the LayerZero fee, the transaction's fees, and a little left in the account. Nothing was sent.`);
+  const route = await SM.loadRoute();
+  const parts = JSON.parse(W.mesh_in_parts(rec.owner, amount.toString(), fresh.min.toString(), fresh.hop2Fee.toString(), false));
+  const { value: { blockhash } } = await NE.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  const ixs = [...SM.computeBudget(R.SOLANA_SEND_CU, R.SOLANA_SEND_PRIORITY), await SM.sendIx(route, owner, parts, amount, fresh.min, fresh.nativeFee)];
+  const message = SM.compileV0(owner, ixs, blockhash, route.lookupTables);
+  const unsigned = NE.withSignature(message);
+  const sim = await NE.solanaRpc('simulateTransaction', [NE.b64(unsigned), { encoding: 'base64', sigVerify: false, commitment: 'confirmed' }]);
+  if (sim.value?.err) throw new Error(`Solana says the send would fail (${JSON.stringify(sim.value.err)}). Nothing was signed.`);
+  const detail = `${show(amount)} USDT to your Polygon wallet ${short(rec.owner)}, through the Legacy Mesh and USDT0's bridge, with ${(Number(fresh.nativeFee) / 1e9).toFixed(4)} SOL for both hops.`;
+  say(`In ${wallet.name}, on Solana: send ${detail}`);
+  const res = await wallet.signSolana(unsigned, { title: 'Legacy Mesh from Solana', detail });
+  let signed;
+  if (res?.transaction) {
+    signed = NE.unb64(res.transaction);
+    const back = signed.slice(signed.length - message.length);
+    if (signed.length !== unsigned.length || !back.every((b, i) => b === message[i])) throw new Error('The wallet changed the transaction. Nothing was sent.');
+  } else if (res?.signature) {
+    signed = NE.withSignature(message, NE.base58Decode(res.signature));
+  } else throw new Error('The wallet returned no signature.');
+  if (!(await NE.solanaRpc('isBlockhashValid', [blockhash, { commitment: 'confirmed' }])).value) {
+    throw new Error('Approving took longer than Solana allows, about a minute, so that transaction expired. Nothing was sent: press Send again, and approve it promptly.');
+  }
+  say('Sending on Solana…');
+  await NE.solanaSend(NE.b64(signed));
+  const signature = NE.base58Encode(signed.slice(1, 65));
+  const word = `0x${Array.from(NE.base58Decode(owner), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  save({ hash: signature, sent_blockhash: blockhash, sent_landed: false, from: owner, from_word: word, min: fresh.min.toString(), sent_at: now(), state: 'sent', text: 'Sent. Waiting for Solana and LayerZero to see it…' });
+}
+
+// From Tron: approve exactly the amount if the mesh may not take it yet, then send.
+async function runMeshInTron(rec, src, say) {
+  const save = (fields) => saveInbound({ ...loadInbound()[rec.id], ...fields });
   const owner = wallet.accounts?.tron;
   if (!owner || !wallet.signTron) throw new Error('Connect a wallet that holds the USDT on Tron, through WalletConnect, with its Tron account shared.');
-  if (rec.hash) return;
   const amount = BigInt(rec.amount);
   const held = await NE.tronTokenBalance(R.TRON_USDT_B58, owner);
   if (held < amount) throw new Error(`Your wallet on Tron holds ${show(held)} USDT, less than ${show(amount)}. Nothing was sent.`);
@@ -1036,13 +1089,27 @@ function followMeshIn(id) {
   if (meshInFollowing.has(id)) return;
   meshInFollowing.add(id);
   const step = async () => {
-    const rec = loadInbound()[id];
+    let rec = loadInbound()[id];
     if (!rec.hash || ['delivered', 'refunded'].includes(rec.state)) {
       meshInFollowing.delete(id);
       return;
     }
     try {
       const src = R.SOURCES.find((t) => t.id === rec.source);
+      // A Solana send that never landed before its blockhash expired sent nothing: it is forgotten, and the card offers it again.
+      if (src.meshIn.chain === 'sol' && !rec.sent_landed) {
+        const [status] = (await NE.solanaRpc('getSignatureStatuses', [[rec.hash], { searchTransactionHistory: true }])).value;
+        if (status && !status.err && ['confirmed', 'finalized'].includes(status.confirmationStatus)) {
+          rec = { ...rec, sent_landed: true };
+          saveInbound(rec);
+        }
+        else if (status?.err || (!status && !(await NE.solanaRpc('isBlockhashValid', [rec.sent_blockhash, { commitment: 'confirmed' }])).value)) {
+          saveInbound({ ...rec, hash: null, sent_blockhash: null, state: 'start', text: status?.err ? `Your transaction failed on Solana (${JSON.stringify(status.err)}), so nothing was sent. Send again.` : 'Your transaction expired before it landed on Solana, so nothing was sent. Send again.' });
+          meshInFollowing.delete(id);
+          if (ui.inbound === id) render();
+          return;
+        }
+      }
       const st = await R.meshInState(rec, src, legDeps());
       const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.min ?? rec.expected))} USDT0 in your Polygon wallet.` : st.text;
       if (st.state !== rec.state || text !== rec.text || (st.guid && st.guid !== rec.guid)) {
@@ -1100,8 +1167,10 @@ function meshInCard(rec) {
   if (rec.hash) followMeshIn(rec.id);
   const status = h('p', { class: 'status', id: 'inbound-status' });
   const delivered = rec.state === 'delivered';
-  const canSign = !!wallet?.signTron && !!wallet?.accounts?.tron;
-  const next = !rec.hash && `Send from your wallet on ${src.name} (needs about ${(Number(BigInt(rec.fee)) / 1e6 + 35).toFixed(0)} TRX for fees and energy)`;
+  const onSolana = src.meshIn.chain === 'sol';
+  const canSign = onSolana ? !!wallet?.signSolana && !!wallet?.accounts?.solana : !!wallet?.signTron && !!wallet?.accounts?.tron;
+  const needs = onSolana ? `about ${(Number(BigInt(rec.fee) + R.SOLANA_SEND_FEE + 1_000_000n) / 1e9).toFixed(3)} SOL for fees` : `about ${(Number(BigInt(rec.fee)) / 1e6 + 35).toFixed(0)} TRX for fees and energy`;
+  const next = !rec.hash && `Send from your wallet on ${src.name} (needs ${needs})`;
   const run = async (button) => {
     button.disabled = true;
     try {
@@ -1117,7 +1186,7 @@ function meshInCard(rec) {
   return h('div', { class: 'card inbound', id: 'inbound' },
     h('h2', {}, `From ${R.label(src)}`),
     checklist(rec.created_at, [
-      [`Send ${show(BigInt(rec.amount))} USDT on ${src.name} through the Legacy Mesh, after an approval if needed`, !!rec.hash, rec.sent_at],
+      [`Send ${show(BigInt(rec.amount))} USDT on ${src.name} through the Legacy Mesh${onSolana ? '' : ', after an approval if needed'}`, !!rec.hash, rec.sent_at],
       ['Hop 1 reaches USDT0\'s composer on Arbitrum', !!rec.hop1_at || delivered, rec.hop1_at],
       ['Hop 2 delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
       !rec.direct && [`Swap to L-USDt, to ${short(rec.to)}`, false],
@@ -1126,7 +1195,7 @@ function meshInCard(rec) {
     h('p', { class: delivered || rec.state === 'refunded' ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'stuck'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
     rec.state === 'stuck' && meshInRescue(rec, src),
-    next && [walletView(), !canSign && wallet && h('p', { class: 'note' }, `The connected wallet shares no Tron account. Connect one through WalletConnect that holds the USDT on Tron, such as Trust Wallet.`), h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    next && [walletView(), !canSign && wallet && h('p', { class: 'note' }, `The connected wallet shares no ${src.name} account. Connect one through WalletConnect that holds the USDT on ${src.name}, such as Trust Wallet.`), h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered || rec.state === 'refunded') backToForm(); else { ui.inbound = null; render(); } } }, delivered || rec.state === 'refunded' ? 'Close' : 'Hide this. What was sent still arrives'));
 }

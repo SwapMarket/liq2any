@@ -644,7 +644,7 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
 - **POL for a leg, checked before the swap** (the user's decision, 2026-12-01): the taker's wallet pays an onward leg's bridge fee
   in POL, and the maker's gas drop covers only the claim. So when the chosen route's fee and 0.2 POL of gas are more than the
   wallet holds, the form says how much it needs and doesn't start. Routes that take their cut from the amount need none.
-- **Tron, Solana and TON in, without custody, in two hops** (the user's decision, 2026-12-01; Tron built, Solana and TON next): the
+- **Tron, Solana and TON in, without custody, in two hops** (the user's decision, 2026-12-01; Tron and Solana built, TON next): the
   taker's wallet on the source chain sends through the Legacy Mesh to USDT0's composer on Arbitrum, with hop 2 to its own Polygon
   wallet as the compose message, and the composer sends it on through USDT0's Arbitrum OFT. The compose message and hop 1's
   options are the same bytes from every chain, as in the real sends of this kind (assumptions section 10.7); each chain wraps them
@@ -654,6 +654,10 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
     Intents deposit from Tron is. Before either, the page checks the wallet's USDT and its TRX against the fee and the energy both
     burn. The fee limit is the node's energy estimate and a third more, at most 150 TRX (sol2tron). About 30 TRX with the energy,
     whatever the amount.
+  - **Solana**: one v0 transaction, the mesh program's `send` to Arbitrum with the compose message, its accounts resolved and
+    checked as sol2tron does, compiled here (`solmesh.js`) and checked byte for byte against @solana/web3.js; simulated, signed
+    through WalletConnect, sent, and forgotten if its blockhash expires before it lands, as the NEAR Intents deposit from Solana
+    is. Its options carry only the compose, as the real Solana sends' did. About 0.0018 SOL with the transaction's fees.
   - Hop 2's ETH is twice its quote, as every send seen carried. An amount above the mesh's `credits` toward Arbitrum is refused.
   - Followed as a leg out is, by the source transaction on LayerZero Scan. A failed hop 2 waits in the composer; the card offers
     to send it back to the sender on the source chain (`refund`) or hop 2 again (`retry`), from any wallet on Arbitrum.
@@ -684,7 +688,7 @@ Every "easy to get wrong" point in liq2sol's `CLAUDE.md` about Liquid still appl
 
 Status, 2026-11-30: 1–4 done; the mainnet escrow deployed by the user on 2026-11-28. Outbound: one hop to the USDT0 chains, two
 hops to Tron, Solana and TON, CCTP, EURC and NEAR Intents. Inbound: USDT0's bridge from its chains, CCTP and NEAR Intents.
-Inbound through the Legacy Mesh (2026-12-01): from Tron built; from Solana and TON being built (section 6.7).
+Inbound through the Legacy Mesh (2026-12-01): from Tron and Solana built; from TON being built (section 6.7).
 
 ## 9. Decisions (accepted 2026-11-22)
 
