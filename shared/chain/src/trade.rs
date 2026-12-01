@@ -52,41 +52,25 @@ fn total(coins: &[SecretCoin], asset: AssetId) -> Res<u64> {
         .ok_or_else(|| "amount overflow".into())
 }
 
-/// What each side gets back, per asset: its coins less what it pays, and for the maker less the fee too. Fails if a side's coins
-/// don't cover its part, or hold an asset that has no part in the trade.
-fn changes(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Change, Change)> {
-    // The taker may bring a little L-BTC beside what it gives: the fee of a cancel, should it need one, comes back as change.
-    let taker_assets = [terms.give_asset, lbtc()];
-    let maker_assets: Vec<AssetId> = if terms.get_asset == lbtc() {
-        vec![lbtc()]
-    } else {
-        vec![terms.get_asset, lbtc()]
-    };
+fn left(have: u64, owe: u64, who: &str, what: AssetId) -> Res<u64> {
+    have.checked_sub(owe)
+        .ok_or_else(|| format!("the {who}'s coins hold {have} of {what}, short of {owe}"))
+}
+
+/// What the taker gets back, per asset: its coins less what it gives. It may bring a little L-BTC beside what it gives, for a
+/// cancel's fee should it need one, which comes back whole. Fails if its coins don't cover what it gives, or hold another asset.
+fn taker_change(terms: &Terms, taker: &Side) -> Res<Change> {
     if let Some(c) = taker
         .coins
         .iter()
-        .find(|c| !taker_assets.contains(&c.secrets.asset))
+        .find(|c| c.secrets.asset != terms.give_asset && c.secrets.asset != lbtc())
     {
         return Err(format!(
             "the taker's coin {} isn't of the asset it gives",
             c.coin.outpoint
         ));
     }
-    if let Some(c) = maker
-        .coins
-        .iter()
-        .find(|c| !maker_assets.contains(&c.secrets.asset))
-    {
-        return Err(format!(
-            "the maker's coin {} has no part in this trade",
-            c.coin.outpoint
-        ));
-    }
-    let left = |have: u64, owe: u64, who: &str, what: AssetId| {
-        have.checked_sub(owe)
-            .ok_or_else(|| format!("the {who}'s coins hold {have} of {what}, short of {owe}"))
-    };
-    let mut taker_change = vec![(
+    let mut change = vec![(
         terms.give_asset,
         left(
             total(&taker.coins, terms.give_asset)?,
@@ -96,18 +80,36 @@ fn changes(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Change, Change)> {
         )?,
     )];
     if terms.give_asset != lbtc() {
-        taker_change.push((lbtc(), total(&taker.coins, lbtc())?));
+        change.push((lbtc(), total(&taker.coins, lbtc())?));
     }
-    let mut maker_change = vec![];
-    for a in maker_assets {
+    Ok(change.into_iter().filter(|(_, v)| *v > 0).collect())
+}
+
+/// What the maker gets back, per asset: its coins less what it pays and the fee, which is its own. Needs only the maker's side, so
+/// the maker never learns what else the taker holds. Fails if its coins don't cover that, or hold an asset with no part in it.
+fn maker_change(terms: &Terms, maker: &Side) -> Res<Change> {
+    let assets: Vec<AssetId> = if terms.get_asset == lbtc() {
+        vec![lbtc()]
+    } else {
+        vec![terms.get_asset, lbtc()]
+    };
+    if let Some(c) = maker
+        .coins
+        .iter()
+        .find(|c| !assets.contains(&c.secrets.asset))
+    {
+        return Err(format!(
+            "the maker's coin {} has no part in this trade",
+            c.coin.outpoint
+        ));
+    }
+    let mut change = vec![];
+    for a in assets {
         let owe = if a == terms.get_asset { terms.get } else { 0 }
             + if a == lbtc() { terms.fee } else { 0 };
-        maker_change.push((a, left(total(&maker.coins, a)?, owe, "maker", a)?));
+        change.push((a, left(total(&maker.coins, a)?, owe, "maker", a)?));
     }
-    Ok((
-        taker_change.into_iter().filter(|(_, v)| *v > 0).collect(),
-        maker_change.into_iter().filter(|(_, v)| *v > 0).collect(),
-    ))
+    Ok(change.into_iter().filter(|(_, v)| *v > 0).collect())
 }
 
 /// The unsigned trade, every output blinded but the fee, every input not signalling RBF. Also the outputs every input spends,
@@ -119,7 +121,7 @@ pub fn build(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Transaction, Vec
     if taker.coins.is_empty() || maker.coins.is_empty() {
         return Err("both sides must bring coins".into());
     }
-    let (taker_change, maker_change) = changes(terms, taker, maker)?;
+    let (taker_change, maker_change) = (taker_change(terms, taker)?, maker_change(terms, maker)?);
     let mut payments: Vec<(AssetId, u64, &Address)> = vec![
         (terms.give_asset, terms.give, &maker.pay_to),
         (terms.get_asset, terms.get, &taker.pay_to),
@@ -222,7 +224,6 @@ pub fn maker_check(
     terms: &Terms,
     maker: &Side,
     maker_blinding: &SecretKey,
-    taker: &Side,
 ) -> Res<()> {
     if tx.version != 2 || tx.lock_time != LockTime::ZERO {
         return Err("the trade's version or lock time isn't the agreed one".into());
@@ -252,7 +253,7 @@ pub fn maker_check(
     {
         return Err("the fee isn't the agreed one".into());
     }
-    let (_, maker_change) = changes(terms, taker, maker)?;
+    let maker_change = maker_change(terms, maker)?;
     let mut want: Vec<(AssetId, u64)> = vec![(terms.give_asset, terms.give)];
     want.extend(maker_change);
     let scripts = [
@@ -351,7 +352,7 @@ mod tests {
         // The maker's payment, the taker's, the taker's USDt change, the maker's L-BTC change, the fee.
         assert_eq!(tx.output.len(), 5);
         assert!(tx.input.iter().all(|i| i.sequence == Sequence::MAX));
-        maker_check(&tx, &terms, &maker, &m.blinding, &taker).unwrap();
+        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
         // What the taker gets, read with its own key.
         let got = tx.output[1]
             .unblind(&Secp256k1::new(), wallet(1).blinding)
@@ -374,7 +375,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&less, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&less, &terms, &maker, &m.blinding).is_err());
         // A higher fee, taken from the maker's change.
         let fee = build(
             &Terms {
@@ -386,7 +387,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&fee, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&fee, &terms, &maker, &m.blinding).is_err());
         // Its payment sent to the taker's address instead.
         let stolen = build(
             &terms,
@@ -398,25 +399,25 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&stolen, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&stolen, &terms, &maker, &m.blinding).is_err());
         // An input signalling RBF.
         let mut rbf = tx.clone();
         rbf.input[0].sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
-        assert!(maker_check(&rbf, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&rbf, &terms, &maker, &m.blinding).is_err());
         // One of its coins left out, or spent twice.
         let mut fewer = tx.clone();
         fewer.input.pop();
-        assert!(maker_check(&fewer, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&fewer, &terms, &maker, &m.blinding).is_err());
         let mut twice = tx.clone();
         twice.input.push(twice.input[1].clone());
-        assert!(maker_check(&twice, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&twice, &terms, &maker, &m.blinding).is_err());
         // A lock time, or a second fee output.
         let mut locked = tx.clone();
         locked.lock_time = LockTime::from_height(100).unwrap();
-        assert!(maker_check(&locked, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&locked, &terms, &maker, &m.blinding).is_err());
         let mut fees = tx.clone();
         fees.output.insert(0, TxOut::new_fee(1, lbtc()));
-        assert!(maker_check(&fees, &terms, &maker, &m.blinding, &taker).is_err());
+        assert!(maker_check(&fees, &terms, &maker, &m.blinding).is_err());
     }
 
     #[test]
@@ -446,7 +447,7 @@ mod tests {
             ..taker.clone()
         };
         let (tx, _) = build(&terms, &float, &maker).unwrap();
-        maker_check(&tx, &terms, &maker, &m.blinding, &float).unwrap();
+        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
         let back: Vec<_> = tx
             .output
             .iter()
@@ -513,7 +514,7 @@ mod tests {
             change_to: m.address(),
         };
         let (tx, _) = build(&terms, &taker, &maker).unwrap();
-        maker_check(&tx, &terms, &maker, &m.blinding, &taker).unwrap();
+        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
         // No L-BTC coin for the fee: refused.
         let no_fee = Side {
             coins: vec![coin(&m, 2, usd(), 2_000_000_000)],

@@ -209,7 +209,7 @@ fn a_trade_confirms_whole_and_a_cancel_or_the_trade_wins_the_race() {
         !half[0]["allowed"].as_bool().unwrap(),
         "half-signed it can't go: {half}"
     );
-    maker_check(&tx, &terms, &maker, &maker_w.blinding, &taker).unwrap();
+    maker_check(&tx, &terms, &maker, &maker_w.blinding).unwrap();
     sign(
         &mut tx,
         &utxos,
@@ -282,7 +282,7 @@ fn a_trade_confirms_whole_and_a_cancel_or_the_trade_wins_the_race() {
     let t2: Vec<_> = taker2.coins.iter().map(|c| c.coin.outpoint).collect();
     let m2: Vec<_> = maker2.coins.iter().map(|c| c.coin.outpoint).collect();
     sign(&mut tx2, &utxos2, &t2, keys(taker_w.clone()), genesis).unwrap();
-    maker_check(&tx2, &terms2, &maker2, &maker_w.blinding, &taker2).unwrap();
+    maker_check(&tx2, &terms2, &maker2, &maker_w.blinding).unwrap();
     sign(&mut tx2, &utxos2, &m2, keys(maker_w.clone()), genesis).unwrap();
     let cancel = sweep_lbtc_with(&got, &taker_w.address(), keys(taker_w.clone()), genesis).unwrap();
     let cancel_vsize: Json = serde_json::from_str(
