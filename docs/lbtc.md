@@ -140,17 +140,14 @@ standing offers.
    they should, since both are plain sends.
 4. Bitfinex's minimums and fees for L-BTC and L-USDt deposits and withdrawals.
 
-## 7. Decisions for the user
+## 7. Decisions (the user's, 2026-12-01)
 
-Decided by the user, 2026-12-01:
-
-1. **The swap's Liquid fee:** paid by the maker, inside its spread. (A cancel's fee is the taker's, from the page's key.)
-2. **The cancel window:** 15 seconds.
-3. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
-4. **A bond:** none.
-6. **How the taker's side is signed:** by the page's key. The taker sends L-BTC or L-USDt to a one-time address the page holds,
+1. **Scope of the first version:** L-BTC ↔ L-USDt alone. Chaining with USDT0 (section 2) comes later.
+2. **How the taker's side is signed:** by the page's key. The taker sends L-BTC or L-USDt to a one-time address the page holds,
    with any wallet, as a plain send; the page then makes the swap and pays the taker's own Liquid address. One extra Liquid
    transaction (about a minute, a few sats); the recovery file keeps the key, as for swaps. Signing in the taker's own wallet,
    which few Liquid wallets can, is left for later.
-5. **Scope of the first version:** decided (the user, 2026-12-01): **L-BTC ↔ L-USDt alone.** Chaining with USDT0 (section 2)
-   comes later.
+3. **The swap's Liquid fee:** paid by the maker, inside its spread. A cancel's fee is the taker's, from the page's key.
+4. **The cancel window:** 15 seconds.
+5. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
+6. **A bond:** none.
