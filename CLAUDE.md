@@ -42,8 +42,9 @@ liq2sol (`~/src/liq2sol`).
   - The claim key for L→P (P15), and legs with no Liquid step.
   - A route without custody loses its place first when its fee is more than what arrives (user's decision, 2026-11-30); a wallet
     short of POL for a leg is told before the swap (user's decision, 2026-12-01).
-  - Not built: in from TON through the mesh (its contract refuses composed sends today, `docs/assumptions.md` §10.7); executing or
-    retrying a stuck one-hop message.
+  - A verified one-hop USDT0 message left undelivered can be delivered from the page (`lzReceive`, anyone may).
+  - Not built: in from TON through the mesh (its contract refuses composed sends today, `docs/assumptions.md` §10.7); retrying a
+    one-hop delivery that reverted.
 - **Escrow verified (2026-12-01):** on Sourcify (by us) and Polygonscan (by the user).
 
 ## Environment

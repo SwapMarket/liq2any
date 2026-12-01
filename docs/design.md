@@ -546,8 +546,14 @@ with no swap, both ways. The page follows each leg on LayerZero Scan and shows i
 two-hop row: when the compose transaction logged a failure and the composer still holds the coins, the card offers
 **Return it to my Polygon wallet** (`refund`) and, where `failedMessages` allows it, **Try hop 2 again** (`retry`), from the
 connected wallet on Arbitrum, adding only what the ETH the composer kept falls short of a fresh quote, plus a tenth. If someone else
-has already done either, the page says so. Executing a verified message, the endpoint's retry and the `OFTReceived` check are not
-built: for those the page shows Scan's status and links Scan.
+has already done either, the page says so.
+
+**Delivering a verified one-hop message (2026-12-01).** A USDT0 leg in to Polygon, or out to a chain the page also brings in from,
+whose message the destination's endpoint holds as verified (its stored hash is keccak(guid ‖ payload), read through the endpoint
+the receiving OFT names) for five minutes without delivery: the card offers to deliver it with `lzReceive`, rebuilt from Scan's
+origin, guid and payload, from the connected wallet on that chain, which pays only the gas. It is checked again, and simulated,
+at the press. The endpoint's retry of a reverted delivery and the `OFTReceived` check are not built: for those the page shows
+Scan's status and links Scan.
 
 **Estimates without a wallet (2026-12-01).** Every route, out and in, is quoted before a wallet is connected or an address entered,
 with stand-in addresses in the dry quotes, which create nothing: Foundry's second test account on EVM chains and as NEAR Intents'

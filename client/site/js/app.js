@@ -887,10 +887,14 @@ function followUsdt0In(id) {
       return;
     }
     try {
-      const st = R.scanState(await R.scanMessage(rec.hash));
+      const m = await R.scanMessage(rec.hash);
+      const st = R.scanState(m);
       const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.amount))} USDT0 in your Polygon wallet.` : st.text;
-      if (st.state !== rec.state || text !== rec.text) {
-        saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount, delivered_at: now() } : {}) });
+      // Verified but not delivered: noted when first seen, so the card can offer to deliver it once the executor has had its time.
+      const stalled = st.state === 'verifying' && !!(await R.undeliveredCall(m, polygon, W).catch(() => null));
+      const stalledAt = stalled ? rec.stalled_at ?? now() : null;
+      if (st.state !== rec.state || text !== rec.text || stalledAt !== (rec.stalled_at ?? null)) {
+        saveInbound({ ...rec, state: st.state, text, stalled_at: stalledAt, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount, delivered_at: now() } : {}) });
         if (ui.inbound === id) render();
       }
       if (st.state === 'delivered') {
@@ -903,6 +907,38 @@ function followUsdt0In(id) {
     setTimeout(step, 8000);
   };
   step();
+}
+
+// A one-hop message verified for five minutes and still not delivered: LayerZero's executor normally delivers within a minute, so
+// the card offers to deliver it from the connected wallet, which pays only the gas, on `where`. `chain` is the destination's config
+// when it isn't Polygon. Rechecked at the press: if the executor got there first, nothing is sent.
+const STALL_SECS = 300;
+function deliverView({ stalledAt, hash, reader, chain, where, onSent }) {
+  if (!stalledAt || now() - stalledAt < STALL_SECS) return null;
+  const status = h('p', { class: 'status', id: 'deliver-status' });
+  const go = async (button) => {
+    button.disabled = true;
+    try {
+      if (!wallet) throw new Error(`Connect a wallet with a little gas on ${where}. Any wallet can do this.`);
+      status.textContent = 'Checking the message…';
+      const call = await R.undeliveredCall(await R.scanMessage(hash), reader, W);
+      if (!call) throw new Error('It has been delivered already, or is no longer waiting. Nothing was sent.');
+      await reader.simulate({ from: wallet.address, ...call });
+      status.textContent = `Waiting for ${wallet.name}, on ${where}…`;
+      const sent = await wallet.send({ ...call, ...(chain ? { chain } : {}) }, { title: `Deliver it on ${where}`, detail: `Asks LayerZero's endpoint on ${where} to deliver this verified transfer now. It moves nothing of yours; you pay only the gas.` });
+      onSent(sent);
+      status.textContent = 'Sent. Waiting for it to show as delivered…';
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return h('div', { class: 'deliver' },
+    h('p', { class: 'warn' }, `LayerZero's verifiers have approved this transfer, and it has waited at least ${duration(now() - stalledAt)} since without its executor delivering it. Anyone may: you can deliver it yourself on ${where}, paying only the gas.`),
+    h('button', { class: 'btn', id: 'deliver-now', type: 'button', onclick: (e) => go(e.currentTarget) }, `Deliver it on ${where} now`),
+    status);
 }
 
 function usdt0InCard(rec) {
@@ -934,6 +970,7 @@ function usdt0InCard(rec) {
     h('p', { class: 'note' }, trustIn('usdt0-in', rec.direct)),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : rec.state === 'problem' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
+    !delivered && deliverView({ stalledAt: rec.stalled_at, hash: rec.hash, reader: polygon, where: 'Polygon', onSent: (tx) => saveInbound({ ...loadInbound()[rec.id], deliver_tx: tx }) }),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: () => { saveInbound({ ...rec, closed: true }); if (delivered) backToForm(); else { ui.inbound = null; render(); } } }, delivered ? 'Close' : 'Hide this. What was sent still arrives in your wallet'));
@@ -3047,6 +3084,7 @@ function onwardCard(swaps) {
       h('p', { class: `${cls} onward-state` }, sent.text ?? 'Sent. Waiting for it to be seen…'),
       h('p', { class: 'note' }, `${R.ROUTE_NAMES[sent.route]}, ${show(BigInt(sent.amount))} USDT0 sent: `, polygonTx(sent.hash), ['usdt0', 'mesh'].includes(sent.route) && [' · ', scanTx(sent.hash)]),
       sent.route === 'mesh' && sent.state === 'stuck' && meshRescue(order, sent, t),
+      sent.route === 'usdt0' && sent.state !== 'delivered' && t.oftIn && deliverView({ stalledAt: sent.stalled_at, hash: sent.hash, reader: readerFor(t.oftIn), chain: t.oftIn, where: t.name, onSent: (tx) => saveOnward(order, { ...loadOnward(order), deliver_tx: tx }) }),
       sent.route === 'oneclick' && sent.state !== 'delivered' && nearStatusLink(sent.deposit),
       sent.route === 'oneclick' && sent.state !== 'delivered' && quoteCopyButton(sent.response, sent.deposit));
   }
@@ -3424,17 +3462,29 @@ function followOnward(order, t) {
   const step = async () => {
     const leg = loadOnward(order);
     let st;
+    let stalled = false;
     try {
-      st = leg.route === 'usdt0' ? R.scanState(await R.scanMessage(leg.hash))
-        : leg.route === 'mesh' ? await R.meshState(leg, t, legDeps())
-        : OC.statusState(await OC.status(leg.deposit), (v) => `${R.cents(BigInt(v ?? 0), t.oneclick.decimals)} ${t.token}`);
+      if (leg.route === 'usdt0') {
+        const m = await R.scanMessage(leg.hash);
+        st = R.scanState(m);
+        // Verified there but not delivered, where the page can read that chain (USDT0's chains it also brings in from).
+        if (st.state === 'verifying' && t.oftIn) stalled = !!(await R.undeliveredCall(m, readerFor(t.oftIn), W).catch(() => null));
+      } else {
+        st = leg.route === 'mesh' ? await R.meshState(leg, t, legDeps())
+          : OC.statusState(await OC.status(leg.deposit), (v) => `${R.cents(BigInt(v ?? 0), t.oneclick.decimals)} ${t.token}`);
+      }
     } catch (e) {
       log('warn', `following the onward leg: ${e.message}`);
+    }
+    const stalledAt = stalled ? leg.stalled_at ?? now() : null;
+    if (leg.route === 'usdt0' && st && stalledAt !== (leg.stalled_at ?? null)) {
+      saveOnward(order, { ...loadOnward(order), stalled_at: stalledAt });
+      if (ui.openOrder === order) render();
     }
     // A two-hop leg also keeps its first message's guid, which a rescue names, and when hop 1 arrived.
     const hop1 = st?.hop1 && !leg.hop1_at ? { hop1_at: now() } : {};
     if (st && (st.state !== leg.state || st.text !== leg.text || (st.guid && st.guid !== leg.guid) || hop1.hop1_at)) {
-      saveOnward(order, { ...leg, state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null, ...(st.guid ? { guid: st.guid } : {}), ...(st.stuck ? { stuck: st.stuck } : {}), ...hop1,
+      saveOnward(order, { ...loadOnward(order), state: st.state, text: st.text, dest_tx: st.destTx ?? leg.dest_tx ?? null, ...(st.guid ? { guid: st.guid } : {}), ...(st.stuck ? { stuck: st.stuck } : {}), ...hop1,
         ...(st.state === 'delivered' && !leg.done_at ? { done_at: now() } : {}) });
       if (ui.openOrder === order) render();
     }

@@ -364,7 +364,9 @@ and fees.
 - **The Legacy Mesh's `burnAndNilifyAdmin`** can cancel an inbound mesh message. What happens to its money is **UNVERIFIED**
   (sol2tron).
 - Once sent, there is **no refund at the source** for a single hop. A stuck message is executed late, or not at all.
-- **Anyone may execute a verified message**, so the page could offer it. Two sources show this:
+- **Anyone may execute a verified message**, and the page offers it (2026-12-01). The executor's own delivery of USDT0 message
+  nonce 10922 (Arbitrum to Polygon) passed Scan's origin, guid and payload as they are, with no extra data, through its
+  `execute302`; the endpoint's `inboundPayloadHash` for it read zero once delivered. Two sources show anyone may:
   - LayerZero's `EndpointV2.lzReceive` (verified source at the Polygon endpoint) has no caller check;
   - the USDT0 OFT implementation (`OUpgradeable`, verified source of `0x8412d655…ae47`) checks only that the endpoint calls it
     (`OAppReceiverUpgradeable`), and ignores the executor's address (`OFTCoreUpgradeable._lzReceive`).

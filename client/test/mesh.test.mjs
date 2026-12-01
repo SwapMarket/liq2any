@@ -138,3 +138,20 @@ test('a route without custody goes first unless its fee is more than what arrive
   // Without a POL price, the rule stands.
   assert.deepEqual(rankLegs([near(9), mesh(10)], null).map((o) => o.route), ['mesh', 'oneclick']);
 });
+
+test('a verified one-hop message is offered for delivery only while its endpoint still holds exactly its hash', async () => {
+  const { undeliveredCall } = await import('../site/js/routes.js');
+  const endpoint = '0x1a44076050125825900e736c501f859c50fe728c';
+  const W2 = { build_inbound_hash_call: (r, eid, s, n) => `stored:${r}:${eid}:${s}:${n}`, lz_payload_hash: (g, m) => `0x${'aa'.repeat(32)}`, build_lz_receive_call: (...a) => `deliver:${a.join(':')}` };
+  const reader = (stored) => ({ call: async (to, data) => (data === '0x5e280f11' ? `0x${'0'.repeat(24)}${endpoint.slice(2)}` : data.startsWith('stored:') && to === endpoint ? stored : (() => { throw new Error(`unexpected ${to} ${data}`); })()) });
+  const m = { guid: GUID, status: { name: 'INFLIGHT' }, source: { tx: { payload: '0x1234' } }, pathway: { srcEid: 30110, nonce: 10922, sender: { address: `0x${'14'.repeat(20)}` }, receiver: { address: `0x${'6b'.repeat(20)}` } } };
+  const call = await undeliveredCall(m, reader(`0x${'aa'.repeat(32)}`), W2);
+  assert.equal(call.to, endpoint);
+  assert.equal(call.data, `deliver:30110:0x${'0'.repeat(24)}${'14'.repeat(20)}:10922:0x${'6b'.repeat(20)}:${GUID}:0x1234`);
+  // Delivered already (the hash cleared), or never verified, or verified for other bytes: nothing to offer.
+  assert.equal(await undeliveredCall(m, reader(`0x${'0'.repeat(64)}`), W2), null);
+  assert.equal(await undeliveredCall(m, reader(`0x${'bb'.repeat(32)}`), W2), null);
+  assert.equal(await undeliveredCall({ ...m, status: { name: 'DELIVERED' } }, reader(`0x${'aa'.repeat(32)}`), W2), null);
+  // A sender that isn't an EVM address (Solana, Tron as Scan names them) isn't rebuilt here.
+  assert.equal(await undeliveredCall({ ...m, pathway: { ...m.pathway, sender: { address: 'HyXJcgYpURfDhgzuyRL7zxP4FhLg7LZQMeDrR4MXZcMN' } } }, reader(`0x${'aa'.repeat(32)}`), W2), null);
+});

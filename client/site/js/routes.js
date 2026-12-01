@@ -226,6 +226,21 @@ export function scanState(m) {
   return { state: 'verifying', text: `Verifying: ${done} of ${dvns.length || 3} verifiers have confirmed.` };
 }
 
+// A one-hop message between EVM chains that LayerZero's verifiers approved but its executor hasn't delivered: then the call that
+// delivers it, which anyone may send on the destination (EndpointV2's lzReceive has no caller check, assumptions section 5.4), or
+// null. Rebuilt from Scan's message alone, and offered only when the destination's endpoint, as the receiving OFT names it, still
+// holds exactly that message's hash. `reader` reads the destination chain.
+export async function undeliveredCall(m, reader, W) {
+  const p = m?.pathway;
+  const message = m?.source?.tx?.payload;
+  if (!p || !m.guid || !message || m.status?.name === 'DELIVERED' || !/^0x[0-9a-f]{40}$/i.test(p.sender?.address ?? '') || !/^0x[0-9a-f]{40}$/i.test(p.receiver?.address ?? '')) return null;
+  const sender = `0x${'0'.repeat(24)}${p.sender.address.slice(2).toLowerCase()}`;
+  const endpoint = `0x${(await reader.call(p.receiver.address, '0x5e280f11')).slice(26, 66)}`; // endpoint()
+  const stored = await reader.call(endpoint, W.build_inbound_hash_call(p.receiver.address, p.srcEid, sender, String(p.nonce)));
+  if (stored.toLowerCase() !== W.lz_payload_hash(m.guid, message).toLowerCase()) return null;
+  return { to: endpoint, data: W.build_lz_receive_call(p.srcEid, sender, String(p.nonce), p.receiver.address, m.guid, message) };
+}
+
 export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', mesh: 'USDT0 bridge and Legacy Mesh', oneclick: 'NEAR Intents' };
 // Routes where someone else holds the funds in flight. The page marks these in red wherever they appear.
 export const CUSTODIAL = new Set(['oneclick']);
