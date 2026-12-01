@@ -1522,6 +1522,7 @@ fn build_world(root: &Path) -> World {
             max_requests_per_window: 10_000,
             window_secs: 300,
             max_negotiations: 1_000,
+            trade: None,
         }),
     };
     let maker_nostr = load_keys(&root.join("nostr.key")).unwrap().public_key();

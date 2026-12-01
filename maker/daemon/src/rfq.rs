@@ -20,6 +20,7 @@ use liq2any_rfq::messages::*;
 use liq2any_rfq::relay::{Relay, RelayEvent};
 use liq2any_rfq::rules::{self, MakerRules, PairRules, RateLimit};
 use liq2any_rfq::wrap;
+use liq2any_maker_core::policy::Refusal;
 use liq2any_signer::{Call, Client, Reply, SwapTerms};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,23 @@ pub struct RfqConfig {
     pub max_requests_per_window: usize,
     pub window_secs: u64,
     pub max_negotiations: usize,
+    /// Trades of L-BTC against L-USDt (docs/lbtc.md). Off unless set; the signer must have trading on too.
+    #[serde(default)]
+    pub trade: Option<TradeRfqConfig>,
+}
+
+/// The daemon's part of trades: the smallest and largest it takes per side, in base units of what the taker gives (L-USDt for a
+/// buy, sats for a sell), and the operator's hedge command. The signer checks every trade itself, prices included.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeRfqConfig {
+    pub buy_min: u64,
+    pub buy_max: u64,
+    pub sell_min: u64,
+    pub sell_max: u64,
+    /// Run at once when a trade is in the mempool, with its side ("buy" or "sell", the taker's), what the taker gave, what it got,
+    /// and the txid: the operator's hedge. Bitfinex's keys stay with that command, never in the daemon.
+    #[serde(default)]
+    pub hedge_command: Option<PathBuf>,
 }
 
 impl RfqConfig {
@@ -161,6 +179,8 @@ pub struct Handler {
     ids: polygon::Ids,
     /// Polygon's (base, priority) fee, and when it was read, for `gas_drop_auto`.
     fees: Option<((u128, u128), u64)>,
+    /// Firm trade offers sent, by the rumor id of the `TradeReady`: who asked, which way, how much, and the signer's id.
+    trades: HashMap<String, (PublicKey, TradeSide, u64, String)>,
 }
 
 /// How long a fee reading serves quotes: about 15 Polygon blocks.
@@ -217,6 +237,7 @@ impl Handler {
             // Set by the main loop's start, which runs first and checks the chains.
             ids: polygon::ids(),
             fees: None,
+            trades: HashMap::new(),
         })
     }
 
@@ -369,8 +390,104 @@ impl Handler {
             | Body::EarlyRefundShare(_)
             | Body::Cancelled(_) => None,
             // Trades on Liquid (docs/lbtc.md): not answered by this daemon yet, as a maker that doesn't trade wouldn't.
-            Body::TradePrepare(_) | Body::TradeReady(_) | Body::TradeSigned(_) | Body::TradeDone(_) => None,
+            Body::TradePrepare(p) => self.on_trade_prepare(&got.sender, &id, p, now),
+            Body::TradeSigned(t) => self.on_trade_signed(&got.sender, &id, t, now),
+            Body::TradeReady(_) | Body::TradeDone(_) => None,
         }
+    }
+
+    // ---- Trades on Liquid (docs/lbtc.md) ----
+
+    /// The trade offer, published beside the swap offer only while the signer trades and its book is live.
+    pub fn trade_offer(&mut self, now: u64) -> Option<Event> {
+        let t = self.cfg.trade.clone()?;
+        let Ok(Reply::TradeTerms { buy_spread_bps, sell_spread_bps, live: true, .. }) = self.signer.call(&Call::TradeTerms) else {
+            return None;
+        };
+        let side = |side, min, max, spread_bps| TradeSideOffer { side, min: Units(min), max: Units(max), available: Units(max), spread_bps };
+        let offer = TradeOffer {
+            v: VERSION,
+            network: self.cfg.network.clone(),
+            sides: vec![side(TradeSide::Buy, t.buy_min, t.buy_max, buy_spread_bps), side(TradeSide::Sell, t.sell_min, t.sell_max, sell_spread_bps)],
+            relays: self.cfg.relays.clone(),
+        };
+        wrap::trade_offer_event(&self.keys, &offer, now, self.cfg.offer_ttl_secs).ok()
+    }
+
+    fn reject(&self, sender: &PublicKey, id: &str, reason: &str, now: u64) -> Option<Event> {
+        self.reply(sender, id, Body::RfqReject(Reject { reason: reason.into() }), now).ok().map(|(event, _)| event)
+    }
+
+    /// A taker getting ready to trade: the signer holds coins for a firm offer of a minute, and they go back with no price.
+    fn on_trade_prepare(&mut self, sender: &PublicKey, id: &str, p: TradePrepare, now: u64) -> Option<Event> {
+        let t = self.cfg.trade.clone()?;
+        let (min, max) = match p.side {
+            TradeSide::Buy => (t.buy_min, t.buy_max),
+            TradeSide::Sell => (t.sell_min, t.sell_max),
+        };
+        if p.give.0 < min || p.give.0 > max {
+            return self.reject(sender, id, "outside this maker's trade limits", now);
+        }
+        if self.store.paused().unwrap_or(false) {
+            return self.reject(sender, id, "this maker is paused and takes no new trades for now", now);
+        }
+        let ready = match self.signer.call(&Call::TradeCoins { side: p.side, give: p.give.0 }) {
+            Ok(Reply::TradeReady { id: signer_id, coins, pay_to, fee, valid_until }) => (signer_id, coins, pay_to, fee, valid_until),
+            Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's price feed is down; no trades now", now),
+            other => {
+                eprintln!("rfq: trade prepare refused: {other:?}");
+                return self.reject(sender, id, "this maker can't trade that amount right now", now);
+            }
+        };
+        let (signer_id, coins, pay_to, fee, valid_until) = ready;
+        let body = Body::TradeReady(TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to: pay_to.clone(), pay_to });
+        let (event, rumor) = self.reply(sender, id, body, now).ok()?;
+        self.trades.insert(rumor, (*sender, p.side, p.give.0, signer_id));
+        Some(event)
+    }
+
+    /// The taker's irrevocable acceptance: the signer checks it and signs last; we broadcast at once and, as soon as the node takes
+    /// it, hedge. Within the signer's checks there is no choice left (the user's decision, 2026-12-01).
+    fn on_trade_signed(&mut self, sender: &PublicKey, id: &str, t: TradeSigned, now: u64) -> Option<Event> {
+        let Some((asker, side, give, signer_id)) = self.trades.get(&t.ready_event).cloned() else {
+            return self.reject(sender, id, "no firm offer of this maker matches", now);
+        };
+        if asker != *sender {
+            return self.reject(sender, id, "no firm offer of this maker matches", now);
+        }
+        let call = Call::SignTrade { id: signer_id, tx: t.tx.clone(), get: t.get.0, mid: t.mid.0, at: t.at };
+        let raw = match self.signer.call(&call) {
+            Ok(Reply::SignedTrade(raw)) => raw,
+            Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's record of the book has a gap at that moment; not traded", now),
+            other => {
+                eprintln!("rfq: trade refused by the signer: {other:?}");
+                return self.reject(sender, id, &format!("declined: {other:?}"), now);
+            }
+        };
+        let tx: simplicityhl::elements::Transaction = match from_hex(&raw).ok().and_then(|b| simplicityhl::elements::encode::deserialize(&b).ok()) {
+            Some(tx) => tx,
+            None => return self.reject(sender, id, "the signer's trade can't be read", now),
+        };
+        let txid = match self.chain.broadcast(&tx) {
+            Ok(txid) => txid,
+            Err(e) => {
+                eprintln!("rfq: trade broadcast refused: {e}");
+                return self.reject(sender, id, "the trade couldn't be broadcast: the taker's coins were spent first, or it expired", now);
+            }
+        };
+        self.trades.remove(&t.ready_event);
+        if let Some(cmd) = self.cfg.trade.as_ref().and_then(|c| c.hedge_command.clone()) {
+            let side = match side {
+                TradeSide::Buy => "buy",
+                TradeSide::Sell => "sell",
+            };
+            match std::process::Command::new(&cmd).args([side, &give.to_string(), &t.get.0.to_string(), &txid.to_string()]).spawn() {
+                Ok(_) => println!("trade {txid}: {side} {give} for {}, hedging", t.get.0),
+                Err(e) => eprintln!("rfq: trade {txid} is in the mempool but the hedge command failed to start: {e}"),
+            }
+        }
+        let body = Body::TradeDone(TradeDone { ready_event: t.ready_event, txid: txid.to_string() });
+        self.reply(sender, id, body, now).ok().map(|(event, _)| event)
     }
 
     fn on_request(&mut self, sender: &PublicKey, id: &str, request: Request, now: u64) -> Option<Event> {
@@ -737,6 +854,12 @@ fn run_relay(
             if last_offer.is_none_or(|t| t.elapsed() >= offer_every) || balances_now != offered_for {
                 offered_for = balances_now;
                 let offer = handler.lock().map_err(|_| "poisoned".to_string()).and_then(|mut h| h.offer(now_secs()));
+                // The trade offer beside it, only while the signer trades and its book is live.
+                if let Some(t) = handler.lock().ok().and_then(|mut h| h.trade_offer(now_secs())) {
+                    if let Err(e) = relay.publish(&t) {
+                        eprintln!("rfq: {url}: {e}");
+                    }
+                }
                 match offer.and_then(|o| relay.publish(&o)) {
                     Ok(()) => last_offer = Some(Instant::now()),
                     Err(e) => {

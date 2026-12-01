@@ -696,7 +696,6 @@ impl Signer {
         u64::try_from(balance).map_err(|_| "a USDT0 balance over 64 bits".to_string())
     }
 
-    /// What we can lock now: the USDT0 held, and with a vault, no more than its window still allows.
     // ---- Trades on Liquid (docs/lbtc.md) ----
 
     fn trading(&self) -> Result<&(TradeConfig, Live), Stop> {
@@ -857,6 +856,7 @@ impl Signer {
         Ok(Reply::SignedTrade(serialize_hex(&tx)))
     }
 
+    /// What we can lock now: the USDT0 held, and with a vault, no more than its window still allows.
     fn capacity(&self) -> Outcome {
         let liquid_units = self.payable_coins()?.iter().filter(|c| c.secrets.asset == usdt()).map(|c| c.secrets.value).sum();
         let mut polygon_units = self.polygon_usdt()?;
