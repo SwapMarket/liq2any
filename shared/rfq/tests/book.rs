@@ -97,8 +97,10 @@ fn the_feed_keeps_the_book_live_and_its_record_unbroken_while_all_is_well() {
     assert_eq!(feed.bitfinex_now(local), Some(local + 40), "Bitfinex's clock from the pong");
     let live = feed.live(local).expect("live");
     let last = ts_of(RECORDING.lines().last().unwrap());
-    assert_eq!(feed.at(last), Some(live), "the record's latest is the book now");
-    assert!(feed.at(last - 2_000).is_some(), "and a moment ago is in the record");
+    assert_eq!(feed.at(last, local), Some(live), "the record's latest is the book now");
+    assert_eq!(feed.at(local + 40, local), Some(live), "now, after the last change, is the book now");
+    assert!(feed.at(local + 41 + 1_000, local).is_none(), "but not the future");
+    assert!(feed.at(last - 2_000, local).is_some(), "and a moment ago is in the record");
 }
 
 #[test]
@@ -108,7 +110,7 @@ fn a_quiet_feed_or_a_missing_pong_goes_stale_and_reconnects() {
     // Nothing for over 5 seconds: stale, and the record is forgotten.
     assert_eq!(feed.on_tick(local + cfg.silent_ms + 1), Some(Do::Reconnect));
     assert!(feed.live(local + cfg.silent_ms + 1).is_none());
-    assert!(feed.at(ts_of(RECORDING.lines().last().unwrap())).is_none(), "nothing is looked up across a break");
+    assert!(feed.at(ts_of(RECORDING.lines().last().unwrap()), local).is_none(), "nothing is looked up across a break");
 
     let (mut feed, local) = replayed(cfg);
     // A ping sent, then messages keep coming but no pong: stale after 2 seconds.

@@ -1215,3 +1215,160 @@ fn vault_only(world: &World, client: &mut Client) {
     set(SIGNER, VAULT_CAP);
     assert_eq!(pending(client), pending_before, "nothing signed, so no nonce taken");
 }
+
+// ---- Trades on Liquid (docs/lbtc.md) ----
+
+/// The signer trades only within its own checks: a firm offer's coins open on chain; a taker-signed trade is signed only if it pays
+/// the signer exactly, at a price covering its hedge from its own live record of Bitfinex's book; and a retry gets the same bytes.
+/// Needs the network too, for Bitfinex.
+#[test]
+#[ignore = "needs elementsd, Foundry and the network; see the module docs"]
+fn the_signer_trades_only_within_its_own_checks() {
+    use liq2any_chain::trade::{build, secrets_open, sign, Side, Terms};
+    use liq2any_rfq::messages::TradeSide;
+    use liq2any_rfq::rules::trade_get;
+    use liq2any_signer::TradeConfig;
+    use simplicityhl::elements::confidential::{AssetBlindingFactor, ValueBlindingFactor};
+    use simplicityhl::elements::TxOutSecrets;
+
+    let root = std::env::temp_dir().join(format!("liq2any-signer-trade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let private = root.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let node = Node::start(&root, 7);
+    node.mine(1);
+    let issued: serde_json::Value = serde_json::from_str(&node.rpc.call(&["issueasset", "100000", "0", "false"]).unwrap()).unwrap();
+    let usdt_id = issued["asset"].as_str().unwrap().to_string();
+    node.mine(1);
+    let info: serde_json::Value = serde_json::from_str(&node.rpc.call(&["getsidechaininfo"]).unwrap()).unwrap();
+    let lbtc_id = info["pegged_asset"].as_str().unwrap().to_string();
+    use_network(NetworkConfig { params: &AddressParams::ELEMENTS, usdt: AssetId::from_str(&usdt_id).unwrap(), lbtc: AssetId::from_str(&lbtc_id).unwrap() });
+    let chain = Esplora::Node(node.rpc.clone());
+    let genesis = BlockHash::from_str(&chain.genesis().unwrap()).unwrap();
+    let evm = Evm::start(7);
+    let keys = root.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("polygon.key"), from_hex(SIGNER_KEY).unwrap()).unwrap();
+    let socket = private.join("signer.sock");
+    let usd = |dollars: u64| dollars * 100_000_000;
+    let config = Config {
+        network: "testnet".into(),
+        socket: socket.clone(),
+        ledger: root.join("signer.db"),
+        keys_dir: keys,
+        liquid: LiquidSource::Node { cli: node.rpc.cli.clone(), args: node.rpc.args.clone() },
+        polygon: PolygonConfig { rpc: evm.url.clone(), escrow: Some(evm.escrow.to_string()), token: Some(evm.token.to_string()), fees: Default::default(), maker_vault: None },
+        limits: Limits::from(&EngineConfig::default()),
+        regtest_assets: Some((usdt_id.clone(), lbtc_id.clone())),
+        fee_coin_sats: FEE,
+        fresh_addresses: false,
+        withdraw_to: WithdrawTo::default(),
+        trade: Some(TradeConfig { buy_spread_bps: 25, sell_spread_bps: 25, tolerance_bps: 10, max_per_trade: usd(300), max_per_hour: usd(1_000) }),
+    };
+    let config_path = root.join("signer.json");
+    std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+    let _signer = SignerProcess::start(&config_path, &socket);
+    let mut client = Client::connect(&socket).unwrap();
+
+    // Our own view of Bitfinex, as a taker's page has: its mid and its clock.
+    let feed = liq2any_rfq::bitfinex::Live::start(liq2any_rfq::bitfinex::URL, Default::default());
+    let t = Instant::now();
+    loop {
+        let live = matches!(client.call(&Call::TradeTerms).unwrap(), Reply::TradeTerms { live: true, .. });
+        if live && feed.live().is_some() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "the books didn't go live");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    println!("    ok: the signer's own book and ours are live");
+
+    let Reply::Identity { liquid_address, .. } = client.call(&Call::Identity).unwrap() else { panic!("identity") };
+    node.fund(&liquid_address, 2_000_000, "bitcoin");
+    node.fund(&liquid_address, usd(500), &usdt_id);
+    let taker = Wallet { key: keypair_from(&random32().unwrap()).unwrap(), blinding: SecretKey::from_slice(&random32().unwrap()).unwrap() };
+    node.fund(&taker.address().to_string(), usd(200), &usdt_id);
+    node.fund(&taker.address().to_string(), 1_000, "bitcoin");
+    node.mine(1);
+
+    // A firm offer: our coins, whose secrets must open them on chain.
+    let ready = |client: &mut Client, side, give| match client.call(&Call::TradeCoins { side, give }).unwrap() {
+        Reply::TradeReady { id, coins, pay_to, fee, valid_until } => (id, coins, Address::from_str(&pay_to).unwrap(), fee, valid_until),
+        other => panic!("{other:?}"),
+    };
+    let coins_of = |coins: &[liq2any_rfq::messages::TradeCoin]| -> Vec<SecretCoin> {
+        coins
+            .iter()
+            .map(|c| {
+                let txid = simplicityhl::elements::Txid::from_str(&c.txid).unwrap();
+                let out = chain.tx(&txid).unwrap().output[c.vout as usize].clone();
+                let secrets = TxOutSecrets::new(AssetId::from_str(&c.asset).unwrap(), AssetBlindingFactor::from_str(&c.asset_bf).unwrap(), c.value.0, ValueBlindingFactor::from_str(&c.value_bf).unwrap());
+                assert!(secrets_open(&out, &secrets), "the coin's secrets open it");
+                SecretCoin { coin: liq2any_chain::liquid::Coin { outpoint: OutPoint::new(txid, c.vout), out, height: Some(1) }, secrets }
+            })
+            .collect()
+    };
+    let give = usd(100);
+    let (id, coins, pay_to, fee, valid_until) = ready(&mut client, TradeSide::Buy, give);
+    assert!(valid_until <= now() + 60, "a firm offer for a minute at most");
+    let maker = Side { coins: coins_of(&coins), pay_to: pay_to.clone(), change_to: pay_to.clone() };
+    println!("    ok: a firm offer of {} coins for a minute, each opening on chain", coins.len());
+
+    // The taker prices at its own mid and moment, and signs first.
+    let at = feed.bitfinex_now().unwrap();
+    let mid = feed.at(at).unwrap().mid().unwrap();
+    let get = trade_get(TradeSide::Buy, give, mid, 25).unwrap();
+    let taker_side = Side { coins: chain.secret_coins(&taker.address(), &taker.blinding).unwrap(), pay_to: taker.address(), change_to: taker.address() };
+    let mine: Vec<OutPoint> = taker_side.coins.iter().map(|c| c.coin.outpoint).collect();
+    let signed = |terms: &Terms| {
+        let (mut tx, utxos) = build(terms, &taker_side, &maker).unwrap();
+        sign(&mut tx, &utxos, &mine, |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
+        serialize_hex(&tx)
+    };
+    let terms = Terms { give_asset: usdt(), give, get_asset: lbtc(), get, fee };
+    let honest = signed(&terms);
+    let sign_trade = |client: &mut Client, id: &str, tx: &str, get, at| client.call(&Call::SignTrade { id: id.into(), tx: tx.into(), get, mid, at }).unwrap();
+
+    // Refused: a `get` one sat more than its own mid gives; an acceptance 20 seconds old; an offer that isn't ours; a trade paying us
+    // a unit less than the offer.
+    assert!(matches!(sign_trade(&mut client, &id, &honest, get + 1, at), Reply::Refused(Refusal::TradeMismatch(_))));
+    assert!(matches!(sign_trade(&mut client, &id, &honest, get, at - 20_000), Reply::Refused(_)));
+    assert!(matches!(sign_trade(&mut client, "0000", &honest, get, at), Reply::Refused(Refusal::TradeUnknown)));
+    let short = signed(&Terms { give: give - 1, ..terms.clone() });
+    assert!(matches!(sign_trade(&mut client, &id, &short, get, at), Reply::Refused(Refusal::TradeMismatch(_))));
+    println!("    ok: refused a price one sat too good, a stale acceptance, an unknown offer, and a trade paying us less");
+
+    let Reply::SignedTrade(raw) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("the honest trade") };
+    let Reply::SignedTrade(again) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("a retry") };
+    assert_eq!(raw, again, "a retry gets the same bytes");
+    let tx: LiquidTx = deserialize(&from_hex(&raw).unwrap()).unwrap();
+    let txid = chain.broadcast(&tx).expect("the node takes the trade");
+    node.mine(1);
+    let got: u64 = chain.secret_coins(&taker.address(), &taker.blinding).unwrap().iter().filter(|c| c.secrets.asset == lbtc()).map(|c| c.secrets.value).sum();
+    assert_eq!(got, get + 1_000, "the L-BTC bought, and the taker's own L-BTC back");
+    println!("    ok: trade {} confirmed: {} USDt for {} sats at mid {}", &txid.to_string()[..12], give / 100_000_000, get, mid);
+
+    // Too big for the signer's limit per trade.
+    assert!(matches!(client.call(&Call::TradeCoins { side: TradeSide::Buy, give: usd(301) }).unwrap(), Reply::Refused(Refusal::OverSwapLimit)));
+
+    // And the other way: the taker sells L-BTC for L-USDt.
+    let give = 100_000;
+    let (id, coins, pay_to, fee, _) = ready(&mut client, TradeSide::Sell, give);
+    let maker = Side { coins: coins_of(&coins), pay_to: pay_to.clone(), change_to: pay_to };
+    let at = feed.bitfinex_now().unwrap();
+    let mid = feed.at(at).unwrap().mid().unwrap();
+    let get = trade_get(TradeSide::Sell, give, mid, 25).unwrap();
+    let taker_side = Side { coins: chain.secret_coins(&taker.address(), &taker.blinding).unwrap().into_iter().filter(|c| c.secrets.asset == lbtc()).collect(), pay_to: taker.address(), change_to: taker.address() };
+    let mine: Vec<OutPoint> = taker_side.coins.iter().map(|c| c.coin.outpoint).collect();
+    let (mut tx, utxos) = build(&Terms { give_asset: lbtc(), give, get_asset: usdt(), get, fee }, &taker_side, &maker).unwrap();
+    sign(&mut tx, &utxos, &mine, |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
+    let Reply::SignedTrade(raw) = client.call(&Call::SignTrade { id, tx: serialize_hex(&tx), get, mid, at }).unwrap() else { panic!("the sell") };
+    chain.broadcast(&deserialize::<LiquidTx>(&from_hex(&raw).unwrap()).unwrap()).expect("the node takes the sell");
+    node.mine(1);
+    println!("    ok: a sell confirmed too: {give} sats for {get} L-USDt units at mid {mid}");
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}

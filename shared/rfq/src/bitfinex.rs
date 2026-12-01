@@ -50,7 +50,7 @@ impl Live {
 
     /// The book at `at`, Bitfinex's milliseconds, if the record was unbroken then.
     pub fn at(&self, at: u64) -> Option<Top> {
-        self.0.lock().ok()?.at(at).cloned()
+        self.0.lock().ok()?.at(at, local_ms()).cloned()
     }
 }
 

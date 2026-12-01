@@ -192,7 +192,7 @@ pub struct History {
     /// Each change, oldest first; only while live.
     tops: VecDeque<(u64, Top)>,
     /// From when the record is unbroken, and up to when it was last known live (a change, a matching checksum, a heartbeat or a pong).
-    live_since: Option<u64>,
+    pub(crate) live_since: Option<u64>,
     live_until: u64,
     keep_ms: u64,
 }
@@ -444,8 +444,13 @@ impl Feed {
         self.history.now(self.bitfinex_now(local)?, self.cfg.silent_ms)
     }
 
-    /// The book as it was at `at`, Bitfinex's milliseconds, if the record was unbroken then.
-    pub fn at(&self, at: u64) -> Option<&Top> {
-        self.history.at(at)
+    /// The book as it was at `at`, Bitfinex's milliseconds, if the record was unbroken then. A moment after the last sign of life
+    /// but not after now, while the feed is live, is the book now: nothing has changed it since.
+    pub fn at(&self, at: u64, local: u64) -> Option<&Top> {
+        if let Some(top) = self.history.at(at) {
+            return Some(top);
+        }
+        let now = self.bitfinex_now(local)?;
+        (at <= now && at >= self.history.live_since?).then(|| self.live(local)).flatten()
     }
 }
