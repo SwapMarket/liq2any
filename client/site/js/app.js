@@ -187,8 +187,8 @@ function pickTarget() {
   // Each route by name, a custodial one marked in red; a target only a custodial route reaches gets a red edge too.
   const custodial = (text) => h('span', { class: 'custodial' }, text);
   const via = (t) => (t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
-    : [[t.eid && 'USDT0 bridge', t.mesh && 'USDT0 bridge and Legacy Mesh', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
-      t.oneclick && R.nonCustodialRoute(t) && ' or ', t.oneclick && custodial('NEAR Intents')].filter(Boolean));
+    : [[t.eid && 'USDT0 bridge', t.mesh && 'USDT0 bridge + Legacy Mesh', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
+      t.oneclick && (R.nonCustodialRoute(t) ? [' ', h('span', { class: 'or-alt' }, 'or ', custodial('NEAR Intents'))] : custodial('NEAR Intents'))].flat().filter(Boolean));
   const item = (t) => h('button', { class: `pick-item${currentPair().to === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
@@ -225,7 +225,8 @@ function pickSource() {
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => { close(); pickToken('from', id); };
   const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'USDT0 bridge' : t.meshIn ? 'Legacy Mesh + USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
-  const via = (t) => [own(t), own(t) && t.oneclick && ' or ', t.oneclick && h('span', { class: 'custodial' }, 'NEAR Intents')].filter(Boolean);
+  // The alternative kept whole, so it wraps to a line of its own rather than splitting.
+  const via = (t) => [own(t), t.oneclick && (own(t) ? [' ', h('span', { class: 'or-alt' }, 'or ', h('span', { class: 'custodial' }, 'NEAR Intents'))] : h('span', { class: 'custodial' }, 'NEAR Intents'))].flat().filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t), heldLine(t)),

@@ -280,4 +280,5 @@ body { padding-bottom: var(--wallet-wait, 0px); }
 .walletconnect-qr { display: block; margin: 8px auto 0; font-size: .88rem; }
 .pick-held { display: block; }
 .pick-held:empty { display: none; }
-.pick-item > small { max-width: 13em; text-align: right; }
+.pick-item > small { max-width: 14em; text-align: right; }
+.pick-item .or-alt { white-space: nowrap; }
