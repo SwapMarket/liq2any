@@ -124,7 +124,7 @@ pub struct Coin {
     pub height: Option<u32>,
 }
 
-fn input(previous_output: OutPoint, sequence: Sequence) -> TxIn {
+pub(crate) fn input(previous_output: OutPoint, sequence: Sequence) -> TxIn {
     TxIn {
         previous_output,
         is_pegin: false,

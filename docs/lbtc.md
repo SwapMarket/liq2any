@@ -130,6 +130,7 @@ standing offers.
 | Bitfinex's BTC/USDt book | `tBTCUST` exists; REST and WebSocket serve its book | `api-pub.bitfinex.com/v2/conf/pub:list:pair:exchange`, `/v2/book/tBTCUST/P0` |
 | Bitfinex from a page | REST blocked by CORS; WebSocket works, 50 levels | Headless Chromium on the page's origin |
 | Liquid's replacement policy | Elements v23.3.4 has opt-in RBF only (BIP125), no `-mempoolfullrbf`: a transaction not signalling RBF isn't replaced, and the first seen wins | `elementsd -help` of the binary on this machine |
+| A trade and its race, on a node | On a regtest Elements node (`shared/chain/tests/trade.rs`): a trade of 3 inputs and 5 outputs, every output but the fee blinded, confirmed whole, each side paid exactly its terms; 545 discount vbytes, 112 sats of fee at 0.2 sat/dvB. With the taker's cancel broadcast first the trade is refused (`txn-mempool-conflict`) and stays invalid once the cancel confirms; with the trade first the cancel is refused. A cancel is 251 discount vbytes | The test, run 2026-12-01 |
 | Liquid's fee | 0.1 sat per discounted vbyte. 1 input and 2 outputs: 1,330 vbytes, 214 discounted, 22 sats; 18 inputs and 5 outputs: 1,555 discounted, 156 sats | Blockstream's Liquid API: fee estimates, and `discount_vsize` and `fee` of a block's transactions |
 
 **UNVERIFIED:**
@@ -144,7 +145,8 @@ standing offers.
 
 1. **Scope of the first version:** L-BTC ↔ L-USDt alone. Chaining with USDT0 (section 2) comes later.
 2. **How the taker's side is signed:** by the page's key. The taker sends L-BTC or L-USDt to a one-time address the page holds,
-   with any wallet, as a plain send; the page then makes the swap and pays the taker's own Liquid address. One extra Liquid
+   with any wallet, as a plain send (with L-USDt, also about 100 sats of L-BTC: Liquid's fees are paid only in L-BTC, so without
+   it a cancel couldn't be paid; the trade gives it back as change); the page then makes the swap and pays the taker's own Liquid address. One extra Liquid
    transaction (about a minute, a few sats); the recovery file keeps the key, as for swaps. Signing in the taker's own wallet,
    which few Liquid wallets can, is left for later.
 3. **The swap's Liquid fee:** paid by the maker, inside its spread. A cancel's fee is the taker's, from the page's key.
