@@ -248,6 +248,13 @@ pub fn plain_address(address: &str) -> Result<String, String> {
     Ok(a.to_unconfidential().to_string())
 }
 
+/// The script an address pays, as hex: what coins at it are read by.
+#[wasm_bindgen]
+pub fn address_script(address: &str) -> Result<String, String> {
+    let a = Address::from_str(address).map_err(|e| format!("bad Liquid address: {e}"))?;
+    Ok(hex(a.script_pubkey().as_bytes()))
+}
+
 /// The addresses of a swap, derived here and never taken from the maker.
 #[wasm_bindgen]
 pub fn swap_info(args: &str) -> Result<String, String> {

@@ -8,6 +8,7 @@ import * as OC from './oneclick.js';
 import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
 import { Relays } from './relay.js';
+import { initTrade, tradeView } from './trade.js';
 import { CANCELLABLE, CLAIM_GAS_FOR_QUOTE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { forgetDirect, forgetInbound, loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
@@ -28,6 +29,8 @@ let engine = null;
 let esplora = [];
 let polygon = null;
 const offers = new Map();
+// Makers' offers to trade L-BTC against L-USDt (docs/lbtc.md), by maker: their own events, apart from swap offers.
+const tradeOffers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
 const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null, polygonTo: '' };
@@ -1347,7 +1350,12 @@ function onEvent(event) {
   const text = JSON.stringify(event);
   if (event.kind === OFFER_KIND) {
     const got = JSON.parse(W.read_offer(text, NETWORK.name, BigInt(now())));
-    if (!got) return;
+    if (!got) {
+      const trade = JSON.parse(W.read_trade_offer(text, NETWORK.name, BigInt(now())));
+      const known = trade && tradeOffers.get(trade.maker);
+      if (trade && (!known || known.created_at <= trade.created_at)) tradeOffers.set(trade.maker, trade);
+      return;
+    }
     const known = offers.get(got.maker);
     // Checked when it arrives, and again by the book, so a maker that stops publishing drops off an open page too.
     got.expires_at = Number(event.tags.find((t) => t[0] === 'expiration')?.[1] ?? 0);
@@ -3935,12 +3943,19 @@ function setTrustClaim(custodial) {
 
 const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.noLiquid }, h('h1', {}, 'Liquid USDt Bridge'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
 
+// The trade view's share of the page (client/site/js/trade.js).
+initTrade({
+  W, NETWORK, h, now, log, render, negotiations, sendTo, waitFor, WRAP_KIND, tradeOffers,
+  esplora: () => esplora, relays: () => relays,
+  qr: (text) => { const box = h('div', { class: 'deposit-qr' }); qrView(text).then((q) => box.replaceChildren(q)).catch(() => {}); return box; },
+});
+
 function render() {
   const tab = (location.hash.replace('#', '') || 'swap');
   document.querySelectorAll('.tab[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
   const view = $('view');
   const below = $('below');
-  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote && !ui.inbound;
+  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && tab !== 'lbtc' && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote && !ui.inbound;
   // A swap's own card says what its route trusts; the footer goes back to the promise everywhere but the form.
   if (!showForm) setTrustClaim(false);
   // A file picker or a half-typed address shouldn't vanish when the chain is polled. Going back to the form isn't a poll, so it goes ahead.
@@ -3958,7 +3973,7 @@ function render() {
   below.replaceChildren();
   // In place only within one view. Switching starts afresh: patching the form's own card into a swap's had left the form element
   // on the page in disguise, so Back, finding it there, never brought the form back.
-  const which = tab === 'rescue' || tab === 'history' || (tab === 'faucet' && NETWORK.faucet) ? tab : ui.openOrder ? `order:${ui.openOrder}` : ui.inbound ? `inbound:${ui.inbound}` : 'quote';
+  const which = tab === 'rescue' || tab === 'history' || tab === 'lbtc' || (tab === 'faucet' && NETWORK.faucet) ? tab : ui.openOrder ? `order:${ui.openOrder}` : ui.inbound ? `inbound:${ui.inbound}` : 'quote';
   if (view.dataset.view !== which || form.el.isConnected) {
     view.replaceChildren();
     view.dataset.view = which;
@@ -3967,6 +3982,8 @@ function render() {
     patch(view, [rescueView()]);
   } else if (tab === 'history') {
     patch(view, [historyView()].flat());
+  } else if (tab === 'lbtc') {
+    patch(view, [tradeView()].flat().filter(Boolean));
   } else if (tab === 'faucet' && NETWORK.faucet) {
     patch(view, [faucetView()]);
   } else if (ui.openOrder && orderOf(ui.openOrder).length) {
