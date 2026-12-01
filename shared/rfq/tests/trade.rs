@@ -1,5 +1,6 @@
-//! The trade messages (docs/lbtc.md): their wire form, the taker's check of a quote, and the trade offer, kept apart from the swap
-//! offer so clients that don't trade never see it.
+//! The trade messages (docs/lbtc.md): their wire form; the price, from Bitfinex's mid and the maker's spread, which the page and the
+//! maker compute alike; the taker's check of the maker's coins; the maker's check of the price a taker accepted at; and the trade
+//! offer, kept apart from the swap offer so clients that don't trade never see it.
 
 use liq2any_rfq::messages::*;
 use liq2any_rfq::rules::*;
@@ -7,7 +8,11 @@ use liq2any_rfq::wrap::*;
 use nostr::prelude::*;
 
 const NOW: u64 = 1_793_888_350;
+const NOW_MS: u64 = NOW * 1_000;
 const NET: &str = "testnet";
+// Bitfinex's BTC/USDt mid at 60,804, in L-USDt base units (8 decimals) per BTC.
+const MID: u64 = 60_804 * 100_000_000;
+const GIVE: u64 = 1_000 * 100_000_000;
 
 fn envelope(body: Body) -> Envelope {
     Envelope { v: VERSION, id: hex(&[7; 32]), network: NET.into(), sent_at: NOW, body }
@@ -17,40 +22,34 @@ fn coin(n: u8) -> TradeCoin {
     TradeCoin { txid: hex(&[n; 32]), vout: 1, asset: hex(&[0x6f; 32]), value: Units(2_000_000), asset_bf: hex(&[1; 32]), value_bf: hex(&[2; 32]) }
 }
 
-fn request() -> TradeRequest {
-    TradeRequest { side: TradeSide::Buy, give: Units(100_000_000_000) }
+fn prepare() -> TradePrepare {
+    TradePrepare { side: TradeSide::Buy, give: Units(GIVE) }
 }
 
-// 1,000 L-USDt (8 decimals) for 1,640,000 sats of L-BTC, at Bitfinex's 60,804 less the spread.
-fn quote() -> TradeQuote {
-    TradeQuote {
-        give: Units(100_000_000_000),
-        get: Units(1_640_000),
-        fee: Units(112),
-        expiry: NOW + 10,
-        reference: Units(6_080_400_000_000),
-        coins: vec![coin(3)],
-        pay_to: "tlq1qqmakerpay".into(),
-        change_to: "tlq1qqmakerchange".into(),
-    }
+fn ready() -> TradeReady {
+    TradeReady { give: Units(GIVE), fee: Units(112), valid_until: NOW + 120, coins: vec![coin(3)], pay_to: "tlq1qqmakerpay".into(), change_to: "tlq1qqmakerchange".into() }
+}
+
+fn signed(get: u64, mid: u64, at: u64) -> TradeSigned {
+    TradeSigned { ready_event: hex(&[9; 32]), tx: "02ab".into(), get: Units(get), mid: Units(mid), at }
 }
 
 #[test]
 fn trade_bodies_round_trip_and_refuse_unknown_fields() {
     for body in [
-        Body::TradeRequest(request()),
-        Body::TradeQuote(quote()),
-        Body::TradeSigned(TradeSigned { quote_event: hex(&[9; 32]), tx: "02ab".into() }),
-        Body::TradeDone(TradeDone { quote_event: hex(&[9; 32]), txid: hex(&[8; 32]) }),
+        Body::TradePrepare(prepare()),
+        Body::TradeReady(ready()),
+        Body::TradeSigned(signed(1_640_527, MID, NOW_MS)),
+        Body::TradeDone(TradeDone { ready_event: hex(&[9; 32]), txid: hex(&[8; 32]) }),
     ] {
         let e = envelope(body);
         let json = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), e);
     }
-    let json = serde_json::to_value(envelope(Body::TradeRequest(request()))).unwrap();
-    assert_eq!(json["type"], "trade-request");
+    let json = serde_json::to_value(envelope(Body::TradePrepare(prepare()))).unwrap();
+    assert_eq!(json["type"], "trade-prepare");
     assert_eq!(json["body"]["side"], "buy");
-    assert_eq!(json["body"]["give"], "100000000000", "amounts as decimal strings");
+    assert_eq!(json["body"]["give"], GIVE.to_string(), "amounts as decimal strings");
     let mut extra = json.clone();
     extra["body"]["price"] = "1".into();
     assert!(serde_json::from_value::<Envelope>(extra).is_err(), "an unknown field is refused");
@@ -60,19 +59,37 @@ fn trade_bodies_round_trip_and_refuse_unknown_fields() {
 }
 
 #[test]
-fn the_taker_checks_every_field_of_a_quote() {
-    check_trade_quote(&request(), &quote(), NOW).unwrap();
-    let refused = |q: TradeQuote| check_trade_quote(&request(), &q, NOW).unwrap_err();
-    assert_eq!(refused(TradeQuote { expiry: NOW - 1, ..quote() }), Refused::QuoteExpired);
-    assert!(matches!(refused(TradeQuote { expiry: NOW + MAX_TRADE_QUOTE_SECS + 1, ..quote() }), Refused::Malformed(_)), "valid too long");
-    assert_eq!(refused(TradeQuote { give: Units(1), ..quote() }), Refused::BadAmounts, "a quote for another amount");
-    assert_eq!(refused(TradeQuote { get: Units(0), ..quote() }), Refused::BadAmounts);
-    assert_eq!(refused(TradeQuote { reference: Units(0), ..quote() }), Refused::BadAmounts);
-    assert!(matches!(refused(TradeQuote { fee: Units(0), ..quote() }), Refused::Malformed(_)));
-    assert!(matches!(refused(TradeQuote { fee: Units(MAX_TRADE_FEE + 1), ..quote() }), Refused::Malformed(_)));
-    assert!(matches!(refused(TradeQuote { coins: vec![], ..quote() }), Refused::Malformed(_)));
-    assert!(matches!(refused(TradeQuote { coins: (0..=MAX_TRADE_COINS as u8).map(coin).collect(), ..quote() }), Refused::Malformed(_)));
-    assert!(matches!(refused(TradeQuote { coins: vec![coin(3), coin(3)], ..quote() }), Refused::Malformed(_)), "a coin twice");
+fn the_price_is_the_mid_and_the_spread_rounded_against_the_taker() {
+    // 1,000 L-USDt at 60,804 plus 25 bps buys 1,640,527 sats; 1,640,000 sats at 60,804 less 25 bps sell for 994.69263600.
+    assert_eq!(trade_get(TradeSide::Buy, GIVE, MID, 25), Some(1_640_527));
+    assert_eq!(trade_get(TradeSide::Sell, 1_640_000, MID, 25), Some(99_469_263_600));
+    // A wider spread pays less, both ways; no spread at all pays the mid.
+    assert!(trade_get(TradeSide::Buy, GIVE, MID, 50).unwrap() < trade_get(TradeSide::Buy, GIVE, MID, 25).unwrap());
+    assert!(trade_get(TradeSide::Sell, 1_640_000, MID, 50).unwrap() < trade_get(TradeSide::Sell, 1_640_000, MID, 25).unwrap());
+    assert_eq!(trade_get(TradeSide::Buy, MID, MID, 0), Some(100_000_000), "a mid's worth buys one BTC");
+    // A round trip loses about both spreads, and never gains.
+    let sats = trade_get(TradeSide::Buy, GIVE, MID, 25).unwrap();
+    let back = trade_get(TradeSide::Sell, sats, MID, 25).unwrap();
+    assert!(back < GIVE && back > GIVE - GIVE / 10_000 * 51, "{back}");
+    // Nonsense refused rather than divided by zero or overflowed.
+    assert_eq!(trade_get(TradeSide::Buy, GIVE, 0, 25), None);
+    assert_eq!(trade_get(TradeSide::Buy, GIVE, MID, 10_000), None);
+    assert_eq!(trade_get(TradeSide::Buy, 1, MID, 25), None, "too little to buy one sat");
+    assert_eq!(trade_get(TradeSide::Sell, u64::MAX, u64::MAX, 0), None, "too much to pay out");
+}
+
+#[test]
+fn the_taker_checks_every_field_of_the_makers_coins() {
+    check_trade_ready(&prepare(), &ready(), NOW).unwrap();
+    let refused = |r: TradeReady| check_trade_ready(&prepare(), &r, NOW).unwrap_err();
+    assert_eq!(refused(TradeReady { valid_until: NOW - 1, ..ready() }), Refused::QuoteExpired);
+    assert!(matches!(refused(TradeReady { valid_until: NOW + MAX_TRADE_READY_SECS + 1, ..ready() }), Refused::Malformed(_)));
+    assert_eq!(refused(TradeReady { give: Units(1), ..ready() }), Refused::BadAmounts, "coins for another amount");
+    assert!(matches!(refused(TradeReady { fee: Units(0), ..ready() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { fee: Units(MAX_TRADE_FEE + 1), ..ready() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { coins: vec![], ..ready() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { coins: (0..=MAX_TRADE_COINS as u8).map(coin).collect(), ..ready() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { coins: vec![coin(3), coin(3)], ..ready() }), Refused::Malformed(_)), "a coin twice");
     for bad in [
         TradeCoin { txid: "ab".into(), ..coin(3) },
         TradeCoin { asset: hex(&[0x6f; 31]), ..coin(3) },
@@ -80,17 +97,42 @@ fn the_taker_checks_every_field_of_a_quote() {
         TradeCoin { value_bf: hex(&[2; 33]), ..coin(3) },
         TradeCoin { value: Units(0), ..coin(3) },
     ] {
-        assert!(matches!(refused(TradeQuote { coins: vec![bad], ..quote() }), Refused::Malformed(_)));
+        assert!(matches!(refused(TradeReady { coins: vec![bad], ..ready() }), Refused::Malformed(_)));
     }
-    assert!(matches!(refused(TradeQuote { pay_to: String::new(), ..quote() }), Refused::Malformed(_)));
-    assert!(matches!(refused(TradeQuote { change_to: "tlq1 <script>".into(), ..quote() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { pay_to: String::new(), ..ready() }), Refused::Malformed(_)));
+    assert!(matches!(refused(TradeReady { change_to: "tlq1 <script>".into(), ..ready() }), Refused::Malformed(_)));
+}
+
+#[test]
+fn the_maker_honours_the_price_at_acceptance_within_its_tolerance() {
+    let fair = trade_get(TradeSide::Buy, GIVE, MID, 25).unwrap();
+    let check = |s: &TradeSigned, maker_mid: u64, now_ms: u64| check_trade_price(TradeSide::Buy, GIVE, s, 25, maker_mid, 5, now_ms);
+    // The taker priced at the same mid the maker recorded, and its message took 4 seconds: the maker must sign.
+    check(&signed(fair, MID, NOW_MS), MID, NOW_MS + 4_000).unwrap();
+    // The page's feed read a mid 3 bps lower than the maker's: within 5 bps, so still honoured.
+    let lower = MID - MID / 10_000 * 3;
+    check(&signed(trade_get(TradeSide::Buy, GIVE, lower, 25).unwrap(), lower, NOW_MS), MID, NOW_MS).unwrap();
+    // 8 bps lower: more than the tolerance, declined.
+    let far = MID - MID / 10_000 * 8;
+    assert_eq!(check(&signed(trade_get(TradeSide::Buy, GIVE, far, 25).unwrap(), far, NOW_MS), MID, NOW_MS), Err(Refused::BadAmounts));
+    // A `get` that isn't what its own mid gives, even by one sat.
+    assert_eq!(check(&signed(fair + 1, MID, NOW_MS), MID, NOW_MS), Err(Refused::BadAmounts));
+    // Accepted 11 seconds ago, or in the future beyond the clock skew allowed: stale.
+    assert_eq!(check(&signed(fair, MID, NOW_MS), MID, NOW_MS + MAX_TRADE_ACCEPT_AGE_MS + 1), Err(Refused::Stale));
+    assert_eq!(check(&signed(fair, MID, NOW_MS + 200_000), MID, NOW_MS), Err(Refused::Stale));
+    // A taker selling is held to the bid side the same way.
+    let sold = trade_get(TradeSide::Sell, 1_640_000, MID, 25).unwrap();
+    check_trade_price(TradeSide::Sell, 1_640_000, &signed(sold, MID, NOW_MS), 25, MID, 5, NOW_MS).unwrap();
+    let rich = MID + MID / 10_000 * 8;
+    let greedy = signed(trade_get(TradeSide::Sell, 1_640_000, rich, 25).unwrap(), rich, NOW_MS);
+    assert_eq!(check_trade_price(TradeSide::Sell, 1_640_000, &greedy, 25, MID, 5, NOW_MS), Err(Refused::BadAmounts));
 }
 
 #[test]
 fn a_trade_offer_is_its_own_event_and_neither_reader_takes_the_other() {
     let maker = Keys::generate();
     let side = |side, min, max| TradeSideOffer { side, min: Units(min), max: Units(max), available: Units(max), spread_bps: 25 };
-    let offer = TradeOffer { v: VERSION, network: NET.into(), sides: vec![side(TradeSide::Buy, 1_000_000, 100_000_000_000), side(TradeSide::Sell, 10_000, 1_640_000)], relays: vec![] };
+    let offer = TradeOffer { v: VERSION, network: NET.into(), sides: vec![side(TradeSide::Buy, 1_000_000, GIVE), side(TradeSide::Sell, 10_000, 1_640_000)], relays: vec![] };
     let event = trade_offer_event(&maker, &offer, NOW, 60).unwrap();
     assert_eq!(read_trade_offer(&event, NET, NOW), Some(offer.clone()));
     assert!(read_offer(&event, NET, NOW).is_none(), "the swap offer's reader ignores a trade offer");

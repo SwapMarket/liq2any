@@ -344,49 +344,87 @@ impl RateLimit {
 
 // ---- Trades on Liquid (docs/lbtc.md) ----
 
-/// The longest a trade quote may be valid: seconds, since it is priced against a live book and filled at once.
-pub const MAX_TRADE_QUOTE_SECS: u64 = 30;
+/// How long a maker's coins for a trade stay offered: long enough to watch the price and decide, not to tie them up.
+pub const MAX_TRADE_READY_SECS: u64 = 300;
+/// The oldest acceptance a maker honours, in milliseconds: Nostr delays messages by seconds, and the taker's cancel follows 15
+/// seconds after it signs.
+pub const MAX_TRADE_ACCEPT_AGE_MS: u64 = 10_000;
 /// The most a maker may name as the trade's fee, in sats. The maker pays it; this only bounds the shape the taker builds.
 pub const MAX_TRADE_FEE: u64 = 2_000;
 /// The most coins a maker may bring to one trade.
 pub const MAX_TRADE_COINS: usize = 8;
+/// L-BTC's base units per BTC, and L-USDt's per dollar: both 8 decimals on Liquid.
+const COIN: u128 = 100_000_000;
+
+/// What a trade pays the taker, from Bitfinex's `mid` (L-USDt base units per BTC) and the maker's spread: a buy gives L-USDt for
+/// L-BTC at the mid plus the spread, a sell L-BTC for L-USDt at the mid less it. Rounded down, so the taker never gets more than
+/// the price. The page and the maker run this same function, so they agree to the unit.
+pub fn trade_get(side: TradeSide, give: u64, mid: u64, spread_bps: u32) -> Option<u64> {
+    let (give, mid, bps) = (u128::from(give), u128::from(mid), u128::from(spread_bps));
+    if mid == 0 || bps >= 10_000 {
+        return None;
+    }
+    let get = match side {
+        TradeSide::Buy => give.checked_mul(COIN)?.checked_mul(10_000)? / mid.checked_mul(10_000 + bps)?,
+        TradeSide::Sell => give.checked_mul(mid)?.checked_mul(10_000 - bps)? / (COIN * 10_000),
+    };
+    u64::try_from(get).ok().filter(|g| *g > 0)
+}
 
 fn plausible_address(s: &str) -> bool {
     !s.is_empty() && s.len() <= 120 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// The taker's check of a quote against its request, before building anything. That the coins' secrets open the coins on chain,
-/// and that the addresses are confidential and of this network, are checked where those are read (`trade::secrets_open`,
-/// address parsing); what the quote pays against the market, by the page against Bitfinex's book.
-pub fn check_trade_quote(request: &TradeRequest, quote: &TradeQuote, now: u64) -> Result<(), Refused> {
-    if now > quote.expiry {
+/// The taker's check of the maker's coins for a trade, before building anything. That the secrets open the coins on chain, and
+/// that the addresses are confidential and of this network, are checked where those are read (`trade::secrets_open`, address
+/// parsing).
+pub fn check_trade_ready(prepare: &TradePrepare, ready: &TradeReady, now: u64) -> Result<(), Refused> {
+    if now > ready.valid_until {
         return Err(Refused::QuoteExpired);
     }
-    if quote.expiry > now + MAX_TRADE_QUOTE_SECS {
-        return Err(Refused::Malformed("a trade quote valid too long"));
+    if ready.valid_until > now + MAX_TRADE_READY_SECS {
+        return Err(Refused::Malformed("coins offered too long"));
     }
-    if quote.give != request.give || quote.get.0 == 0 || quote.reference.0 == 0 {
+    if ready.give != prepare.give {
         return Err(Refused::BadAmounts);
     }
-    if quote.fee.0 == 0 || quote.fee.0 > MAX_TRADE_FEE {
+    if ready.fee.0 == 0 || ready.fee.0 > MAX_TRADE_FEE {
         return Err(Refused::Malformed("the trade's fee"));
     }
-    if quote.coins.is_empty() || quote.coins.len() > MAX_TRADE_COINS {
+    if ready.coins.is_empty() || ready.coins.len() > MAX_TRADE_COINS {
         return Err(Refused::Malformed("the maker's coins"));
     }
-    for c in &quote.coins {
+    for c in &ready.coins {
         if hex32(&c.txid).is_none() || hex32(&c.asset).is_none() || hex32(&c.asset_bf).is_none() || hex32(&c.value_bf).is_none() || c.value.0 == 0 {
             return Err(Refused::Malformed("a maker's coin"));
         }
     }
-    let mut outpoints: Vec<(&str, u32)> = quote.coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
+    let mut outpoints: Vec<(&str, u32)> = ready.coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
     outpoints.sort();
     outpoints.dedup();
-    if outpoints.len() != quote.coins.len() {
+    if outpoints.len() != ready.coins.len() {
         return Err(Refused::Malformed("a maker's coin named twice"));
     }
-    if !plausible_address(&quote.pay_to) || !plausible_address(&quote.change_to) {
+    if !plausible_address(&ready.pay_to) || !plausible_address(&ready.change_to) {
         return Err(Refused::Malformed("a maker's address"));
+    }
+    Ok(())
+}
+
+/// The maker's check of the price a taker accepted at, before it signs. `now_ms` is the maker's clock, `maker_mid` Bitfinex's mid
+/// at the acceptance's `at` in the maker's own record, `tolerance_bps` how far the two feeds may differ. Within those, the maker
+/// must sign: declining then is the abandonment the page records.
+pub fn check_trade_price(side: TradeSide, give: u64, signed: &TradeSigned, spread_bps: u32, maker_mid: u64, tolerance_bps: u32, now_ms: u64) -> Result<(), Refused> {
+    if signed.at > now_ms + MAX_CLOCK_SKEW_SECS * 1_000 || now_ms > signed.at + MAX_TRADE_ACCEPT_AGE_MS {
+        return Err(Refused::Stale);
+    }
+    let fair = trade_get(side, give, maker_mid, spread_bps).ok_or(Refused::BadAmounts)?;
+    // The taker's own arithmetic, at the mid it saw: it must be what it signed for.
+    if trade_get(side, give, signed.mid.0, spread_bps) != Some(signed.get.0) {
+        return Err(Refused::BadAmounts);
+    }
+    if u128::from(signed.get.0) * 10_000 > u128::from(fair) * (10_000 + u128::from(tolerance_bps)) {
+        return Err(Refused::BadAmounts);
     }
     Ok(())
 }

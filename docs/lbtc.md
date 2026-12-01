@@ -47,16 +47,24 @@ between two parties needs a referee (Cleve, 1986), and a blockchain referees onl
 included, can say "not before" a height but never "not after" one, since a transaction must not become invalid with time. So the
 window can't be closed by the chain; it can only be kept short and closed by the exposed side.
 
-**The maker signs last** (the user's point, 2026-12-01: a maker facing every taker would be drained if takers held the option):
+**The maker signs last** (the user's point, 2026-12-01: a maker facing every taker would be drained if takers held the option),
+and **the price is live** (the user's decision, 2026-12-01: Nostr can delay messages, so nothing waits on a quote):
 
-1. RFQ over Nostr, encrypted, as RFQ v3 already is: the taker asks for an amount; the maker answers with a price, its inputs, and
-   its output scripts, valid for a few seconds.
-2. The page builds the whole transaction: both sides' inputs, the taker's output, the maker's output, change, the fee. Every input
-   is set not to signal RBF. It blinds the outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and
-   sends the transaction to the maker.
-3. The maker checks every output against its quote, signs its inputs, and broadcasts. It hedges then (section 4).
-4. The page watches Liquid. If the transaction isn't in the mempool within about 15 seconds, it spends the taker's input back to
-   the taker: the cancel. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.
+1. **The offer** carries, per side, the maker's spread to Bitfinex's BTC/USDt mid: its ask for a taker buying L-BTC, its bid for a
+   taker selling. No price is sent in any message.
+2. **Prepare** (no price, so its delay doesn't matter): the taker asks for a trade of an amount; the maker answers with its coins
+   (and their secrets), its confidential addresses and the fee it pays, offered for a few minutes.
+3. **Live price:** the page reads Bitfinex's book over its WebSocket and shows what the trade pays now, the mid plus or minus the
+   spread, to the unit, updating until the taker accepts. The formula is shared code (`rules::trade_get`), so the page and the
+   maker agree exactly.
+4. **Accept, irrevocably:** the page builds the whole transaction at the price shown, every input set not to signal RBF, blinds the
+   outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the mid it used and the
+   moment it saw it.
+5. **The maker** checks every output it can read against the terms, and the price against its own record of Bitfinex's mid at that
+   moment (`rules::check_trade_price`): within a small tolerance for the two feeds, and no older than 10 seconds. Within those
+   it must sign; it signs last, broadcasts, and hedges (section 4).
+6. **The cancel:** if the transaction isn't in the mempool within 15 seconds of the acceptance, the page spends the taker's input
+   back to the taker. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.
 
 The maker's option is at most those 15 seconds and the propagation of the cancel. A maker could still decline to complete when
 the price moved against it in that time. The page keeps a record of every quote a maker didn't complete, per maker, shows it in the
@@ -101,8 +109,9 @@ standing offers.
 
 ## 4. Pricing against Bitfinex
 
-- **The reference:** Bitfinex's book for BTC/USDt, `tBTCUST`. The maker walks it for exactly the hedge size and averages: the bid
-  side when it buys BTC from the taker, the ask side when it sells. It quotes that average with its spread added.
+- **The reference:** the mid of Bitfinex's book for BTC/USDt, `tBTCUST` (the user's decision, 2026-12-01): halfway between the
+  best bid and ask. The maker publishes a spread to it per side and keeps a record of the mid over time, against which it checks
+  each acceptance.
 - **The hedge:** the maker trades on Bitfinex once it has broadcast the swap, not earlier: before that the taker may still cancel.
   Bitfinex deposits and withdraws L-BTC and L-USDt natively, which also serves rebalancing. Its API keys and orders are the
   maker's business; the maker's daemon gets a pricing component and a hedging hook, the hedging itself left to the operator.
@@ -164,8 +173,8 @@ has no testnet. Each step is tested before the next, on the regtest harness the 
    transaction with every output blinded and no input signalling RBF; the taker's signatures; the maker's check of what it can
    see (its inputs, its outputs, the fee, the output count); the maker's signatures. Built from `pay_from_coins_with`'s parts.
    Unit tests, adversarial ones included, then a regtest run that confirms one.
-2. **The messages**, in RFQ v3: a trade request, a quote with the maker's inputs and output script, the taker-signed transaction,
-   and the maker's answer (broadcast, or declined with why).
+2. **The messages**, in RFQ v3: the trade offer with its spreads, prepare and ready (the maker's coins, no price), the taker-signed
+   transaction with the mid it priced at, and the maker's answer (broadcast, or declined with why).
 3. **The maker:** its signer signs a trade only after its own check; the daemon prices against Bitfinex, picks coins, answers,
    broadcasts, and leaves a hedging hook. Regtest end to end.
 4. **The page:** the one-time address for the taker's coins, the quote, building and signing in WebAssembly, the 15-second watch

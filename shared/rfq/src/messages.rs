@@ -357,19 +357,20 @@ pub struct TradeSideOffer {
     pub min: Units,
     pub max: Units,
     pub available: Units,
-    /// What the maker adds to Bitfinex's average for the size, in basis points.
+    /// The maker's spread to Bitfinex's mid, in basis points: above it for `buy` (its ask), below it for `sell` (its bid).
     pub spread_bps: u32,
 }
 
-/// Taker to maker: a trade of `give`, in base units of what the taker gives.
+/// Taker to maker: get ready for a trade of `give`, in base units of what the taker gives. No price yet: the page prices it
+/// live, against Bitfinex's mid and the offer's spread, until the taker accepts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TradeRequest {
+pub struct TradePrepare {
     pub side: TradeSide,
     pub give: Units,
 }
 
-/// One of the maker's coins in a quote, with the secrets that open it, so the taker can build a balanced trade.
+/// One of the maker's coins, with the secrets that open it, so the taker can build a balanced trade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradeCoin {
@@ -381,35 +382,38 @@ pub struct TradeCoin {
     pub value_bf: String,
 }
 
-/// Maker to taker: what it pays for the request, valid until `expiry` (seconds), with its coins and its confidential addresses.
-/// `reference` is Bitfinex's average for the size, in L-USDt base units per BTC, before the spread.
+/// Maker to taker: what the trade's transaction needs from the maker, valid until `valid_until` (seconds): its coins, its
+/// confidential addresses, and the fee it pays. No price: that is the offer's spread to Bitfinex's mid at the moment of acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TradeQuote {
+pub struct TradeReady {
     pub give: Units,
-    pub get: Units,
     pub fee: Units,
-    pub expiry: u64,
-    pub reference: Units,
+    pub valid_until: u64,
     pub coins: Vec<TradeCoin>,
     pub pay_to: String,
     pub change_to: String,
 }
 
-/// Taker to maker: the trade, built and signed by the taker over everything; the maker checks, signs last and broadcasts.
+/// Taker to maker: the trade, built and signed by the taker over everything, which is its irrevocable acceptance. `mid` is
+/// Bitfinex's mid it priced at, in L-USDt base units per BTC, seen at `at` (milliseconds); `get` what that pays it at the offer's
+/// spread. The maker checks the price against its own record of the mid at `at`, signs last and broadcasts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradeSigned {
-    /// The rumor id of the quote it fills.
-    pub quote_event: String,
+    /// The rumor id of the `TradeReady` it uses.
+    pub ready_event: String,
     pub tx: String,
+    pub get: Units,
+    pub mid: Units,
+    pub at: u64,
 }
 
 /// Maker to taker: broadcast. A decline is an `RfqReject`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradeDone {
-    pub quote_event: String,
+    pub ready_event: String,
     pub txid: String,
 }
 
@@ -432,8 +436,8 @@ pub enum Body {
     ReleaseAsk(ReleaseAsk),
     CancelAsk(CancelAsk),
     Cancelled(Cancelled),
-    TradeRequest(TradeRequest),
-    TradeQuote(TradeQuote),
+    TradePrepare(TradePrepare),
+    TradeReady(TradeReady),
     TradeSigned(TradeSigned),
     TradeDone(TradeDone),
 }
