@@ -120,6 +120,14 @@ standing offers.
   maker trades nothing: it refuses any prepare and doesn't republish its trade offer. An acceptance whose moment falls in a gap of
   its record is declined, since its hedge price then is unknown; that decline is said so, and isn't counted as abandonment.
   The page likewise: with its own feed stale, it shows no price and accepting is disabled.
+- **How "live" is known** (the user's decision, 2026-12-01), the same on the maker and the page:
+  - **Liveness by ping:** a ping every second (`{"event":"ping","cid":N}`, answered with a pong carrying Bitfinex's time); the
+    book is stale if a pong takes over about 2 seconds, or nothing at all arrives for 5. Heartbeats come only every 15 seconds,
+    too slow to judge by.
+  - **Integrity by checksum:** subscribed with checksums on (flag 131072), Bitfinex sends a CRC32 of the top 25 levels every few
+    seconds; a local book that doesn't match it is stale until resubscribed.
+  - **One clock, Bitfinex's:** the acceptance's moment is in Bitfinex's time, worked out from the pongs, so the 10-second limit
+    and the maker's lookup don't depend on the taker's device clock.
 - **The hedge:** immediately, as soon as the maker's node accepts its broadcast of the trade into the mempool: from then the taker's
   cancel can't replace it, since neither signals RBF. Not earlier, since until then a cancel may have won; if the broadcast is
   refused, there's nothing to hedge.
@@ -148,6 +156,7 @@ standing offers.
 |---|---|---|
 | Bitfinex's BTC/USDt book | `tBTCUST` exists; REST and WebSocket serve its book | `api-pub.bitfinex.com/v2/conf/pub:list:pair:exchange`, `/v2/book/tBTCUST/P0` |
 | Bitfinex from a page | REST blocked by CORS; WebSocket works, 50 levels | Headless Chromium on the page's origin |
+| Bitfinex's ping, checksum and clock | Pongs in 42 to 47 ms; 888 book updates in 20 seconds against one heartbeat; with checksums on, all 5 sent in 20 seconds matched a local book kept from the updates (signed CRC32 of the top 25 bids and asks, interleaved, `price:amount`); Bitfinex's clock from 10 pongs within -4.5 to 11 ms of this machine's | Node's WebSocket, 2026-12-01 |
 | Liquid's replacement policy | Elements v23.3.4 has opt-in RBF only (BIP125), no `-mempoolfullrbf`: a transaction not signalling RBF isn't replaced, and the first seen wins | `elementsd -help` of the binary on this machine |
 | A trade and its race, on a node | On a regtest Elements node (`shared/chain/tests/trade.rs`): a trade of 3 inputs and 5 outputs, every output but the fee blinded, confirmed whole, each side paid exactly its terms; 545 discount vbytes, 112 sats of fee at 0.2 sat/dvB. With the taker's cancel broadcast first the trade is refused (`txn-mempool-conflict`) and stays invalid once the cancel confirms; with the trade first the cancel is refused. A cancel is 251 discount vbytes | The test, run 2026-12-01 |
 | Liquid's fee | 0.1 sat per discounted vbyte. 1 input and 2 outputs: 1,330 vbytes, 214 discounted, 22 sats; 18 inputs and 5 outputs: 1,555 discounted, 156 sats | Blockstream's Liquid API: fee estimates, and `discount_vsize` and `fee` of a block's transactions |
