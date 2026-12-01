@@ -124,6 +124,12 @@ pub enum Refusal {
     GasDropTooLarge,
     /// An EVM nonce already carries another call: it must never be replaced (docs/design.md section 4.2).
     NonceTaken,
+    /// Trades on Liquid (docs/lbtc.md): this signer doesn't trade, or the offer is unknown or past its minute.
+    TradeUnknown,
+    /// Our own record of Bitfinex's book has no live moment there, so the hedge price is unknown. Said so, not abandonment.
+    TradeNoBook,
+    /// The taker's trade isn't the one offered: inputs, outputs, fee, or the price against our hedge.
+    TradeMismatch(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -362,6 +362,7 @@ fn run(with_vault: bool) {
         fee_coin_sats: FEE,
         fresh_addresses: false,
         withdraw_to: WithdrawTo::default(),
+        trade: None,
     };
     let config_path = root.join("signer.json");
     std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();

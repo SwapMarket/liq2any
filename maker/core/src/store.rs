@@ -398,6 +398,9 @@ impl SignerLedger {
              CREATE TABLE IF NOT EXISTS pending_top_up (id INTEGER PRIMARY KEY CHECK (id = 1), raw_tx BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS pending_withdrawal (id INTEGER PRIMARY KEY CHECK (id = 1), raw_tx BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS addresses (idx INTEGER PRIMARY KEY, swap BLOB UNIQUE);
+             CREATE TABLE IF NOT EXISTS trade_offers (id TEXT PRIMARY KEY, body TEXT NOT NULL, until_secs INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS trade_holds (outpoint TEXT PRIMARY KEY, offer TEXT NOT NULL, until_secs INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, at_secs INTEGER NOT NULL, usdt INTEGER NOT NULL, raw_tx BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS nonces (
                  nonce INTEGER PRIMARY KEY, call BLOB NOT NULL, swap BLOB, raw_tx BLOB NOT NULL,
                  max_fee TEXT NOT NULL, priority_fee TEXT NOT NULL
@@ -493,6 +496,68 @@ impl SignerLedger {
             .query_row("SELECT 1 FROM used_coins WHERE outpoint = ?1", params![outpoint], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
+    }
+
+    // ---- Trades on Liquid (docs/lbtc.md): a firm offer holds its coins for a minute at most; a signed trade spends them ----
+
+    /// Hold these coins for a firm offer until `until_secs`, with the offer's terms, all at once, or none if any is already held by
+    /// an offer that hasn't expired. Expired holds are dropped first.
+    pub fn hold_trade_coins(&self, id: &str, body: &str, outpoints: &[String], now_secs: u64, until_secs: u64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM trade_holds WHERE until_secs < ?1", params![now_secs as i64])?;
+        for o in outpoints {
+            let held: Option<i64> = tx.query_row("SELECT 1 FROM trade_holds WHERE outpoint = ?1", params![o], |r| r.get(0)).optional()?;
+            if held.is_some() {
+                return Ok(false);
+            }
+        }
+        for o in outpoints {
+            tx.execute("INSERT INTO trade_holds (outpoint, offer, until_secs) VALUES (?1, ?2, ?3)", params![o, id, until_secs as i64])?;
+        }
+        tx.execute("INSERT INTO trade_offers (id, body, until_secs) VALUES (?1, ?2, ?3)", params![id, body, until_secs as i64])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether a firm offer holds this coin now.
+    pub fn is_trade_held(&self, outpoint: &str, now_secs: u64) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM trade_holds WHERE outpoint = ?1 AND until_secs >= ?2", params![outpoint, now_secs as i64], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// A firm offer's terms and expiry.
+    pub fn trade_offer(&self, id: &str) -> Result<Option<(String, u64)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT body, until_secs FROM trade_offers WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))
+            .optional()?)
+    }
+
+    /// The trade signed for this offer, if any: a retry gets these exact bytes.
+    pub fn signed_trade(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn.query_row("SELECT raw_tx FROM trades WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+    }
+
+    /// A trade signed: kept, its coins marked used so nothing else spends them, and its holds released, in one transaction before
+    /// the signature leaves. `usdt` is its size in L-USDt base units, for the hourly limit.
+    pub fn commit_trade(&self, id: &str, at_secs: u64, usdt: u64, raw_tx: &[u8], spends: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for o in spends {
+            tx.execute("INSERT OR IGNORE INTO used_coins (outpoint) VALUES (?1)", params![o])?;
+        }
+        tx.execute("DELETE FROM trade_holds WHERE offer = ?1", params![id])?;
+        tx.execute("INSERT INTO trades (id, at_secs, usdt, raw_tx) VALUES (?1, ?2, ?3, ?4)", params![id, at_secs as i64, usdt as i64, raw_tx])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// L-USDt base units traded since `since_secs`.
+    pub fn traded_since(&self, since_secs: u64) -> Result<u64> {
+        let total: i64 = self.conn.query_row("SELECT COALESCE(SUM(usdt), 0) FROM trades WHERE at_secs >= ?1", params![since_secs as i64], |r| r.get(0))?;
+        Ok(total as u64)
     }
 
     /// The fee coin top-up signed and not yet seen confirmed. A retry sends these bytes.

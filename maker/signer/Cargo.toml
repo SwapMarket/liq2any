@@ -10,6 +10,7 @@ publish = false
 liq2any-chain = { path = "../../shared/chain" }
 liq2any-swapkey = { path = "../../contracts/swapkey" }
 liq2any-maker-core = { path = "../core" }
+liq2any-rfq = { path = "../../shared/rfq" }
 simplicityhl = "=0.9.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -179,3 +179,31 @@ fn a_date_comes_out_right() {
     assert_eq!(liq2any_maker_core::store::day_of(1_793_996_585), "2026-11-06");
     assert_eq!(liq2any_maker_core::store::day_of(951_782_400), "2000-02-29");
 }
+
+/// Trades (docs/lbtc.md): a firm offer holds its coins for its minute and no longer; no two offers hold one coin; a signed trade
+/// spends its coins for good, keeps its bytes for a retry, and counts toward the hourly limit.
+#[test]
+fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
+    let p = path("trades").with_file_name("signer-trades.db");
+    let ledger = SignerLedger::open(&p).unwrap();
+    let (a, b, c) = ("aa:0".to_string(), "bb:1".to_string(), "cc:2".to_string());
+    assert!(ledger.hold_trade_coins("one", "{}", &[a.clone(), b.clone()], 1_000, 1_060).unwrap());
+    assert!(ledger.is_trade_held(&a, 1_030).unwrap() && ledger.is_trade_held(&b, 1_060).unwrap());
+    assert!(!ledger.hold_trade_coins("two", "{}", &[b.clone(), c.clone()], 1_030, 1_090).unwrap(), "a coin held by another offer");
+    assert!(!ledger.is_trade_held(&c, 1_030).unwrap(), "and nothing of the refused offer is held");
+    assert!(!ledger.is_trade_held(&a, 1_061).unwrap(), "past its minute, released");
+    assert!(ledger.hold_trade_coins("three", "{}", &[b.clone(), c.clone()], 1_061, 1_121).unwrap(), "so another offer may take it");
+    assert_eq!(ledger.trade_offer("three").unwrap(), Some(("{}".into(), 1_121)));
+    assert_eq!(ledger.trade_offer("nope").unwrap(), None);
+
+    assert_eq!(ledger.signed_trade("three").unwrap(), None);
+    ledger.commit_trade("three", 1_100, 1_000_00000000, b"raw", &[b.clone(), c.clone()]).unwrap();
+    assert_eq!(ledger.signed_trade("three").unwrap(), Some(b"raw".to_vec()), "a retry gets the same bytes");
+    assert!(ledger.is_used(&b).unwrap() && ledger.is_used(&c).unwrap(), "its coins are spent for good");
+    assert!(!ledger.is_trade_held(&b, 1_110).unwrap(), "and no longer held");
+    assert_eq!(ledger.traded_since(1_000).unwrap(), 1_000_00000000);
+    assert_eq!(ledger.traded_since(1_101).unwrap(), 0);
+    drop(ledger);
+    let again = SignerLedger::open(&p).unwrap();
+    assert_eq!(again.signed_trade("three").unwrap(), Some(b"raw".to_vec()), "kept across a restart");
+}

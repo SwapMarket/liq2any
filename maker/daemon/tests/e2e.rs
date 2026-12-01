@@ -1452,6 +1452,7 @@ fn build_world(root: &Path) -> World {
         // Every scenario runs with fresh addresses, as a careful operator with its own node would.
         fresh_addresses: true,
         withdraw_to: Default::default(),
+        trade: None,
     };
     let signer_path = root.join("signer.json");
     std::fs::write(&signer_path, serde_json::to_string(&signer_cfg).unwrap()).unwrap();
