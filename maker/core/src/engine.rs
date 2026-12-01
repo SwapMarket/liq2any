@@ -64,9 +64,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            confirmations: 2,
-            large_above: 1_000_000_000,
-            confirmations_large: 10,
+            confirmations: 1,
+            large_above: 100_000_000,
+            confirmations_large: 2,
             max_per_swap: 1_000_000_000,
             max_open_l2p: 5_000_000_000,
             max_open_p2l: 5_000_000_000,

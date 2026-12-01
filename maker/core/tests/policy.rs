@@ -141,14 +141,15 @@ fn a_polygon_lock_needs_the_takers_coin_confirmed() {
     let m = held();
     let got = |c| check(&limits(), &m, NOW, &lock_polygon_with(AMOUNT, DEADLINE_SECS, 1_480, c));
     assert_eq!(got(None), Err(Refusal::NoTakerCoin));
-    assert_eq!(got(coin(AMOUNT * 100, 1)), Err(Refusal::NoTakerCoin));
-    assert!(got(coin(AMOUNT * 100, 2)).is_ok());
+    let needed = if AMOUNT > limits().large_above { limits().confirmations_large } else { limits().confirmations };
+    assert_eq!(got(coin(AMOUNT * 100, needed - 1)), Err(Refusal::NoTakerCoin));
+    assert!(got(coin(AMOUNT * 100, needed)).is_ok());
 
     let large = limits().large_above + 1;
     let wide = Limits { max_per_swap: u64::MAX, max_per_window: u64::MAX, ..limits() };
     let at = |confs| check(&wide, &m, NOW, &lock_polygon_with(large, DEADLINE_SECS, 1_480, coin(large * 100, confs)));
-    assert_eq!(at(9), Err(Refusal::NoTakerCoin));
-    assert!(at(10).is_ok());
+    assert_eq!(at(limits().confirmations_large - 1), Err(Refusal::NoTakerCoin));
+    assert!(at(limits().confirmations_large).is_ok());
 }
 
 /// A compromised engine paying out more than the coin it receives.

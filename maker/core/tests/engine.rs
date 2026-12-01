@@ -142,7 +142,7 @@ fn l2p_will_not_lock_without_each_condition() {
     assert!(l2p_may_lock(&cfg(), &t, &good));
     let bad = [
         View { htlc: HtlcView::Absent, ..good.clone() },
-        View { htlc: coin(1), ..good.clone() },
+        View { htlc: coin(cfg().confirmations - 1), ..good.clone() },
         View { liquid_tip: ACCEPT + 31, ..good.clone() },
         View { liquid_tip_age_secs: 601, ..good.clone() },
         View { polygon_age_secs: 61, ..good.clone() },
@@ -176,8 +176,8 @@ fn l2p_gate_margin_is_exact() {
 fn large_swaps_need_more_confirmations_and_over_limit_swaps_never_lock() {
     let c = Config { max_per_swap: u64::MAX, max_open_l2p: u64::MAX, ..cfg() };
     let t = Terms { polygon_amount: c.large_above + 1, ..terms(Direction::L2P) };
-    assert!(!l2p_may_lock(&c, &t, &View { htlc: coin(9), ..view() }));
-    assert!(l2p_may_lock(&c, &t, &View { htlc: coin(10), ..view() }));
+    assert!(!l2p_may_lock(&c, &t, &View { htlc: coin(c.confirmations_large - 1), ..view() }));
+    assert!(l2p_may_lock(&c, &t, &View { htlc: coin(c.confirmations_large), ..view() }));
     let t = Terms { polygon_amount: cfg().max_per_swap + 1, ..terms(Direction::L2P) };
     assert!(!l2p_may_lock(&cfg(), &t, &View { htlc: coin(99), ..view() }));
 }
