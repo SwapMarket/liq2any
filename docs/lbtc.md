@@ -115,6 +115,11 @@ standing offers.
 - **The reference:** the mid of Bitfinex's book for BTC/USDt, `tBTCUST` (the user's decision, 2026-12-01): halfway between the
   best bid and ask. The maker publishes a spread to it per side and keeps a record of the mid over time, against which it checks
   each acceptance.
+- **A live book, or no trade** (the user's decision, 2026-12-01): the maker keeps Bitfinex's book live over its own WebSocket
+  connection and records it as it changes. While that connection is down or its last update is older than a few seconds, the
+  maker trades nothing: it refuses any prepare and doesn't republish its trade offer. An acceptance whose moment falls in a gap of
+  its record is declined, since its hedge price then is unknown; that decline is said so, and isn't counted as abandonment.
+  The page likewise: with its own feed stale, it shows no price and accepting is disabled.
 - **The hedge:** immediately, as soon as the maker's node accepts its broadcast of the trade into the mempool: from then the taker's
   cancel can't replace it, since neither signals RBF. Not earlier, since until then a cancel may have won; if the broadcast is
   refused, there's nothing to hedge.
