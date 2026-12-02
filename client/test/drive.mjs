@@ -1685,16 +1685,20 @@ const mineOne = async () => walletCli('generatetoaddress', '1', await walletCli(
 // Up to the coins at the one-time address, confirmed: the page offers a maker's firm offer next.
 async function tradeFunded(side, typed) {
   const page = await newPage();
-  await page.locator('.tab[data-tab="lbtc"]').click();
+  // L-BTC from the swap form's menus: chosen on one side, the other becomes L-USDt.
+  await page.locator(side === 'buy' ? '#pick-target' : '#pick-source').click();
+  await page.locator(side === 'buy' ? '[data-target=lbtc]' : '[data-source=lbtc]').click();
+  const pair = [await page.locator('#pick-source').innerText(), await page.locator('#pick-target').innerText()].map((t) => t.replace(/[^\w-]/g, ''));
+  if (pair.join() !== (side === 'buy' ? 'L-USDt,L-BTC' : 'L-BTC,L-USDt')) throw new Error(`the pair shown is ${pair}`);
   await page.locator('#trade-book', { hasText: 'Bitfinex BTC/USDt mid' }).waitFor({ timeout: 30000 });
   const to = await walletCli('getnewaddress');
-  await page.locator('#trade-side').selectOption(side);
-  await page.locator('#trade-amount').fill(typed);
-  await page.locator('#trade-to').fill(to);
-  // The maker's offer arrives once its signer's own view of the book is live.
-  await page.locator('#trade-quote', { hasText: 'Now about' }).waitFor({ timeout: 60000 });
+  await page.locator('#amount').fill(typed);
+  await page.locator('#to').fill(to);
+  // The maker's offer arrives once its signer's own view of the book is live; then the price shows, and the button.
+  await page.locator('#go:not(:disabled)', { hasText: 'Get a one-time address' }).waitFor({ timeout: 60000 });
+  if (!(await page.locator('.row.to .amount').inputValue()).startsWith('≈ ')) throw new Error('no live price in the receive box');
   await page.screenshot({ path: path.join(shots, `trade-${side}-form.png`) });
-  await page.locator('#trade-start').click();
+  await page.locator('#go').click();
   const address = await page.locator('#trade-address').innerText({ timeout: 10000 });
   const t = await tradeOf(page);
   if (side === 'buy') {
@@ -1771,9 +1775,8 @@ async function trades() {
     console.log(`ABANDONED ${t.signed.txid}`);
     // The maker that abandoned it is skipped: with no other, nobody offers.
     await page.getByRole('button', { name: 'New trade' }).click();
-    await page.locator('#trade-side').selectOption('buy');
-    await page.locator('#trade-amount').fill('10');
-    await page.locator('#trade-quote', { hasText: 'No maker offers' }).waitFor({ timeout: 5000 });
+    await page.locator('#amount').fill('10');
+    await page.locator('#go:disabled', { hasText: 'No maker offers' }).waitFor({ timeout: 5000 });
     step('a maker that abandoned a trade is skipped from then on, and its trade never went out');
     await checkNoErrors(page);
     await page.context().close();

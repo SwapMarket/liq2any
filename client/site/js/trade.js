@@ -188,68 +188,70 @@ async function cancel(t, abandonedByMaker) {
 // ---- The view ----
 
 function keepWatching() {
-  clearInterval(watching);
+  if (watching) return;
   watching = setInterval(async () => {
     const t = load();
-    // The price and the book's state are live: the view is drawn again each second while it's open.
+    // The price and the book's state are live: the form is drawn again each second while it shows an L-BTC pair.
     if (!t) {
-      if (location.hash === '#lbtc') ctx.render();
+      if (ctx.trading()) ctx.render();
       return;
     }
     try {
       if (t.state === 'deposit' && (await funded(t))) save({ ...t, state: 'funded' });
       else if (t.state === 'signed') await follow(t);
-      else if (location.hash === '#lbtc') ctx.render();
+      else ctx.render();
     } catch (e) {
       ctx.log?.('warn', `trade: ${e.message}`);
     }
   }, 1_000);
 }
 
-// The empty form, built once: what is typed stays while the view is drawn again each second.
-let form = null;
-function newForm(run, status) {
-  const { h } = ctx;
-  const side = h('select', { class: 'input', id: 'trade-side' }, h('option', { value: 'buy' }, 'Buy L-BTC with L-USDt'), h('option', { value: 'sell' }, 'Sell L-BTC for L-USDt'));
-  const amount = h('input', { class: 'input', id: 'trade-amount', placeholder: 'Amount you give', inputmode: 'decimal', autocomplete: 'off' });
-  const to = h('input', { class: 'input', id: 'trade-to', placeholder: 'Your Liquid address, confidential', autocomplete: 'off', spellcheck: false });
-  const quote = h('p', { class: 'note', id: 'trade-quote' });
-  const book = h('p', { class: 'note', id: 'trade-book' });
-  const update = () => {
-    const give = units(amount.value);
-    const best = give && bestMaker(side.value, give);
-    const p = best && priceFor(side.value, give, best.spread_bps);
-    quote.textContent = !give ? `Enter what you give, in ${gives(side.value)}.` : !best ? 'No maker offers this amount now.' : !p ? 'Waiting for a live price…'
-      : `Now about ${fmtGet(side.value, p.get)} (Bitfinex mid ${side.value === 'buy' ? '+' : '−'} ${best.spread_bps / 100}%). The price is fixed when you accept.`;
-  };
-  for (const el of [side, amount]) el.oninput = update;
-  const go = h('button', { class: 'btn', id: 'trade-start', onclick: run(async () => {
-    const give = units(amount.value);
-    if (!give) throw new Error('Enter an amount.');
-    const problem = ctx.W.address_problem(to.value.trim());
-    if (problem) throw new Error(problem);
-    if (!bestMaker(side.value, give)) throw new Error('No maker offers this amount now.');
-    start(side.value, give, to.value.trim());
-    form = null;
-  }) }, 'Start: get a one-time address');
-  // data-live: placed whole, never morphed into what was on screen, which would take its fields out of it.
-  const card = h('div', { class: 'card trade', id: 'trade', 'data-live': '' }, h('h2', {}, 'L-BTC ↔ L-USDt'),
-    h('p', { class: 'sub' }, 'One Liquid transaction, trustless: you sign first, the maker last, and it confirms whole or not at all. If the maker doesn\'t complete it within 15 seconds, the page cancels and your coins come back.'),
-    book, side, amount, to, quote, go, status);
-  return { card, book, update };
-}
-
 export function initTrade(shared) {
   ctx = shared;
+  // A trade left open, by a reload or a closed tab, is followed again at once.
+  if (load()) {
+    connect();
+    keepWatching();
+  }
 }
+
+// Whether a trade is under way, which takes the form's place until it is done or dropped.
+export const tradeActive = () => !!load();
+
+// The swap form's figures for an L-BTC pair: `side` is the taker's, `typed` what it typed to give. What it would get now, the line
+// about Bitfinex's book, the makers' limits on this side, and what stops it starting, if anything.
+export function tradeForm(side, typed) {
+  connect();
+  keepWatching();
+  const b = live();
+  const bookLine = b ? `Bitfinex BTC/USDt mid ${usd(BigInt(b.mid))}, bid ${usd(BigInt(b.bid))}, ask ${usd(BigInt(b.ask))}` : 'Connecting to Bitfinex\'s book… No trade without a live price.';
+  const sides = [...ctx.tradeOffers].filter(([maker]) => !abandoned()[maker]).map(([, o]) => o.offer.sides.find((x) => x.side === side)).filter(Boolean);
+  const limits = sides.length ? { min: sides.reduce((a, x) => (BigInt(x.min) < a ? BigInt(x.min) : a), BigInt(sides[0].min)), max: sides.reduce((a, x) => (BigInt(x.max) > a ? BigInt(x.max) : a), 0n) } : null;
+  const give = units(typed ?? '');
+  const best = give && bestMaker(side, give);
+  const p = best && priceFor(side, give, best.spread_bps);
+  const problem = !give ? 'Enter an amount' : !sides.length ? 'No maker offers L-BTC trades now' : !best ? 'No maker fits this amount' : !p ? 'Waiting for a live price' : null;
+  return { give, get: p ? p.get : null, getText: p ? (side === 'buy' ? btc(p.get) : usd(p.get)) : '', spread: best?.spread_bps ?? null, bookLine, limits, problem };
+}
+
+// Starts a trade from the form: a one-time address for the taker's coins.
+export function startTrade(side, typed, to) {
+  const give = units(typed ?? '');
+  if (!give) throw new Error('Enter an amount.');
+  if (!bestMaker(side, give)) throw new Error('No maker offers this amount now.');
+  start(side, give, to);
+}
+
+// Amounts as the form shows them: L-BTC to 8 places, L-USDt to 2.
+export const tradeAmountText = (side, u) => (side === 'buy' ? usd(u) : btc(u)).replaceAll(',', '');
 
 export function tradeView() {
   connect();
-  if (!watching) keepWatching();
+  keepWatching();
   const { h } = ctx;
   const t = load();
   const b = live();
-  const card = (...children) => h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, 'L-BTC ↔ L-USDt'), ...children);
+  const card = (...children) => h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, t.side === 'buy' ? 'L-USDt → L-BTC' : 'L-BTC → L-USDt'), ...children);
   const book = h('p', { class: 'note', id: 'trade-book' }, b ? `Bitfinex BTC/USDt mid ${usd(BigInt(b.mid))}, bid ${usd(BigInt(b.bid))}, ask ${usd(BigInt(b.ask))}` : 'Connecting to Bitfinex\'s book… No trade without a live price.');
   const status = h('p', { class: 'status', id: 'trade-status' });
   const run = (f) => async (e) => {
@@ -257,16 +259,7 @@ export function tradeView() {
     status.textContent = '';
     try { await f(); } catch (err) { status.textContent = err.message; }
   };
-  const giveBack = t && ['funded', 'ready'].includes(t.state) && h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address');
-
-  if (!t) {
-    // Built once and kept, so what is typed stays and focus isn't lost when the view is drawn again each second; only the book's
-    // line and the price change.
-    form ??= newForm(run, status);
-    form.book.textContent = book.textContent;
-    form.update();
-    return form.card;
-  }
+  const giveBack = ['funded', 'ready'].includes(t.state) && h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address');
 
   const head = h('p', { class: 'note' }, `${t.side === 'buy' ? 'Buying L-BTC' : 'Selling L-BTC'}: ${fmt(t.side, t.give)} → your address ${t.to.slice(0, 10)}…${t.to.slice(-6)}`);
   if (t.state === 'deposit') {

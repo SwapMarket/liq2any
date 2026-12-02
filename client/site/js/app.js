@@ -8,7 +8,7 @@ import * as OC from './oneclick.js';
 import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
 import { Relays } from './relay.js';
-import { initTrade, tradeView } from './trade.js';
+import { initTrade, startTrade, tradeActive, tradeAmountText, tradeForm, tradeView } from './trade.js';
 import { CANCELLABLE, CLAIM_GAS_FOR_QUOTE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { forgetDirect, forgetInbound, loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
@@ -121,12 +121,31 @@ const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUs
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
 // anything to Liquid a leg in and the swap; Polygon to or from anything else is that leg alone, with no Liquid step.
 const isHub = (x) => x === 'liquid' || x === 'here';
+// L-BTC against L-USDt, in one Liquid transaction (docs/lbtc.md), where this network has it: `ui.trade` is the taker's side, 'buy'
+// (L-USDt for L-BTC) or 'sell'. Either way the other side is L-USDt.
+const trades = !!NETWORK.trades;
+if (trades && (settings.trade === 'buy' || settings.trade === 'sell')) ui.trade = settings.trade;
+// The menus open where there is more than L-USDt and USDT0 to choose from.
+const picks = () => onward.ready || trades;
 function currentPair() {
+  if (ui.trade) return ui.trade === 'buy' ? { from: 'liquid', to: 'lbtc' } : { from: 'lbtc', to: 'liquid' };
   if (ui.direction === 'L2P') return { from: settings.noLiquid && onward.ready ? 'here' : 'liquid', to: ui.target };
   return { from: ui.source, to: settings.noLiquid && onward.ready ? 'here' : 'liquid' };
 }
 
 function setPair(from, to) {
+  // An amount of L-BTC isn't one of a dollar token, nor the other way: it is cleared when L-BTC starts or stops being what is sent.
+  if ((currentPair().from === 'lbtc') !== (from === 'lbtc')) {
+    ui.amount = '';
+    amountInput.value = '';
+  }
+  ui.trade = from === 'lbtc' ? 'sell' : to === 'lbtc' ? 'buy' : null;
+  settings.trade = ui.trade;
+  if (ui.trade) {
+    saveSettings(settings);
+    updateForm();
+    return;
+  }
   if (from === 'liquid' || (from === 'here' && to !== 'liquid')) Object.assign(ui, { direction: 'L2P', target: to });
   else Object.assign(ui, { direction: 'P2L', source: from });
   settings.noLiquid = from !== 'liquid' && to !== 'liquid';
@@ -141,7 +160,18 @@ function setPair(from, to) {
 // A token picked on one side. What is already on the other side changes places with it. If neither side is then Liquid or Polygon,
 // the other side becomes Liquid; and a side that can't be that token (some can only be received) becomes Liquid or Polygon.
 function pickToken(side, id) {
+  if (id === currentPair()[side]) return;
+  // L-BTC is traded for L-USDt only, so the other side becomes L-USDt.
+  if (id === 'lbtc') return side === 'from' ? setPair('lbtc', 'liquid') : setPair('liquid', 'lbtc');
   let { from, to } = currentPair();
+  // Leaving an L-BTC pair: its L-BTC side is L-USDt again, and the rules below place the new choice.
+  if (from === 'lbtc') from = 'liquid';
+  if (to === 'lbtc') to = 'liquid';
+  if (from === to) {
+    if (side === 'from') from = id; else to = id;
+    if (from === to) to = from === 'liquid' ? 'here' : 'liquid';
+    return setPair(from, to);
+  }
   if (side === 'from') {
     if (id === to) to = from;
     from = id;
@@ -159,8 +189,8 @@ function pickToken(side, id) {
   setPair(from, to);
 }
 
-const tokenName = (x) => (x === 'liquid' ? 'L-USDt' : x === 'here' ? NETWORK.tokenName : R.label(R.TARGETS.find((t) => t.id === x)));
-const tokenImage = (x) => (x === 'liquid' ? 'liquid.svg' : x === 'here' ? 'polygon.svg' : tokenIcon(R.TARGETS.find((t) => t.id === x)));
+const tokenName = (x) => (x === 'liquid' ? 'L-USDt' : x === 'lbtc' ? 'L-BTC' : x === 'here' ? NETWORK.tokenName : R.label(R.TARGETS.find((t) => t.id === x)));
+const tokenImage = (x) => (x === 'liquid' ? 'liquid.svg' : x === 'lbtc' ? 'lbtc.svg' : x === 'here' ? 'polygon.svg' : tokenIcon(R.TARGETS.find((t) => t.id === x)));
 
 // The button on each side, which opens that side's full list.
 function tokenButton(side) {
@@ -174,11 +204,12 @@ function tokenButton(side) {
 function hubGroups(side, close) {
   const current = currentPair()[side];
   const item = (x, name, note) => h('button', { class: `pick-item${current === x ? ' on' : ''}`, type: 'button', [side === 'from' ? 'data-source' : 'data-target']: x, onclick: () => { close(); pickToken(side, x); } },
-    h('img', { class: 'coin', src: x === 'liquid' ? 'liquid.svg' : 'polygon.svg', alt: '', width: 22, height: 22 }),
+    h('img', { class: 'coin', src: tokenImage(x), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, name, x === 'here' && side === 'from' && heldLine(R.HERE)),
     h('small', {}, note));
   return [
-    h('h4', {}, 'On Liquid'), h('div', { class: 'pick-list' }, item('liquid', 'L-USDt · Liquid', h('span', { class: 'good-text' }, 'Atomic swap'))),
+    h('h4', {}, 'On Liquid'), h('div', { class: 'pick-list' }, item('liquid', 'L-USDt · Liquid', h('span', { class: 'good-text' }, 'Atomic swap')),
+      trades && item('lbtc', 'L-BTC · Liquid', h('span', { class: 'good-text' }, 'Atomic swap'))),
     h('h4', {}, 'On Polygon'), h('div', { class: 'pick-list' }, item('here', `${NETWORK.tokenName} · Polygon`, h('span', { class: 'good-text' }, 'Atomic swap'))),
   ];
 }
@@ -199,7 +230,7 @@ function pickTarget() {
   // In each group, targets a route without custody reaches come first; the order is otherwise kept.
   const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialRoute(a)) - Number(b !== R.HERE && !R.nonCustodialRoute(b))).map(item))];
-  dialog.append(...[
+  dialog.append(...(!onward.ready ? [h('h3', {}, 'You receive'), hubGroups('to', close), h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close')] : [
     h('h3', {}, 'You receive'),
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. Anything else is a second step from that wallet, through a bridge you trust instead.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
@@ -209,7 +240,7 @@ function pickTarget() {
     group('USDC, issued by Circle', R.TARGETS.filter((t) => t.token === 'USDC')),
     group('EURC, issued by Circle', R.TARGETS.filter((t) => t.token === 'EURC')),
     h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
-  ].flat().filter(Boolean));
+  ]).flat().filter(Boolean));
   // A click outside the list closes it, choosing nothing. Clicks on the dialog's own padding land on it too, so the box decides.
   dialog.addEventListener('click', (e) => {
     const r = dialog.getBoundingClientRect();
@@ -237,7 +268,7 @@ function pickSource() {
   // Sources a route without custody brings in come first in each group.
   const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
     [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
-  dialog.append(...[
+  dialog.append(...(!onward.ready ? [h('h3', {}, 'You send'), hubGroups('from', close), h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close')] : [
     h('h3', {}, 'You send'),
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge, Tether\'s Legacy Mesh or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
@@ -247,7 +278,7 @@ function pickSource() {
     group('USDC, issued by Circle', R.SOURCES.filter((t) => t.token === 'USDC')),
     group('EURC, issued by Circle', R.SOURCES.filter((t) => t.token === 'EURC')),
     h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
-  ].flat().filter(Boolean));
+  ]).flat().filter(Boolean));
   dialog.addEventListener('click', (e) => {
     const r = dialog.getBoundingClientRect();
     if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) close();
@@ -1492,7 +1523,7 @@ function balancesText() {
 }
 
 function setAmount(send) {
-  ui.amount = show(send).replaceAll(',', '');
+  ui.amount = ui.trade ? tradeAmountText(ui.trade, send) : show(send).replaceAll(',', '');
   amountInput.value = ui.amount;
   updateForm();
 }
@@ -1883,6 +1914,7 @@ function arrowDown() {
 
 // Reversing keeps the token on the other side: what was received is now sent, and back, where that side can take it.
 function flipDirection() {
+  if (ui.trade) return setPair(currentPair().to, currentPair().from);
   pickToken('from', currentPair().to);
 }
 
@@ -1898,7 +1930,7 @@ const form = {
   facts: h('div'),
   agree: h('div'),
   unfilled: h('div'),
-  go: h('button', { class: 'btn', id: 'go', onclick: () => (form.connects ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : form.direct ? startDirect() : startQuote()) }),
+  go: h('button', { class: 'btn', id: 'go', onclick: () => (ui.trade ? beginTrade() : form.connects ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : form.direct ? startDirect() : startQuote()) }),
   connects: true,
   qr: h('button', { class: 'btn quiet walletconnect-qr', type: 'button', hidden: true, onclick: () => qrConnect() }, 'Or connect a phone wallet with a QR code'),
   limits: null,
@@ -1952,6 +1984,7 @@ form.el = h('div', { class: 'card' },
 
 function updateForm() {
   if (!form.el.isConnected) return;
+  if (ui.trade) return updateTradeForm();
   // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
   const src = sourceOf();
   const inbound = src !== R.HERE;
@@ -2070,9 +2103,9 @@ function updateForm() {
   const received = estimating ? 'Estimating…' : !filled ? '' : direct && !onwards ? R.cents(inArrives, 6) : !onwards ? R.cents(plan.receive, 6) : best ? `${standIn && estimateNote(best, t) ? '≈ ' : ''}${R.cents(best.out, best.decimals)}` : '';
   if (form.receive.value !== received) form.receive.value = received;
   form.receive.classList.toggle('estimating', estimating);
-  slot(form.fromCoin, `${currentPair().from}|${onward.ready}`, () => (onward.ready ? tokenButton('from') : coinPill(from)));
+  slot(form.fromCoin, `${currentPair().from}|${picks()}`, () => (picks() ? tokenButton('from') : coinPill(from)));
   refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : inbound ? R.addressHint(src) : '';
-  slot(form.toCoin, `${currentPair().to}|${onward.ready}`, () => (onward.ready ? tokenButton('to') : coinPill(to)));
+  slot(form.toCoin, `${currentPair().to}|${picks()}`, () => (picks() ? tokenButton('to') : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
   slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}|${walletless}`, () => (walletless ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Polygon address, where the USDT0 goes'), polygonToInput),
@@ -2190,6 +2223,55 @@ function updateForm() {
   updateBook(planned);
 }
 
+
+// The form for L-BTC against L-USDt: the same card, priced live from Bitfinex's book at the best maker's spread. Starting gives a
+// one-time address for the taker's coins; the trade's own card then takes the form's place (trade.js).
+function updateTradeForm() {
+  const side = ui.trade;
+  const f = tradeForm(side, ui.amount);
+  const toProblem = ui.to.trim() ? W.address_problem(ui.to) : '';
+  form.connects = false;
+  setText(form.title, 'Create Atomic Swap');
+  setText(form.sub, 'One Liquid transaction, priced live from Bitfinex: you sign first, the maker last, and it confirms whole or not at all.');
+  for (const el of document.querySelectorAll('.hero')) el.hidden = false;
+  setTrustClaim(false);
+  book.el.hidden = true;
+  clearAmount.hidden = !ui.amount;
+  amountInput.setAttribute('aria-label', `You send, in ${side === 'buy' ? 'L-USDt' : 'L-BTC'}`);
+  form.receive.setAttribute('aria-label', `You receive, in ${side === 'buy' ? 'L-BTC' : 'L-USDt'}`);
+  const received = f.getText ? `≈ ${f.getText}` : '';
+  if (form.receive.value !== received) form.receive.value = received;
+  form.receive.classList.remove('estimating');
+  slot(form.fromCoin, `${currentPair().from}|${picks()}`, () => tokenButton('from'));
+  slot(form.toCoin, `${currentPair().to}|${picks()}`, () => tokenButton('to'));
+  slot(form.address, `trade|${side}`, () => h('label', { class: 'field' }, h('span', {}, `Your Liquid address, confidential: the ${side === 'buy' ? 'L-BTC' : 'L-USDt'} goes there`), toInput));
+  slot(form.wallet, '', () => null);
+  slot(form.agree, '', () => null);
+  slot(form.unfilled, '', () => null);
+  slot(form.facts, `trade|${f.bookLine}|${f.spread}`, () => h('dl', { class: 'facts' },
+    h('div', {}, h('dt', {}, 'Price'), h('dd', { id: 'trade-book' }, f.bookLine)),
+    f.spread !== null && h('div', {}, h('dt', {}, 'Spread'), h('dd', {}, `${f.spread / 100}% to the mid, fixed when you accept`))));
+  form.limits = f.limits;
+  form.held.hidden = true;
+  form.links.hidden = !f.limits;
+  form.minLabel.hidden = form.sendMin.hidden = form.maxLabel.hidden = form.sendMax.hidden = !f.limits;
+  if (f.limits) {
+    setText(form.sendMin, tradeAmountText(side, f.limits.min), 'The smallest trade the makers offer');
+    setText(form.sendMax, tradeAmountText(side, f.limits.max), 'The largest trade the makers offer');
+  }
+  const label = f.problem ?? (!ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '') : 'Get a one-time address');
+  setText(form.go, label);
+  form.go.disabled = !!(f.problem || !ui.to.trim() || toProblem);
+  form.qr.hidden = true;
+}
+
+function beginTrade() {
+  try {
+    startTrade(ui.trade, ui.amount, ui.to.trim());
+  } catch (e) {
+    fail(e);
+  }
+}
 
 function waitFor(n, pred, ms, what) {
   return new Promise((resolve, reject) => {
@@ -3945,7 +4027,7 @@ const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.
 
 // The trade view's share of the page (client/site/js/trade.js).
 initTrade({
-  W, NETWORK, h, now, log, render, negotiations, sendTo, waitFor, WRAP_KIND, tradeOffers,
+  W, NETWORK, h, now, log, render, negotiations, sendTo, waitFor, WRAP_KIND, tradeOffers, trading: () => !!ui.trade && form.el.isConnected,
   esplora: () => esplora, relays: () => relays,
   qr: (text) => { const box = h('div', { class: 'deposit-qr' }); qrView(text).then((q) => box.replaceChildren(q)).catch(() => {}); return box; },
 });
@@ -3955,7 +4037,7 @@ function render() {
   document.querySelectorAll('.tab[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
   const view = $('view');
   const below = $('below');
-  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && tab !== 'lbtc' && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote && !ui.inbound;
+  const showForm = tab !== 'rescue' && tab !== 'history' && tab !== 'faucet' && !tradeActive() && !(ui.openOrder && orderOf(ui.openOrder).length) && !ui.quote && !ui.inbound;
   // A swap's own card says what its route trusts; the footer goes back to the promise everywhere but the form.
   if (!showForm) setTrustClaim(false);
   // A file picker or a half-typed address shouldn't vanish when the chain is polled. Going back to the form isn't a poll, so it goes ahead.
@@ -3973,7 +4055,7 @@ function render() {
   below.replaceChildren();
   // In place only within one view. Switching starts afresh: patching the form's own card into a swap's had left the form element
   // on the page in disguise, so Back, finding it there, never brought the form back.
-  const which = tab === 'rescue' || tab === 'history' || tab === 'lbtc' || (tab === 'faucet' && NETWORK.faucet) ? tab : ui.openOrder ? `order:${ui.openOrder}` : ui.inbound ? `inbound:${ui.inbound}` : 'quote';
+  const which = tab === 'rescue' || tab === 'history' || (tab === 'faucet' && NETWORK.faucet) ? tab : tradeActive() ? 'trade' : ui.openOrder ? `order:${ui.openOrder}` : ui.inbound ? `inbound:${ui.inbound}` : 'quote';
   if (view.dataset.view !== which || form.el.isConnected) {
     view.replaceChildren();
     view.dataset.view = which;
@@ -3982,8 +4064,8 @@ function render() {
     patch(view, [rescueView()]);
   } else if (tab === 'history') {
     patch(view, [historyView()].flat());
-  } else if (tab === 'lbtc') {
-    patch(view, [tradeView()].flat().filter(Boolean));
+  } else if (tradeActive()) {
+    patch(view, [tradeView()]);
   } else if (tab === 'faucet' && NETWORK.faucet) {
     patch(view, [faucetView()]);
   } else if (ui.openOrder && orderOf(ui.openOrder).length) {
