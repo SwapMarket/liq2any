@@ -207,6 +207,10 @@ standing offers.
 10. **The recovery file** (2026-12-02): saved and read back before the one-time address shows, as for swaps, with the one-time
     key, the taker's address, the side and the amount. Rescue takes it and puts the trade back, which then goes on from wherever
     its coins are. A covenant on the one-time address is not used.
+11. **The maker's coins and addresses** (2026-12-02): for each firm offer the signer combines its smallest confirmed coins until
+    they cover the amount and a 2% margin, so its coins don't multiply (largest first only if that would take more than eight);
+    with `fresh_addresses`, it is paid and takes its change at two new addresses each trade, so no address is used twice. Each
+    offer takes two addresses whether or not it is signed: the daemon's request limits bound how many.
 
 ## 8. Build order, on Liquid testnet first (the user's decision, 2026-12-01)
 
