@@ -199,12 +199,11 @@ standing offers.
 6. **A bond:** none.
 7. **The signed trade's message:** the seed and signatures, not the transaction, which doesn't fit (section 3.1, step 4).
 8. **The price:** Bitfinex's book walked for the size, not the mid (2026-12-02, section 4).
-9. **The firm offer, on the page** (2026-12-02): asked for by itself once the taker's coins confirm; the taker has 10 seconds to
-   confirm it, counted down on its Swap button, and is offered again up to three more times, four offers in all, then only a
-   refund. The same refund is offered when the maker doesn't answer within a minute. The maker holds its coins for 20 seconds
-   an offer (`rules::TRADE_HOLD_SECS`) rather than a minute, and each ask again names the offer it replaces (`TradePrepare`'s
-   `replaces`), whose coins the maker frees at once, if the same taker asks; so offers left unconfirmed don't tie up its
-   coins. A minute stays the longest a page accepts.
+9. **The firm offer, on the page** (2026-12-02): asked for by itself once the taker's coins confirm. One offer, with 30 seconds
+   to confirm it, counted down on its Swap button; the price stays live until the press, which signs the amount on the button.
+   Not confirmed in time, or no answer from the maker within a minute: only a refund. The maker holds its coins 45 seconds an
+   offer (`rules::TRADE_HOLD_SECS`): the 30 seconds and Nostr's delays. (A `TradePrepare` may still name an offer it replaces,
+   whose coins the maker then frees; the page no longer asks again.)
 10. **The recovery file** (2026-12-02): saved and read back before the one-time address shows, as for swaps, with the one-time
     key, the taker's address, the side and the amount. Rescue takes it and puts the trade back, which then goes on from wherever
     its coins are. A covenant on the one-time address is not used.

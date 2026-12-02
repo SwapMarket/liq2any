@@ -67,7 +67,7 @@ fn a_trade_builds_signs_and_passes_the_makers_check_and_its_cancel_spends_the_sa
         pay_to: maker.address(),
         change_to: maker.address(),
     };
-    liq2any_chain::trade::maker_check(&tx, &terms, &maker_side, &maker.blinding).unwrap();
+    liq2any_chain::trade::maker_check(&tx, &terms, &maker_side, &[maker.blinding]).unwrap();
     // The maker, from what the message carries (the seed, the taker's coins and signatures, never the transaction), builds the
     // very transaction the page signed.
     let named = |c: &Value, parent: &Transaction| {
@@ -80,6 +80,15 @@ fn a_trade_builds_signs_and_passes_the_makers_check_and_its_cancel_spends_the_sa
     let (again, _) = liq2any_chain::trade::rebuild(&terms, &taker_side, &maker_side, &seed, &sigs, built["txid"].as_str().unwrap()).unwrap();
     assert_eq!(again, tx);
     assert!(serde_json::to_string(&built["coins"]).unwrap().len() < 1_000, "a few hundred bytes a coin");
+    // The explorer's `#blinded=` data opens exactly the outputs paying the taker: value, asset, value and asset blinders, in the
+    // reversed hex Esplora reads.
+    let groups: Vec<&str> = built["blinders"].as_str().unwrap().split(',').collect();
+    let paid: Vec<TxOut> = tx.output.iter().filter(|o| o.script_pubkey == me.address().script_pubkey()).cloned().collect();
+    assert_eq!(groups.len(), 4 * paid.len());
+    for (g, out) in groups.chunks(4).zip(paid) {
+        let s = liq2any_chain::trade::secrets_from_text(g[1], g[0].parse().unwrap(), g[3], g[2]).unwrap();
+        assert!(liq2any_chain::trade::secrets_open(&out, &s), "the link's blinders open the taker's output");
+    }
     // What the taker gets goes to its own address, read with its own key.
     let got = tx.output.iter().filter(|o| o.script_pubkey == me.address().script_pubkey()).filter_map(|o| o.unblind(&simplicityhl::elements::secp256k1_zkp::Secp256k1::new(), me.blinding).ok()).map(|s| (s.asset, s.value)).collect::<Vec<_>>();
     assert!(got.contains(&(lbtc(), 1_640_527)) && got.contains(&(lbtc(), 100)), "{got:?}");

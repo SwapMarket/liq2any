@@ -451,15 +451,15 @@ impl Handler {
             }
         }
         let ready = match self.signer.call(&Call::TradeCoins { side: p.side, give: p.give.0 }) {
-            Ok(Reply::TradeReady { id: signer_id, coins, pay_to, fee, valid_until }) => (signer_id, coins, pay_to, fee, valid_until),
+            Ok(Reply::TradeReady { id: signer_id, coins, pay_to, change_to, fee, valid_until }) => (signer_id, coins, pay_to, change_to, fee, valid_until),
             Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's price feed is down; no trades now", now),
             other => {
                 eprintln!("rfq: trade prepare refused: {other:?}");
                 return self.reject(sender, id, "this maker can't trade that amount right now", now);
             }
         };
-        let (signer_id, coins, pay_to, fee, valid_until) = ready;
-        let ready = TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to: pay_to.clone(), pay_to };
+        let (signer_id, coins, pay_to, change_to, fee, valid_until) = ready;
+        let ready = TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to, pay_to };
         let (event, rumor) = self.reply(sender, id, Body::TradeReady(ready.clone()), now).ok()?;
         self.trades.retain(|_, h| h.ready.valid_until + 600 >= now);
         self.trades.insert(rumor, HeldTrade { asker: *sender, side: p.side, signer_id, ready });

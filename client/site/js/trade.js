@@ -23,10 +23,10 @@ let lastError = null;
 let accepting = false;
 // How long the maker has to answer with its firm offer before the page offers the refund (the user's decision, 2026-12-02).
 const MAKER_ANSWER_MS = 60_000;
-// How long the taker has to confirm a firm offer, and how many offers it is asked for in all: the first and three more. Then only a
-// refund (the user's decisions, 2026-12-02), so a taker can't keep a maker's coins tied up by asking without trading.
-const CONFIRM_MS = 10_000;
-const MAX_ASKS = 4;
+// One firm offer, with 30 seconds to confirm it; then only a refund (the user's decision, 2026-12-02), so a taker can't keep a
+// maker's coins tied up by asking without trading.
+const CONFIRM_MS = 30_000;
+const MAX_ASKS = 1;
 // Until the 5 seconds are up, or the maker's hold ends, whichever is first: the maker takes no acceptance after that.
 const confirmLeft = (t) => Math.min(t.readyAt + CONFIRM_MS, (t.ready.valid_until - 1) * 1000) - Date.now();
 
@@ -190,7 +190,7 @@ async function acceptNow(t, shown) {
     side: t.side, give: t.give, get: price.get.toString(), fee: t.ready.fee, genesis: ctx.NETWORK.genesis,
   })));
   // Kept before it is sent: from here the page must be able to follow or cancel it, reloaded or not.
-  const signed = { tx: built.tx, txid: built.txid, get: price.get.toString(), price: price.price, at: price.at, sent: Date.now() };
+  const signed = { tx: built.tx, txid: built.txid, blinders: built.blinders, get: price.get.toString(), price: price.price, at: price.at, sent: Date.now() };
   save({ ...t, state: 'signed', signed, coins: coins.map((c) => ({ tx: c.hex, vout: c.vout })) });
   const n = { id: t.n.id, nostr: t.n.nostr, maker: t.maker, onMessage: () => {} };
   ctx.negotiations.set(t.n.nostr.public, n);
@@ -236,7 +236,7 @@ async function cancel(t, abandonedByMaker) {
   // refund's own fee at Liquid's floor, and anything over it comes back with the L-USDt.
   if (built.need) return save({ ...t, state: 'refund-fee', byMaker: !!abandonedByMaker, need: built.need });
   await ctx.esplora()[0].broadcast(built.tx);
-  save({ ...t, state: 'cancelled', cancel: built.txid, byMaker: !!abandonedByMaker });
+  save({ ...t, state: 'cancelled', cancel: built.txid, cancelBlinders: built.blinders, byMaker: !!abandonedByMaker });
 }
 
 // Waiting for the refund's fee: sent back once it arrives. A maker completing the trade meanwhile, which it still can, makes it done.
@@ -259,10 +259,10 @@ function keepWatching() {
     }
     try {
       if (t.state === 'deposit' && (await funded(t))) save({ ...t, state: 'funded' });
-      // Coins in: the maker's firm offer is asked for at once, and again whenever one isn't confirmed in time, up to MAX_ASKS.
+      // Coins in: the maker's firm offer is asked for at once. Not confirmed in time, only a refund is left (MAX_ASKS).
       else if ((t.state === 'funded' || (t.state === 'ready' && confirmLeft(t) <= 0)) && !asking && !accepting) {
         if ((t.asks ?? 0) >= MAX_ASKS) {
-          save({ ...t, state: 'no-offer', why: `The maker's firm offer wasn't confirmed in time, ${MAX_ASKS} times.` });
+          save({ ...t, state: 'no-offer', why: "The maker's firm offer wasn't confirmed in time." });
         } else {
           asking = true;
           save({ ...t, state: 'funded', asks: (t.asks ?? 0) + 1 });
@@ -435,12 +435,18 @@ export function tradeView() {
     const waited = Math.floor((Date.now() - t.signed.sent) / 1000);
     return card(head, h('p', { class: 'status spin' }, `Signed at ${fmtGet(t.side, t.signed.get)}. Waiting for the maker to complete it… ${waited}s of 15.`), status);
   }
+  // A transaction on the explorer, with what this page paid to the taker's address shown in the clear.
+  const onExplorer = (txid, blinders) => h('p', { class: 'note' }, h('a', {
+    class: 'explorer-trade', href: `${ctx.NETWORK.explorer}/tx/${txid}${blinders ? `#blinded=${blinders}` : ''}`, target: '_blank', rel: 'noopener noreferrer',
+  }, blinders ? 'On the explorer, with your amounts unblinded' : 'On the explorer'));
   if (t.state === 'done') {
-    return card(head, h('p', { class: 'good', id: 'trade-done' }, `Done: ${fmtGet(t.side, t.signed.get)} paid to your address, in transaction ${t.signed.txid.slice(0, 12)}…`),
+    return card(head, h('p', { class: 'good', id: 'trade-done' }, `Done: ${fmtGet(t.side, t.signed.get)} paid to your address.`),
+      onExplorer(t.signed.txid, t.signed.blinders),
       h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));
   }
   return card(head, h('p', { class: t.byMaker ? 'warn' : 'note', id: 'trade-cancelled' },
-    t.byMaker ? `The maker didn't complete it in time, so the page cancelled it: your coins went back to your address (transaction ${t.cancel.slice(0, 12)}…). This maker is skipped from now on.`
-      : `Your coins went back to your address (transaction ${t.cancel.slice(0, 12)}…).`),
+    t.byMaker ? `The maker didn't complete it in time, so the page cancelled it: your coins went back to your address. This maker is skipped from now on.`
+      : 'Your coins went back to your address.'),
+  onExplorer(t.cancel, t.cancelBlinders),
   h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));
 }

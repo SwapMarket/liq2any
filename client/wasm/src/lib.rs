@@ -1454,7 +1454,7 @@ fn one_time(secret_hex: &str, blinding_hex: &str) -> Res<liq2any_chain::liquid::
 /// from the chain, or nothing is built.
 #[wasm_bindgen]
 pub fn build_trade(args: &str) -> Result<String, String> {
-    use liq2any_chain::trade::{build_from, named_coin, secrets_from_text, sign, Side, Terms};
+    use liq2any_chain::trade::{build_secrets, explorer_blinders, named_coin, secrets_from_text, sign, Side, Terms};
     let a: TradeArgs = parse(args)?;
     let w = one_time(&a.secret, &a.blinding)?;
     let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
@@ -1480,7 +1480,9 @@ pub fn build_trade(args: &str) -> Result<String, String> {
     let taker = Side { coins: coins.clone(), pay_to: to.clone(), change_to: to };
     let maker = Side { coins: maker_coins, pay_to: payout_address(&a.maker_pay_to)?, change_to: payout_address(&a.maker_change_to)? };
     let seed = random32()?;
-    let (mut t, utxos) = build_from(&terms, &taker, &maker, &seed)?;
+    let (mut t, utxos, secrets) = build_secrets(&terms, &taker, &maker, &seed)?;
+    // The taker's own outputs, for an explorer link that shows them in the clear: the page has no key to the taker's address.
+    let blinders = explorer_blinders(&t, &secrets, &taker.pay_to.script_pubkey());
     let mine: Vec<OutPoint> = coins.iter().map(|c| c.coin.outpoint).collect();
     let script = w.address().script_pubkey();
     sign(&mut t, &utxos, &mine, |s| (*s == script).then_some(w.key), genesis(&a.genesis)?)?;
@@ -1496,7 +1498,7 @@ pub fn build_trade(args: &str) -> Result<String, String> {
         })
         .collect();
     let signatures: Vec<String> = t.input[..coins.len()].iter().map(|i| i.witness.script_witness.iter().next().map(hex).unwrap_or_default()).collect();
-    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string(), "seed": hex(&seed), "coins": shown, "signatures": signatures }).to_string())
+    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string(), "seed": hex(&seed), "coins": shown, "signatures": signatures, "blinders": blinders }).to_string())
 }
 
 #[derive(Deserialize)]
@@ -1514,7 +1516,7 @@ struct CancelArgs {
 /// sats of L-BTC to send to the one-time address first, when it holds too little to pay the fee.
 #[wasm_bindgen]
 pub fn build_trade_cancel(args: &str) -> Result<String, String> {
-    use liq2any_chain::trade::{refund, refund_fee_needed};
+    use liq2any_chain::trade::{explorer_blinders, refund, refund_fee_needed};
     let a: CancelArgs = parse(args)?;
     let w = one_time(&a.secret, &a.blinding)?;
     let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
@@ -1523,7 +1525,7 @@ pub fn build_trade_cancel(args: &str) -> Result<String, String> {
     let key_for = |s: &simplicityhl::elements::Script| (*s == script).then_some(w.key);
     let g = genesis(&a.genesis)?;
     match refund(&coins, &to, key_for, g) {
-        Ok(t) => Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string()),
+        Ok((t, secrets)) => Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string(), "blinders": explorer_blinders(&t, &secrets, &to.script_pubkey()) }).to_string()),
         Err(e) if e.contains("for its fee") => Ok(json!({ "need": refund_fee_needed(&coins, &to, &key_for, g)?.to_string() }).to_string()),
         Err(e) => Err(e),
     }

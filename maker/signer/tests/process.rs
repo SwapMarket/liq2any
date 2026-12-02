@@ -1262,7 +1262,8 @@ fn the_signer_trades_only_within_its_own_checks() {
         limits: Limits::from(&EngineConfig::default()),
         regtest_assets: Some((usdt_id.clone(), lbtc_id.clone())),
         fee_coin_sats: FEE,
-        fresh_addresses: false,
+        // As an operator with its own node runs it: each trade pays us at new addresses.
+        fresh_addresses: true,
         withdraw_to: WithdrawTo::default(),
         trade: Some(TradeConfig { buy_spread_bps: 25, sell_spread_bps: 25, tolerance_bps: 10, max_per_trade: usd(300), max_per_hour: usd(1_000) }),
     };
@@ -1294,7 +1295,7 @@ fn the_signer_trades_only_within_its_own_checks() {
 
     // A firm offer: our coins, whose secrets must open them on chain.
     let ready = |client: &mut Client, side, give| match client.call(&Call::TradeCoins { side, give }).unwrap() {
-        Reply::TradeReady { id, coins, pay_to, fee, valid_until } => (id, coins, Address::from_str(&pay_to).unwrap(), fee, valid_until),
+        Reply::TradeReady { id, coins, pay_to, change_to, fee, valid_until } => (id, coins, (Address::from_str(&pay_to).unwrap(), Address::from_str(&change_to).unwrap()), fee, valid_until),
         other => panic!("{other:?}"),
     };
     let coins_of = |coins: &[liq2any_rfq::messages::TradeCoin]| -> Vec<SecretCoin> {
@@ -1310,9 +1311,12 @@ fn the_signer_trades_only_within_its_own_checks() {
             .collect()
     };
     let give = usd(100);
-    let (id, coins, pay_to, fee, valid_until) = ready(&mut client, TradeSide::Buy, give);
+    let (id, coins, (pay_to, change_to), fee, valid_until) = ready(&mut client, TradeSide::Buy, give);
     assert!(valid_until <= now() + 60, "a firm offer for a minute at most");
-    let maker = Side { coins: coins_of(&coins), pay_to: pay_to.clone(), change_to: pay_to.clone() };
+    // No address used twice: the payment and the change each at a new one, neither where its coins came from.
+    assert_ne!(pay_to, change_to);
+    assert!(coins_of(&coins).iter().all(|c| c.coin.out.script_pubkey != pay_to.script_pubkey() && c.coin.out.script_pubkey != change_to.script_pubkey()));
+    let maker = Side { coins: coins_of(&coins), pay_to: pay_to.clone(), change_to: change_to.clone() };
     println!("    ok: a firm offer of {} coins for a minute, each opening on chain", coins.len());
 
     // The taker prices at its own mid and moment, and signs first.
@@ -1354,8 +1358,8 @@ fn the_signer_trades_only_within_its_own_checks() {
 
     // And the other way: the taker sells L-BTC for L-USDt.
     let give = 100_000;
-    let (id, coins, pay_to, fee, _) = ready(&mut client, TradeSide::Sell, give);
-    let maker = Side { coins: coins_of(&coins), pay_to: pay_to.clone(), change_to: pay_to };
+    let (id, coins, (pay_to, change_to), fee, _) = ready(&mut client, TradeSide::Sell, give);
+    let maker = Side { coins: coins_of(&coins), pay_to, change_to };
     let at = feed.bitfinex_now().unwrap();
     let mid = feed.at(at).unwrap().mid().unwrap();
     let get = trade_get(TradeSide::Sell, give, mid, 25).unwrap();

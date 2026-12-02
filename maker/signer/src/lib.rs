@@ -312,7 +312,7 @@ pub enum Reply {
     Nothing,
     TradeTerms { buy_spread_bps: u32, sell_spread_bps: u32, max_per_trade: u64, live: bool },
     /// A firm offer: its id, our coins with their secrets, our address, the fee we pay, and until when (seconds).
-    TradeReady { id: String, coins: Vec<TradeCoin>, pay_to: String, fee: u64, valid_until: u64 },
+    TradeReady { id: String, coins: Vec<TradeCoin>, pay_to: String, change_to: String, fee: u64, valid_until: u64 },
     /// The trade, signed by both, as hex: for the daemon to broadcast.
     SignedTrade(String),
     /// L→P: our unsigned claim and nonce, for the taker to sign.
@@ -749,36 +749,45 @@ impl Signer {
                 free.push(c);
             }
         }
-        // Largest first, so as few coins as possible are held.
-        free.sort_by_key(|c| std::cmp::Reverse(c.secrets.value));
-        let mut chosen: Vec<SecretCoin> = vec![];
-        let mut pick = |asset, need: u64| -> Result<(), Stop> {
-            let mut have = 0u64;
-            for c in free.iter().filter(|c| c.secrets.asset == asset) {
-                if have >= need {
-                    break;
+        // The smallest coins first, combined until they cover it with the margin (the user's decision, 2026-12-02): each trade
+        // spends small coins into one change output, so the wallet's coins don't multiply. Should that take more coins than an
+        // offer may bring, the largest first instead.
+        let pick_from = |free: &[SecretCoin], largest: bool, wants: &[(simplicityhl::elements::AssetId, u64)]| -> Option<Vec<SecretCoin>> {
+            let mut chosen: Vec<SecretCoin> = vec![];
+            for (asset, need) in wants {
+                let mut these: Vec<&SecretCoin> = free.iter().filter(|c| c.secrets.asset == *asset).collect();
+                these.sort_by_key(|c| c.secrets.value);
+                if largest {
+                    these.reverse();
                 }
-                if !chosen.iter().any(|x| x.coin.outpoint == c.coin.outpoint) {
+                let mut have = 0u64;
+                for c in these {
+                    if have >= *need {
+                        break;
+                    }
                     have = have.saturating_add(c.secrets.value);
                     chosen.push(c.clone());
                 }
+                if have < *need {
+                    return None;
+                }
             }
-            if have >= need { Ok(()) } else { Err(Stop::Refused(Refusal::TradeNoFreeCoins)) }
+            Some(chosen)
         };
-        if asset == liquid::lbtc() {
-            pick(asset, need + fee)?;
-        } else {
-            pick(asset, need)?;
-            pick(liquid::lbtc(), fee)?;
-        }
+        let wants = if asset == liquid::lbtc() { vec![(asset, need + fee)] } else { vec![(asset, need), (liquid::lbtc(), fee)] };
+        let chosen = match pick_from(&free, false, &wants) {
+            Some(c) if c.len() <= liq2any_rfq::rules::MAX_TRADE_COINS => c,
+            _ => pick_from(&free, true, &wants).ok_or(Stop::Refused(Refusal::TradeNoFreeCoins))?,
+        };
         if chosen.len() > liq2any_rfq::rules::MAX_TRADE_COINS {
             return Err(Stop::Refused(Refusal::TradeNoFreeCoins));
         }
         let id = hex(&liquid::random32()?);
         let valid_until = now + TRADE_HOLD_SECS;
-        let pay_to = self.wallet.address();
+        // With fresh addresses, a new one for our payment and another for our change, each trade: no address is used twice.
+        let (pay_to, change_to) = (self.receive_address(None)?, self.receive_address(None)?);
         let outpoints: Vec<String> = chosen.iter().map(outpoint_text).collect();
-        let body = serde_json::to_string(&(side, give, fee, &outpoints)).map_err(|e| e.to_string())?;
+        let body = serde_json::to_string(&(side, give, fee, &outpoints, pay_to.to_string(), change_to.to_string())).map_err(|e| e.to_string())?;
         if !self.ledger.hold_trade_coins(&id, &body, &outpoints, now, valid_until).map_err(|e| e.to_string())? {
             return Err("another offer took a coin meanwhile; ask again".to_string().into());
         }
@@ -793,7 +802,7 @@ impl Signer {
                 value_bf: c.secrets.value_bf.to_string(),
             })
             .collect();
-        Ok(Reply::TradeReady { id, coins, pay_to: pay_to.to_string(), fee, valid_until })
+        Ok(Reply::TradeReady { id, coins, pay_to: pay_to.to_string(), change_to: change_to.to_string(), fee, valid_until })
     }
 
     /// The taker-signed trade: the offer it fills must be ours and unexpired at its acceptance; the transaction must pay us exactly
@@ -805,7 +814,9 @@ impl Signer {
             return Ok(Reply::SignedTrade(hex(&raw)));
         }
         let (body, until) = self.ledger.trade_offer(id).map_err(|e| e.to_string())?.ok_or(Stop::Refused(Refusal::TradeUnknown))?;
-        let (side, give, fee, outpoints): (TradeSide, u64, u64, Vec<String>) = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let (side, give, fee, outpoints, pay_to, change_to): (TradeSide, u64, u64, Vec<String>, String, String) = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let ours = |a: &str| simplicityhl::elements::Address::from_str(a).map_err(|e| e.to_string());
+        let (pay_to, change_to) = (ours(&pay_to)?, ours(&change_to)?);
         if at > until.saturating_mul(1_000) {
             return Err(Stop::Refused(Refusal::TradeUnknown));
         }
@@ -835,8 +846,10 @@ impl Signer {
             TradeSide::Sell => (liquid::lbtc(), usdt()),
         };
         let terms = TradeTermsTx { give_asset, give, get_asset, get, fee };
-        let me = TradeSideCoins { coins: mine.clone(), pay_to: self.wallet.address(), change_to: self.wallet.address() };
-        trade::maker_check(&tx, &terms, &me, &self.wallet.blinding).map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
+        // Paid at the addresses this offer named, which our check reads with our blinding key.
+        let me = TradeSideCoins { coins: mine.clone(), pay_to, change_to };
+        let keys: Vec<SecretKey> = self.wallets()?.iter().filter(|w| [&me.pay_to, &me.change_to].iter().any(|a| a.script_pubkey() == w.address().script_pubkey())).map(|w| w.blinding).collect();
+        trade::maker_check(&tx, &terms, &me, &keys).map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
 
         // The outputs every input spends: ours from our wallet, the taker's from the chain.
         let mut utxos = vec![];

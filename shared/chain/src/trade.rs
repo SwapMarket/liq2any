@@ -124,6 +124,11 @@ pub fn build(terms: &Terms, taker: &Side, maker: &Side) -> Res<(Transaction, Vec
 /// give the same bytes: the taker sends the maker the seed and its signatures rather than the transaction, whose range proofs
 /// would not fit in a Nostr message (docs/lbtc.md).
 pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) -> Res<(Transaction, Vec<TxOut>)> {
+    build_secrets(terms, taker, maker, seed).map(|(tx, utxos, _)| (tx, utxos))
+}
+
+/// [`build_from`], with each blinded output's secrets, in output order: what the taker's page shows its own outputs with.
+pub fn build_secrets(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) -> Res<(Transaction, Vec<TxOut>, Vec<TxOutSecrets>)> {
     if terms.give_asset == terms.get_asset || terms.give == 0 || terms.get == 0 {
         return Err("a trade gives one asset for another, both more than zero".into());
     }
@@ -161,7 +166,7 @@ pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) ->
         .2
         .blinding_pubkey
         .ok_or_else(|| format!("{} isn't a confidential address", last.2))?;
-    let (out, _, _, _) = TxOut::new_last_confidential(
+    let (out, abf, vbf, _) = TxOut::new_last_confidential(
         &mut rng,
         &secp,
         last.1,
@@ -173,6 +178,7 @@ pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) ->
     )
     .map_err(|e| e.to_string())?;
     output.push(out);
+    secrets.push(TxOutSecrets::new(last.0, abf, last.1, vbf));
     output.push(TxOut::new_fee(terms.fee, lbtc()));
     let tx = Transaction {
         version: 2,
@@ -183,7 +189,20 @@ pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) ->
             .collect(),
         output,
     };
-    Ok((tx, utxos))
+    Ok((tx, utxos, secrets))
+}
+
+/// What a block explorer needs to show these outputs in the clear: for each output paying `script`, its value, asset, value
+/// blinder and asset blinder, as Esplora's `#blinded=` link takes them. `secrets` are the blinded outputs' in order, as the
+/// builders return them. Anyone with the link can read those outputs, and no others.
+pub fn explorer_blinders(tx: &Transaction, secrets: &[TxOutSecrets], script: &simplicityhl::elements::Script) -> String {
+    tx.output
+        .iter()
+        .zip(secrets)
+        .filter(|(o, _)| o.script_pubkey == *script)
+        .map(|(_, s)| format!("{},{},{},{}", s.value, s.asset, s.value_bf, s.asset_bf))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Signs the inputs spending these outpoints, each over the whole transaction (`SIGHASH_ALL`), with the key `key_for` gives for
@@ -234,7 +253,7 @@ fn refund_tx(
     key_for: &impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>,
     genesis: BlockHash,
     fee: u64,
-) -> Res<Transaction> {
+) -> Res<(Transaction, Vec<TxOutSecrets>)> {
     if to.blinding_pubkey.is_none() {
         return Err(format!("{to} isn't a confidential address"));
     }
@@ -271,8 +290,9 @@ fn refund_tx(
     }
     let refs: Vec<&TxOutSecrets> = secrets.iter().collect();
     let blinder = to.blinding_pubkey.ok_or("not confidential")?;
-    let (out, _, _, _) = TxOut::new_last_confidential(&mut rng, &secp, last.1, last.0, to.script_pubkey(), blinder, &spent, &refs).map_err(|e| e.to_string())?;
+    let (out, abf, vbf, _) = TxOut::new_last_confidential(&mut rng, &secp, last.1, last.0, to.script_pubkey(), blinder, &spent, &refs).map_err(|e| e.to_string())?;
     output.push(out);
+    secrets.push(TxOutSecrets::new(last.0, abf, last.1, vbf));
     output.push(TxOut::new_fee(fee, lbtc()));
     let mut tx = Transaction {
         version: 2,
@@ -282,23 +302,24 @@ fn refund_tx(
     };
     let all: Vec<OutPoint> = coins.iter().map(|c| c.coin.outpoint).collect();
     sign(&mut tx, &utxos, &all, key_for, genesis)?;
-    Ok(tx)
+    Ok((tx, secrets))
 }
 
 /// The taker's refund: every coin at its one-time address back to its own, so it spends whatever the trade would and stops it. The
 /// fee is Liquid's floor for this very transaction, from its L-BTC: with change if there is L-BTC beyond the fee, all of it as the
 /// fee if it covers the smaller shape without change, else refused with the sats it needs.
-pub fn refund(coins: &[SecretCoin], to: &Address, key_for: impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>, genesis: BlockHash) -> Res<Transaction> {
+/// With each blinded output's secrets, in order, as [`explorer_blinders`] takes them.
+pub fn refund(coins: &[SecretCoin], to: &Address, key_for: impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>, genesis: BlockHash) -> Res<(Transaction, Vec<TxOutSecrets>)> {
     let have = total(coins, lbtc())?;
     // Measured with a fee of 1 sat: the shape, so the size, is the same at any fee that leaves change.
     if have > 1 {
-        let with = floor_fee(&refund_tx(coins, to, &key_for, genesis, 1)?);
+        let with = floor_fee(&refund_tx(coins, to, &key_for, genesis, 1)?.0);
         if have > with {
             return refund_tx(coins, to, &key_for, genesis, with);
         }
     }
     if have > 0 && coins.iter().any(|c| c.secrets.asset != lbtc()) {
-        let without = floor_fee(&refund_tx(coins, to, &key_for, genesis, have)?);
+        let without = floor_fee(&refund_tx(coins, to, &key_for, genesis, have)?.0);
         if have >= without {
             return refund_tx(coins, to, &key_for, genesis, have);
         }
@@ -321,7 +342,7 @@ pub fn refund_fee_needed(coins: &[SecretCoin], to: &Address, key_for: &impl Fn(&
     let mut with: Vec<SecretCoin> = coins.iter().filter(|c| c.secrets.asset != lbtc()).cloned().collect();
     with.extend(coins.iter().filter(|c| c.secrets.asset == lbtc()).cloned());
     with.push(stand_in);
-    Ok(floor_fee(&refund_tx(&with, to, key_for, genesis, 1)?))
+    Ok(floor_fee(&refund_tx(&with, to, key_for, genesis, 1)?.0))
 }
 
 /// A coin's secrets as messages carry them: the asset and blinding factors as hex, as their `Display` writes them.
@@ -372,7 +393,7 @@ pub fn maker_check(
     tx: &Transaction,
     terms: &Terms,
     maker: &Side,
-    maker_blinding: &SecretKey,
+    maker_blinding: &[SecretKey],
 ) -> Res<()> {
     if tx.version != 2 || tx.lock_time != LockTime::ZERO {
         return Err("the trade's version or lock time isn't the agreed one".into());
@@ -415,9 +436,11 @@ pub fn maker_check(
         .iter()
         .filter(|o| scripts.contains(&o.script_pubkey))
     {
-        let s = out
-            .unblind(&Secp256k1::new(), *maker_blinding)
-            .map_err(|_| "an output to the maker can't be read with its key".to_string())?;
+        // The maker's payment and change may be at addresses with different blinding keys: each is tried.
+        let s = maker_blinding
+            .iter()
+            .find_map(|k| out.unblind(&Secp256k1::new(), *k).ok())
+            .ok_or_else(|| "an output to the maker can't be read with its keys".to_string())?;
         got.push((s.asset, s.value));
     }
     if tx.output.first().map(|o| o.script_pubkey.clone()) != Some(maker.pay_to.script_pubkey()) {
@@ -501,7 +524,7 @@ mod tests {
         // The maker's payment, the taker's, the taker's USDt change, the maker's L-BTC change, the fee.
         assert_eq!(tx.output.len(), 5);
         assert!(tx.input.iter().all(|i| i.sequence == Sequence::MAX));
-        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
+        maker_check(&tx, &terms, &maker, &[m.blinding]).unwrap();
         // What the taker gets, read with its own key.
         let got = tx.output[1]
             .unblind(&Secp256k1::new(), wallet(1).blinding)
@@ -524,7 +547,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&less, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&less, &terms, &maker, &[m.blinding]).is_err());
         // A higher fee, taken from the maker's change.
         let fee = build(
             &Terms {
@@ -536,7 +559,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&fee, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&fee, &terms, &maker, &[m.blinding]).is_err());
         // Its payment sent to the taker's address instead.
         let stolen = build(
             &terms,
@@ -548,25 +571,25 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(maker_check(&stolen, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&stolen, &terms, &maker, &[m.blinding]).is_err());
         // An input signalling RBF.
         let mut rbf = tx.clone();
         rbf.input[0].sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
-        assert!(maker_check(&rbf, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&rbf, &terms, &maker, &[m.blinding]).is_err());
         // One of its coins left out, or spent twice.
         let mut fewer = tx.clone();
         fewer.input.pop();
-        assert!(maker_check(&fewer, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&fewer, &terms, &maker, &[m.blinding]).is_err());
         let mut twice = tx.clone();
         twice.input.push(twice.input[1].clone());
-        assert!(maker_check(&twice, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&twice, &terms, &maker, &[m.blinding]).is_err());
         // A lock time, or a second fee output.
         let mut locked = tx.clone();
         locked.lock_time = LockTime::from_height(100).unwrap();
-        assert!(maker_check(&locked, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&locked, &terms, &maker, &[m.blinding]).is_err());
         let mut fees = tx.clone();
         fees.output.insert(0, TxOut::new_fee(1, lbtc()));
-        assert!(maker_check(&fees, &terms, &maker, &m.blinding).is_err());
+        assert!(maker_check(&fees, &terms, &maker, &[m.blinding]).is_err());
     }
 
     #[test]
@@ -596,7 +619,7 @@ mod tests {
             ..taker.clone()
         };
         let (tx, _) = build(&terms, &float, &maker).unwrap();
-        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
+        maker_check(&tx, &terms, &maker, &[m.blinding]).unwrap();
         let back: Vec<_> = tx
             .output
             .iter()
@@ -663,7 +686,7 @@ mod tests {
             change_to: m.address(),
         };
         let (tx, _) = build(&terms, &taker, &maker).unwrap();
-        maker_check(&tx, &terms, &maker, &m.blinding).unwrap();
+        maker_check(&tx, &terms, &maker, &[m.blinding]).unwrap();
         // No L-BTC coin for the fee: refused.
         let no_fee = Side {
             coins: vec![coin(&m, 2, usd(), 2_000_000_000)],
@@ -724,7 +747,7 @@ mod tests {
         let txid = signed.txid().to_string();
         let (again, _) = rebuild(&terms, &taker, &maker, &seed, &sigs, &txid).unwrap();
         assert_eq!(again, signed, "the maker has the very transaction the taker signed");
-        maker_check(&again, &terms, &maker, &m.blinding).unwrap();
+        maker_check(&again, &terms, &maker, &[m.blinding]).unwrap();
         // Anything else: another seed, another price, a missing signature, or a txid that isn't this one.
         assert!(rebuild(&terms, &taker, &maker, &[8u8; 32], &sigs, &txid).is_err());
         assert!(rebuild(&Terms { get: terms.get - 1, ..terms.clone() }, &taker, &maker, &seed, &sigs, &txid).is_err());
@@ -751,20 +774,24 @@ mod tests {
         assert!(refund(&usdt, &me, key, genesis).unwrap_err().contains(&format!("at least {need} sats")));
         // Exactly that much L-BTC: all of it is the fee, and it covers this smaller refund, one output and the fee.
         let exact = vec![usdt[0].clone(), coin(&t, 2, lbtc(), need)];
-        let tx = refund(&exact, &me, key, genesis).unwrap();
+        let tx = refund(&exact, &me, key, genesis).unwrap().0;
         assert_eq!((tx.output.len(), fee_of(&tx)), (2, need));
         assert!(fee_of(&tx) >= floor(&tx));
         // More: the fee is the floor of this very transaction, and the rest comes back.
         let more = vec![usdt[0].clone(), coin(&t, 2, lbtc(), 1_000)];
-        let tx = refund(&more, &me, key, genesis).unwrap();
+        let (tx, secrets) = refund(&more, &me, key, genesis).unwrap();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(fee_of(&tx), floor(&tx), "0.1 sat per discount vbyte, rounded up");
         assert!(fee_of(&tx) <= need, "never more than was asked for");
         let back: u64 = tx.output.iter().filter(|o| !o.is_fee()).map(|o| o.unblind(&Secp256k1::new(), wallet(9).blinding).unwrap()).filter(|s| s.asset == lbtc()).map(|s| s.value).sum();
         assert_eq!(back, 1_000 - fee_of(&tx));
+        // The explorer's link shows these outputs, both the taker's, and their amounts are the ones paid.
+        let shown = explorer_blinders(&tx, &secrets, &me.script_pubkey());
+        assert_eq!(shown.split(',').count(), 8, "{shown}");
+        assert!(shown.starts_with("1000000000,") && shown.contains(&format!(",{},", 1_000 - fee_of(&tx))));
         // L-BTC alone, as a seller's: its fee from itself.
         let lbtc_only = vec![coin(&t, 3, lbtc(), 20_000)];
-        let tx = refund(&lbtc_only, &me, key, genesis).unwrap();
+        let tx = refund(&lbtc_only, &me, key, genesis).unwrap().0;
         assert_eq!(fee_of(&tx), floor(&tx));
         // Too little even for the smaller shape.
         assert!(refund(&[usdt[0].clone(), coin(&t, 2, lbtc(), need / 2)], &me, key, genesis).is_err());

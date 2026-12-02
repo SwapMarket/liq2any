@@ -256,6 +256,15 @@ async function newPage(viewport = { width: 1200, height: 1000 }, beforeLoad = nu
 }
 
 const step = (t) => console.log(`    ${t}`);
+// A tab on a phone, behind the burger. The page may still be starting, before its menu answers a tap: tapped until it opens.
+async function phoneTab(page, tab) {
+  const link = page.locator(`.tab[data-tab="${tab}"]`);
+  for (let i = 0; i < 20 && !(await link.isVisible()); i++) {
+    await page.locator('#burger').click();
+    await link.waitFor({ timeout: 500 }).catch(() => {});
+  }
+  await link.click();
+}
 async function connectTestWallet(page) {
   const go = page.locator('#go', { hasText: 'Connect a Polygon wallet' });
   await go.waitFor({ timeout: 15000 });
@@ -1144,14 +1153,12 @@ async function cancelling() {
   await phoneish.locator('.pay-address').waitFor({ timeout: 15000 });
   step('on a phone, the recovery shows as a QR code, and its screenshot unlocks the next step');
   const elsewhere = await newPage(phoneScreen, (p) => asPhone(p).then(() => p.addInitScript(() => localStorage.setItem('test.coarse', '1'))));
-  await elsewhere.locator('#burger').click();
-  await elsewhere.locator('.tab[data-tab="rescue"]').click();
+  await phoneTab(elsewhere, 'rescue');
   await elsewhere.locator('#rescue-file').setInputFiles(shot);
   await elsewhere.locator('.swap-card[data-state="fund"]').waitFor({ timeout: 30000 });
   const [here, there] = await Promise.all([phoneish, elsewhere].map((p) => p.locator('.pay-address').innerText()));
   if (here !== there) throw new Error(`the screenshot restored another address: ${there} for ${here}`);
-  await elsewhere.locator('#burger').click();
-  await elsewhere.locator('.tab[data-tab="rescue"]').click();
+  await phoneTab(elsewhere, 'rescue');
   await elsewhere.locator('#rescue-file').setInputFiles({ name: 'cat.png', mimeType: 'image/png', buffer: Buffer.from(await phoneish.screenshot({ clip: { x: 0, y: 0, width: 200, height: 120 } })) });
   await elsewhere.locator('#banner:not([hidden])', { hasText: 'No QR code could be read' }).waitFor({ timeout: 10000 });
   await checkNoErrors(phoneish);
@@ -1747,6 +1754,10 @@ async function trades() {
     const shown = side === 'buy' ? `${got / 100000000n}.${(got % 100000000n).toString().padStart(8, '0')}` : `${got / 100000000n}.${((got % 100000000n) / 1000000n).toString().padStart(2, '0')}`;
     if (!label.toUpperCase().includes(shown)) throw new Error(`signed ${shown}, but the button said "${label}"`);
     step(`${side}: signed exactly the amount on the button`);
+    // The explorer's link shows the taker's outputs in the clear: the amount it got among them.
+    const href = await page.locator('.explorer-trade').getAttribute('href');
+    if (!href.includes(`/tx/${t.signed.txid}#blinded=${t.signed.get},`) && !href.includes(`,${t.signed.get},`)) throw new Error(`the explorer link doesn't unblind ${t.signed.get}: ${href}`);
+    step(`${side}: the explorer link unblinds what the taker got`);
     console.log(`TRADE ${side} ${give} ${t.signed.get} ${t.signed.txid}`);
     await checkNoErrors(page);
     await page.context().close();
@@ -1792,17 +1803,16 @@ async function trades() {
     await page.context().close();
   }
 
-  // A taker who never presses Swap: 10 seconds an offer, counted down on the button, 4 offers, then only the refund. Each ask
-  // frees the offer it replaces, so a maker's coins aren't tied up by asking again.
+  // A taker who never presses Swap: one offer, 30 seconds counted down on the button, then only the refund.
   {
     const { page, to, give } = await tradeFunded('sell', '0.0002');
     await page.locator('#trade-accept', { hasText: /\(\d+\)$/ }).waitFor({ timeout: 30000 });
     await page.locator('#trade-no-offer', { hasText: "wasn't confirmed in time" }).waitFor({ timeout: 120000 });
     const t = await tradeOf(page);
-    if (t.asks !== 4) throw new Error(`${t.asks} offers asked for`);
+    if (t.asks !== 1) throw new Error(`${t.asks} offers asked for`);
     if (await page.locator('#trade-again').count()) throw new Error('"Ask again" after the last offer');
     await page.screenshot({ path: path.join(shots, 'trade-unconfirmed.png') });
-    step('offers not confirmed within 10 seconds are asked for again, 4 in all, each freeing the last, and then only a refund is offered');
+    step('an offer not confirmed within 30 seconds leaves only a refund, with no asking again');
     await page.locator('#trade-return').click();
     await page.locator('#trade-cancelled').waitFor({ timeout: 30000 });
     const held = await heldAt(to);
@@ -1837,6 +1847,8 @@ async function trades() {
     const held = await heldAt(to);
     if (held.usdt !== give || held.lbtc !== 0n) throw new Error(`after the cancel the taker holds ${held.usdt} L-USDt and ${held.lbtc} sats`);
     step(`abandoned: after 15 seconds the page asked for ${t.need} sats for the refund's fee, then sent back all ${held.usdt} L-USDt`);
+    const refundHref = await page.locator('.explorer-trade').getAttribute('href');
+    if (!refundHref.includes(`#blinded=${give},`)) throw new Error(`the refund's explorer link doesn't unblind the L-USDt: ${refundHref}`);
     // Woken, the maker gets the signed trade late: its signer refuses it, and the cancel holds the coins anyway.
     await new Promise((r) => setTimeout(r, 8000));
     await mineOne();

@@ -347,9 +347,9 @@ impl RateLimit {
 /// How long a maker's firm offer of its coins for a trade lasts, and so how long they are reserved: a minute at most (the user's
 /// decision, 2026-12-01). Long enough to watch the live price and accept, not to tie coins up.
 pub const MAX_TRADE_READY_SECS: u64 = 60;
-/// How long a maker holds its coins for one firm offer: the page's 10 seconds to confirm it, and Nostr's delays either way. Short,
-/// because a taker that doesn't confirm is offered again (up to four offers); asking again also frees the offer it replaces.
-pub const TRADE_HOLD_SECS: u64 = 20;
+/// How long a maker holds its coins for one firm offer: the page's 30 seconds to confirm it, and Nostr's delays either way. A taker
+/// gets one offer; asking again, where a page does, frees the offer it replaces.
+pub const TRADE_HOLD_SECS: u64 = 45;
 /// The oldest acceptance a maker honours, in milliseconds: Nostr delays messages by seconds, and the taker's cancel follows 15
 /// seconds after it signs.
 pub const MAX_TRADE_ACCEPT_AGE_MS: u64 = 10_000;

@@ -2054,10 +2054,6 @@ fn browser_trades(w: &mut World) -> Res<()> {
     check(hedged.lines().count() == traded.len(), "nothing else was hedged")?;
     check(!hedged.contains(abandoned[0].trim()), "the abandoned trade was never hedged")?;
     println!("    ok: the maker hedged each trade at once, with what the page signed, and nothing else");
-    // The taker who never confirmed was offered 4 times: each of the 3 asks after the first freed the offer it replaced.
-    let log = std::fs::read_to_string(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("trading-daemon.log")).unwrap_or_default();
-    let freed = log.lines().filter(|l| l.contains("replaced by its taker")).count();
-    check(freed >= 3, &format!("offers replaced by their taker freed their coins ({freed})"))?;
     Ok(())
 }
 
