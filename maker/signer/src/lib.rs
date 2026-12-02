@@ -45,7 +45,7 @@ use liq2any_chain::trade::{self, Side as TradeSideCoins, Terms as TradeTermsTx};
 use liq2any_rfq::bitfinex::Live;
 use liq2any_rfq::book::FeedConfig;
 use liq2any_rfq::messages::{TradeCoin, TradeSide, TradeSigned, Units};
-use liq2any_rfq::rules::{check_trade_price, trade_get, MAX_TRADE_READY_SECS};
+use liq2any_rfq::rules::{check_trade_price, trade_get, TRADE_HOLD_SECS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simplicityhl::elements::encode::{deserialize, serialize, serialize_hex};
@@ -283,8 +283,10 @@ pub enum Call {
     TradeTerms,
     /// Trades: hold our coins for a firm offer of a minute, and give them with their secrets. Nothing is signed.
     TradeCoins { side: TradeSide, give: u64 },
+    /// A firm offer its taker replaced with a new one: its coins freed at once. Not a signed one.
+    ReleaseTrade { id: String },
     /// Trades: check the taker-signed trade against the offer and against our own book at its moment, then sign our inputs.
-    SignTrade { id: String, tx: String, get: u64, mid: u64, at: u64 },
+    SignTrade { id: String, tx: String, get: u64, price: u64, at: u64 },
     /// Every Polygon transaction signed and not yet mined, lowest nonce first, re-signed at a higher fee where the network's has
     /// risen past it. A stuck nonce would hold up everything after it, a claim included, so the daemon sends these each tick.
     PendingPolygon,
@@ -761,7 +763,7 @@ impl Signer {
                     chosen.push(c.clone());
                 }
             }
-            if have >= need { Ok(()) } else { Err(Stop::Refused(Refusal::OverSwapLimit)) }
+            if have >= need { Ok(()) } else { Err(Stop::Refused(Refusal::TradeNoFreeCoins)) }
         };
         if asset == liquid::lbtc() {
             pick(asset, need + fee)?;
@@ -770,10 +772,10 @@ impl Signer {
             pick(liquid::lbtc(), fee)?;
         }
         if chosen.len() > liq2any_rfq::rules::MAX_TRADE_COINS {
-            return Err(Stop::Refused(Refusal::OverSwapLimit));
+            return Err(Stop::Refused(Refusal::TradeNoFreeCoins));
         }
         let id = hex(&liquid::random32()?);
-        let valid_until = now + MAX_TRADE_READY_SECS;
+        let valid_until = now + TRADE_HOLD_SECS;
         let pay_to = self.wallet.address();
         let outpoints: Vec<String> = chosen.iter().map(outpoint_text).collect();
         let body = serde_json::to_string(&(side, give, fee, &outpoints)).map_err(|e| e.to_string())?;
@@ -797,7 +799,7 @@ impl Signer {
     /// The taker-signed trade: the offer it fills must be ours and unexpired at its acceptance; the transaction must pay us exactly
     /// the terms and spend exactly the coins held; and the price must cover what we can hedge at, at that moment, from our own
     /// record of Bitfinex's book, within our tolerance. Then it is recorded, and only then signed. A retry gets the same bytes.
-    fn sign_trade(&self, id: &str, tx_hex: &str, get: u64, mid: u64, at: u64) -> Outcome {
+    fn sign_trade(&self, id: &str, tx_hex: &str, get: u64, price: u64, at: u64) -> Outcome {
         let (t, live) = self.trading()?;
         if let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? {
             return Ok(Reply::SignedTrade(hex(&raw)));
@@ -819,7 +821,7 @@ impl Signer {
         }
         .ok_or(Stop::Refused(Refusal::TradeNoBook))?;
         let now_ms = live.bitfinex_now().ok_or(Stop::Refused(Refusal::TradeNoBook))?;
-        let signed = TradeSigned { get: Units(get), mid: Units(mid), at, ..Default::default() };
+        let signed = TradeSigned { get: Units(get), price: Units(price), at, ..Default::default() };
         check_trade_price(side, give, &signed, spread, hedge, t.tolerance_bps, now_ms).map_err(|e| Stop::Refused(Refusal::TradeMismatch(format!("price: {e:?}"))))?;
 
         let mut tx: LiquidTx = deserialize(&unhex(tx_hex)?).map_err(|e| e.to_string())?;
@@ -1530,7 +1532,8 @@ impl Signer {
             Call::Capacity => self.capacity(),
             Call::TradeTerms => self.trade_terms(),
             Call::TradeCoins { side, give } => self.trade_coins(*side, *give),
-            Call::SignTrade { id, tx, get, mid, at } => self.sign_trade(id, tx, *get, *mid, *at),
+            Call::ReleaseTrade { id } => self.ledger.release_trade(id).map(|_| Reply::Nothing).map_err(|e| Stop::Failed(e.to_string())),
+            Call::SignTrade { id, tx, get, price, at } => self.sign_trade(id, tx, *get, *price, *at),
             Call::Balances => self.balances(),
             Call::PrepareClaim { terms } => self.prepare_claim(terms),
             Call::StoreAdaptor { terms, taker_nonce, taker_share } => self.store_adaptor(terms, taker_nonce, taker_share),

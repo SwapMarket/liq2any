@@ -23,7 +23,7 @@ fn coin(n: u8) -> TradeCoin {
 }
 
 fn prepare() -> TradePrepare {
-    TradePrepare { side: TradeSide::Buy, give: Units(GIVE) }
+    TradePrepare { side: TradeSide::Buy, give: Units(GIVE), replaces: None }
 }
 
 fn ready() -> TradeReady {
@@ -39,7 +39,7 @@ fn signed(get: u64, mid: u64, at: u64) -> TradeSigned {
         signatures: vec![hex(&[0x51; 64]), hex(&[0x52; 64])],
         txid: hex(&[8; 32]),
         get: Units(get),
-        mid: Units(mid),
+        price: Units(mid),
         at,
     }
 }
@@ -184,4 +184,39 @@ fn a_trade_offer_is_its_own_event_and_neither_reader_takes_the_other() {
     assert!(read_trade_offer(&trade_offer_event(&maker, &upside_down, NOW, 60).unwrap(), NET, NOW).is_none(), "min above max");
     let greedy = TradeOffer { sides: vec![TradeSideOffer { spread_bps: 1_001, ..side(TradeSide::Buy, 1, 2) }], ..offer };
     assert!(read_trade_offer(&trade_offer_event(&maker, &greedy, NOW, 60).unwrap(), NET, NOW).is_none(), "a spread over 10%");
+}
+
+#[test]
+fn a_trade_is_priced_from_the_book_walked_for_its_size() {
+    use liq2any_rfq::book::Top;
+    const USD: u64 = 100_000_000;
+    // 0.01 BTC at each of two levels a side.
+    let top = Top { bids: vec![(59_990 * USD, 1_000_000), (59_900 * USD, 1_000_000)], asks: vec![(60_010 * USD, 1_000_000), (60_100 * USD, 1_000_000)] };
+    // Small: the best level alone.
+    assert_eq!(trade_quote(TradeSide::Sell, 500_000, &top, 0), Some((59_990 * USD, trade_get(TradeSide::Sell, 500_000, 59_990 * USD, 0).unwrap())));
+    let (price, get) = trade_quote(TradeSide::Buy, 300 * USD, &top, 0).unwrap();
+    assert_eq!((price, get), (60_010 * USD, trade_get(TradeSide::Buy, 300 * USD, 60_010 * USD, 0).unwrap()));
+    // Through both levels: the average, worse than the best, rounded against the maker's hedge.
+    let (sell, _) = trade_quote(TradeSide::Sell, 1_500_000, &top, 0).unwrap();
+    assert_eq!(sell, (59_990 * USD + 59_900 * USD / 2) * 2 / 3, "a third at the second level");
+    let (buy, got) = trade_quote(TradeSide::Buy, 900 * USD, &top, 50).unwrap();
+    assert!(buy > 60_010 * USD && buy < 60_100 * USD, "{buy}");
+    assert_eq!(got, trade_get(TradeSide::Buy, 900 * USD, buy, 50).unwrap(), "made at the walked price, with the spread");
+    // What the maker's own check then sees: it covers the hedge walked for what the taker gets.
+    let hedge = top.walk(true, got).unwrap();
+    assert_eq!(check_trade_price(TradeSide::Buy, 900 * USD, &TradeSigned { get: Units(got), price: Units(buy), at: NOW_MS, ..Default::default() }, 50, hedge, 0, NOW_MS), Ok(()));
+    // More than the top levels hold: no price.
+    assert_eq!(trade_quote(TradeSide::Sell, 2_000_001, &top, 0), None);
+    assert_eq!(trade_quote(TradeSide::Buy, 2_000 * USD, &top, 0), None);
+}
+
+#[test]
+fn a_confidential_taproot_address_of_testnet_is_a_plausible_address_both_ways() {
+    // 121 characters: once refused as longer than any address, which stopped every trade on testnet.
+    let testnet = "tlq1pqvd5qf9vjghhl6cd5v2t5yp6rxj9r7e8q3lxttjtt9zfvmykjk8tskcf060v44lx2gzrmpu9zad8ad400ncvuq58st3s7anpuqvpugyaaj8fe0wqwa26";
+    assert_eq!(testnet.len(), 121);
+    let ready = TradeReady { pay_to: testnet.into(), change_to: testnet.into(), ..ready() };
+    assert_eq!(check_trade_ready(&prepare(), &ready, NOW), Ok(()), "the maker's addresses, at the page");
+    assert_eq!(check_trade_signed(&TradeSigned { to: testnet.into(), ..signed(1, MID, NOW_MS) }), Ok(()), "the taker's, at the maker");
+    assert!(check_trade_signed(&TradeSigned { to: "x".repeat(129), ..signed(1, MID, NOW_MS) }).is_err(), "still bounded");
 }

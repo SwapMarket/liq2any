@@ -368,6 +368,10 @@ pub struct TradeSideOffer {
 pub struct TradePrepare {
     pub side: TradeSide,
     pub give: Units,
+    /// The rumor id of this taker's earlier `TradeReady`, when it asks again for one it didn't confirm: the maker frees that
+    /// offer's coins first, so asking again doesn't tie up more of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// One of the maker's coins, with the secrets that open it, so the taker can build a balanced trade.
@@ -417,7 +421,8 @@ pub struct TradeSigned {
     pub signatures: Vec<String>,
     pub txid: String,
     pub get: Units,
-    pub mid: Units,
+    /// Bitfinex's price it priced at, from the book walked for its size (`rules::trade_quote`).
+    pub price: Units,
     pub at: u64,
 }
 

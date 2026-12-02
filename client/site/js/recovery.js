@@ -20,21 +20,37 @@ export async function makeRecovery(swaps) {
   return JSON.stringify({ ...body, checksum: await checksum(body) }, null, 1);
 }
 
-// The swaps in an intact file. Throws otherwise. Whether they are the ones expected is the caller's check.
+// An L-BTC trade's file (docs/lbtc.md): its one-time key, the taker's own address, and what it gives. Enough, with no browser
+// storage, to send back whatever is at the one-time address, or to go on with the trade.
+export async function makeTradeRecovery(t) {
+  const trade = { id: t.id, side: t.side, give: t.give, to: t.to, key: t.key, created: t.created };
+  const body = { format: 'liq2any-recovery', version: 1, network: NETWORK.name, created_at: Math.floor(Date.now() / 1000), trades: [trade] };
+  return JSON.stringify({ ...body, checksum: await checksum(body) }, null, 1);
+}
+
+// The swaps in an intact file, or none if it holds a trade instead. Throws otherwise. Whether they are the ones expected is the
+// caller's check.
 export async function readRecovery(text) {
+  return (await readRecoveryBody(text)).swaps;
+}
+
+// What an intact file holds: { swaps, trades }.
+export async function readRecoveryBody(text) {
   let body;
   try {
     body = JSON.parse(text);
   } catch {
     throw new Error("This isn't a recovery file.");
   }
-  if (body.format !== 'liq2any-recovery' || body.version !== 1 || !body.swaps?.length || !body.swaps.every((s) => s.secrets)) throw new Error("This isn't a liq2any recovery file.");
+  const swapsOk = body.swaps?.length && body.swaps.every((s) => s.secrets);
+  const tradesOk = body.trades?.length && body.trades.every((t) => t.key?.secret && t.key?.blinding && t.to);
+  if (body.format !== 'liq2any-recovery' || body.version !== 1 || !(swapsOk || tradesOk)) throw new Error("This isn't a liq2any recovery file.");
   if ((await checksum(body)) !== body.checksum) throw new Error('This recovery file is damaged: its checksum is wrong.');
   const from = body.network ?? 'testnet';
   if ((from === 'mainnet') !== (NETWORK.name === 'mainnet')) {
     throw new Error(`This recovery file is from ${from === 'mainnet' ? 'mainnet' : 'a test network'}. Switch networks in Settings to use it.`);
   }
-  return body.swaps;
+  return { swaps: swapsOk ? body.swaps : [], trades: tradesOk ? body.trades : [] };
 }
 
 export function offerDownload(text, name) {
@@ -96,7 +112,16 @@ export async function fileText(file) {
 
 // Every swap in the chosen files, each checked as readRecovery does.
 export async function readRecoveryFiles(files) {
-  const swaps = [];
-  for (const file of files) swaps.push(...(await readRecovery(await fileText(file))));
-  return swaps;
+  return (await readRecoveryFilesBody(files)).swaps;
+}
+
+// Every swap and trade in the chosen files.
+export async function readRecoveryFilesBody(files) {
+  const all = { swaps: [], trades: [] };
+  for (const file of files) {
+    const got = await readRecoveryBody(await fileText(file));
+    all.swaps.push(...got.swaps);
+    all.trades.push(...got.trades);
+  }
+  return all;
 }

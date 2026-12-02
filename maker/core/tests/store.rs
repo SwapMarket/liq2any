@@ -203,6 +203,17 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert!(!ledger.is_trade_held(&b, 1_110).unwrap(), "and no longer held");
     assert_eq!(ledger.traded_since(1_000).unwrap(), 1_000_00000000);
     assert_eq!(ledger.traded_since(1_101).unwrap(), 0);
+
+    // An offer its taker replaced: its coins free at once, the offer gone; a signed trade can't be released.
+    let d = "dd:3".to_string();
+    assert!(ledger.hold_trade_coins("four", "{}", &[a.clone(), d.clone()], 1_200, 1_220).unwrap());
+    assert!(ledger.release_trade("four").unwrap());
+    assert!(!ledger.is_trade_held(&d, 1_201).unwrap(), "free again before its time");
+    assert_eq!(ledger.trade_offer("four").unwrap(), None, "and nothing can be signed against it");
+    assert!(ledger.hold_trade_coins("five", "{}", &[d.clone()], 1_201, 1_221).unwrap(), "so the next offer may take it");
+    assert!(!ledger.release_trade("three").unwrap(), "a trade already signed stays");
+    assert_eq!(ledger.signed_trade("three").unwrap(), Some(b"raw".to_vec()));
+    assert!(!ledger.release_trade("nope").unwrap());
     drop(ledger);
     let again = SignerLedger::open(&p).unwrap();
     assert_eq!(again.signed_trade("three").unwrap(), Some(b"raw".to_vec()), "kept across a restart");

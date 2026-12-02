@@ -82,6 +82,12 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 .field span { display: block; font-size: .8rem; color: var(--muted); margin: 0 0 3px 4px; }
 .input { width: 100%; background: var(--deep); border: 1px dashed var(--dim); border-radius: 12px; padding: 9px 12px; color: var(--text); font: inherit; font-size: .92rem; text-align: center; outline: 0; }
 .input:focus { border-color: var(--primary); }
+/* An address field with the camera's button inside its right end. */
+.with-scan { position: relative; display: block; }
+.with-scan:has(.scan-btn) .input { padding-right: 44px; padding-left: 44px; }
+.scan-btn { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; }
+.scan-btn:hover, .scan-btn:focus-visible { color: var(--text); background: rgb(255 255 255 / 8%); }
+dialog.scan video { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 12px; background: #000; margin: 8px 0; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: .86rem; color: var(--muted); margin-top: 10px; }
 
 .btn { display: block; width: 100%; margin-top: 10px; padding: 10px 12px; border: 0; border-radius: var(--radius); background: var(--primary); color: var(--card); font: inherit; font-weight: 700; text-transform: uppercase; font-size: .9rem; cursor: pointer; text-align: center; text-decoration: none; }
@@ -285,3 +291,4 @@ body { padding-bottom: var(--wallet-wait, 0px); }
 /* A route that refused, beside the ones that quoted: quieter, and not a link. */
 .leg-refused dd { color: var(--dim); }
 .leg-refused .custodial { opacity: .75; }
+#trade-makers td.size { white-space: nowrap; }

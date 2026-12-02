@@ -50,17 +50,17 @@ window can't be closed by the chain; it can only be kept short and closed by the
 **The maker signs last** (the user's point, 2026-12-01: a maker facing every taker would be drained if takers held the option),
 and **the price is live** (the user's decision, 2026-12-01: Nostr can delay messages, so nothing waits on a quote):
 
-1. **The offer** carries, per side, the maker's spread to Bitfinex's BTC/USDt mid: its ask for a taker buying L-BTC, its bid for a
-   taker selling. No price is sent in any message.
+1. **The offer** carries, per side, the maker's spread to Bitfinex's BTC/USDt book: added to the ask for a taker buying L-BTC,
+   taken from the bid for a taker selling, each walked for the trade's size (section 4). No price is sent in any message.
 2. **Prepare** (no price, so its delay doesn't matter): the taker asks for a trade of an amount; the maker answers with its coins
    (and their secrets), its confidential addresses and the fee it pays: a firm offer good for one minute at most, and its coins reserved for that
    minute only (the user's decision, 2026-12-01).
-3. **Live price:** the page reads Bitfinex's book over its WebSocket and shows what the trade pays now, the mid plus or minus the
-   spread, to the unit, updating until the taker accepts. The formula is shared code (`rules::trade_get`), so the page and the
-   maker agree exactly.
+3. **Live price:** the page reads Bitfinex's book over its WebSocket and shows what the trade pays now, the book walked for its
+   size plus or minus the spread, to the unit, updating until the taker accepts. The formula is shared code (`rules::trade_quote`
+   and `rules::trade_get`), so the page and the maker agree exactly.
 4. **Accept, irrevocably:** the page builds the whole transaction at the price shown, every input set not to signal RBF, blinds the
-   outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the mid it used and the
-   moment it saw it. It sends what the transaction is built from rather than the transaction itself (the user's decision,
+   outputs (section 3.4), signs the taker's input over everything (`SIGHASH_ALL`), and sends it with the price it used and
+   the moment it saw it. It sends what the transaction is built from rather than the transaction itself (the user's decision,
    2026-12-01): each blinded output carries a range proof of about 4 KB, so a trade is about 21 KB, and gift-wrapped (hex, then
    two layers of NIP-44) a 77 KB event, over the protocol's 32 KB and close to NIP-44's limit of 65,535 bytes per encryption. Every
    blinding factor, nonce and proof comes from a 32-byte seed through ChaCha20 (`trade::build_from`), so the page sends the seed,
@@ -120,9 +120,12 @@ standing offers.
 
 ## 4. Pricing against Bitfinex
 
-- **The reference:** the mid of Bitfinex's book for BTC/USDt, `tBTCUST` (the user's decision, 2026-12-01): halfway between the
-  best bid and ask. The maker publishes a spread to it per side and keeps a record of the mid over time, against which it checks
-  each acceptance.
+- **The reference:** Bitfinex's book for BTC/USDt, `tBTCUST` (the user's decision, 2026-12-01), walked for the trade's size (the
+  user's decision, 2026-12-02, in place of the mid): the bid for the L-BTC a taker sells, the ask for the L-BTC a taker buys,
+  averaged level by level over the top 25. That is what the maker hedges at, so the price the page shows is the one the maker's
+  check accepts, at any size the top levels hold. A buyer's size is known only from the price, so the ask is walked once, for
+  what its best level alone would buy, and the trade is made at that average (`rules::trade_quote`). The maker publishes a spread
+  per side and keeps a record of the book over time, against which it checks each acceptance.
 - **A live book, or no trade** (the user's decision, 2026-12-01): the maker keeps Bitfinex's book live over its own WebSocket
   connection and records it as it changes. While that connection is down or its last update is older than a few seconds, the
   maker trades nothing: it refuses any prepare and doesn't republish its trade offer. An acceptance whose moment falls in a gap of
@@ -183,8 +186,11 @@ standing offers.
 
 1. **Scope of the first version:** L-BTC ↔ L-USDt alone. Chaining with USDT0 (section 2) comes later.
 2. **How the taker's side is signed:** by the page's key. The taker sends L-BTC or L-USDt to a one-time address the page holds,
-   with any wallet, as a plain send (with L-USDt, also about 100 sats of L-BTC: Liquid's fees are paid only in L-BTC, so without
-   it a cancel couldn't be paid; the trade gives it back as change); the page then makes the swap and pays the taker's own Liquid address. One extra Liquid
+   with any wallet, as a plain send; the page then makes the swap and pays the taker's own Liquid address. With L-USDt, nothing
+   else is sent up front: Liquid's fees are paid only in L-BTC, so a refund of L-USDt (the maker not completing, or the taker
+   taking its coins back) asks then for at least 100 sats of L-BTC at the same address, and sends everything back once they arrive
+   (the user's decision, 2026-12-02). Until they do, a maker that hasn't completed still can, at the price the taker signed: its
+   option lasts that much longer, though the taker can't lose its coins to it. One extra Liquid
    transaction (about a minute, a few sats); the recovery file keeps the key, as for swaps. Signing in the taker's own wallet,
    which few Liquid wallets can, is left for later.
 3. **The swap's Liquid fee:** paid by the maker, inside its spread. A cancel's fee is the taker's, from the page's key.
@@ -192,6 +198,16 @@ standing offers.
 5. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
 6. **A bond:** none.
 7. **The signed trade's message:** the seed and signatures, not the transaction, which doesn't fit (section 3.1, step 4).
+8. **The price:** Bitfinex's book walked for the size, not the mid (2026-12-02, section 4).
+9. **The firm offer, on the page** (2026-12-02): asked for by itself once the taker's coins confirm; the taker has 10 seconds to
+   confirm it, counted down on its Swap button, and is offered again up to three more times, four offers in all, then only a
+   refund. The same refund is offered when the maker doesn't answer within a minute. The maker holds its coins for 20 seconds
+   an offer (`rules::TRADE_HOLD_SECS`) rather than a minute, and each ask again names the offer it replaces (`TradePrepare`'s
+   `replaces`), whose coins the maker frees at once, if the same taker asks; so offers left unconfirmed don't tie up its
+   coins. A minute stays the longest a page accepts.
+10. **The recovery file** (2026-12-02): saved and read back before the one-time address shows, as for swaps, with the one-time
+    key, the taker's address, the side and the amount. Rescue takes it and puts the trade back, which then goes on from wherever
+    its coins are. A covenant on the one-time address is not used.
 
 ## 8. Build order, on Liquid testnet first (the user's decision, 2026-12-01)
 
@@ -204,7 +220,7 @@ has no testnet. Each step is tested before the next, on the regtest harness the 
    see (its inputs, its outputs, the fee, the output count); the maker's signatures. Built from `pay_from_coins_with`'s parts.
    Unit tests, adversarial ones included, then a regtest run that confirms one.
 2. **The messages**, in RFQ v3: the trade offer with its spreads, prepare and ready (the maker's coins, no price), the taker-signed
-   transaction with the mid it priced at, and the maker's answer (broadcast, or declined with why).
+   transaction with the price it priced at, and the maker's answer (broadcast, or declined with why).
 3. **The maker:** its signer signs a trade only after its own check; the daemon prices against Bitfinex, picks coins, answers,
    broadcasts, and leaves a hedging hook. Regtest end to end.
 4. **The page:** the one-time address for the taker's coins, the quote, building and signing in WebAssembly, the 15-second watch

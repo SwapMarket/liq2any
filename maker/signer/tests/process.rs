@@ -1328,7 +1328,7 @@ fn the_signer_trades_only_within_its_own_checks() {
     };
     let terms = Terms { give_asset: usdt(), give, get_asset: lbtc(), get, fee };
     let honest = signed(&terms);
-    let sign_trade = |client: &mut Client, id: &str, tx: &str, get, at| client.call(&Call::SignTrade { id: id.into(), tx: tx.into(), get, mid, at }).unwrap();
+    let sign_trade = |client: &mut Client, id: &str, tx: &str, get, at| client.call(&Call::SignTrade { id: id.into(), tx: tx.into(), get, price: mid, at }).unwrap();
 
     // Refused: a `get` one sat more than its own mid gives; an acceptance 20 seconds old; an offer that isn't ours; a trade paying us
     // a unit less than the offer.
@@ -1363,7 +1363,7 @@ fn the_signer_trades_only_within_its_own_checks() {
     let mine: Vec<OutPoint> = taker_side.coins.iter().map(|c| c.coin.outpoint).collect();
     let (mut tx, utxos) = build(&Terms { give_asset: lbtc(), give, get_asset: usdt(), get, fee }, &taker_side, &maker).unwrap();
     sign(&mut tx, &utxos, &mine, |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
-    let Reply::SignedTrade(raw) = client.call(&Call::SignTrade { id, tx: serialize_hex(&tx), get, mid, at }).unwrap() else { panic!("the sell") };
+    let Reply::SignedTrade(raw) = client.call(&Call::SignTrade { id, tx: serialize_hex(&tx), get, price: mid, at }).unwrap() else { panic!("the sell") };
     chain.broadcast(&deserialize::<LiquidTx>(&from_hex(&raw).unwrap()).unwrap()).expect("the node takes the sell");
     node.mine(1);
     println!("    ok: a sell confirmed too: {give} sats for {get} L-USDt units at mid {mid}");

@@ -1508,11 +1508,13 @@ struct CancelArgs {
     genesis: String,
 }
 
-/// The cancel: every coin of the one-time key, paid to the taker's own address, with the fee from its L-BTC. It spends what the
-/// trade spends, so once a node has it the trade can't go, and the other way round. Also how the coins come back if no trade
-/// is made. `{ tx, txid }`.
+/// The cancel: every coin of the one-time key, paid to the taker's own address, with the fee from its L-BTC at Liquid's floor of
+/// 0.1 sat per discount vbyte of this very transaction (`trade::refund`). It spends what the trade spends, so once a node has it the
+/// trade can't go, and the other way round. Also how the coins come back if no trade is made. `{ tx, txid }`, or `{ need }`: the
+/// sats of L-BTC to send to the one-time address first, when it holds too little to pay the fee.
 #[wasm_bindgen]
 pub fn build_trade_cancel(args: &str) -> Result<String, String> {
+    use liq2any_chain::trade::{refund, refund_fee_needed};
     let a: CancelArgs = parse(args)?;
     let w = one_time(&a.secret, &a.blinding)?;
     let coins: Vec<SecretCoin> = a.coins.iter().map(|c| secret_coin(&c.tx, c.vout, &w.blinding)).collect::<Res<_>>()?;
@@ -1520,13 +1522,11 @@ pub fn build_trade_cancel(args: &str) -> Result<String, String> {
     let script = w.address().script_pubkey();
     let key_for = |s: &simplicityhl::elements::Script| (*s == script).then_some(w.key);
     let g = genesis(&a.genesis)?;
-    let usdt_total: u64 = coins.iter().filter(|c| c.secrets.asset == usdt()).map(|c| c.secrets.value).sum();
-    let t = if usdt_total > 0 {
-        liq2any_chain::liquid::pay_from_coins_with(&coins, &to, key_for, vec![liq2any_chain::liquid::Payment { asset: usdt(), amount: usdt_total, address: to.clone() }], g)?
-    } else {
-        liq2any_chain::liquid::sweep_lbtc_with(&coins, &to, key_for, g)?
-    };
-    Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string())
+    match refund(&coins, &to, key_for, g) {
+        Ok(t) => Ok(json!({ "tx": serialize_hex(&t), "txid": t.txid().to_string() }).to_string()),
+        Err(e) if e.contains("for its fee") => Ok(json!({ "need": refund_fee_needed(&coins, &to, &key_for, g)?.to_string() }).to_string()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Bitfinex's book for the page, as the maker keeps it (`liq2any_rfq::book::Feed`): the page opens the WebSocket, passes every
@@ -1563,6 +1563,19 @@ impl BookFeed {
     }
 
     /// The book now, if live: `{ at, mid, bid, ask }` in base units (L-USDt per BTC) with Bitfinex's time, or `null`.
+    /// What a trade of `give` makes now, from the live book walked for its size (`rules::trade_quote`): `{ at, price, rate, get }`,
+    /// base units, `rate` being the price with the spread, or `null` if the book isn't live or can't fill it.
+    pub fn quote(&self, side: &str, give: &str, spread_bps: u32, local: f64) -> Result<String, String> {
+        let local = local as u64;
+        let side = trade_side(side)?;
+        let give = give.parse::<u64>().map_err(|_| format!("{give:?} isn't a whole number"))?;
+        let (Some(top), Some(at)) = (self.0.live(local), self.0.bitfinex_now(local)) else { return Ok("null".into()) };
+        let Some((price, get)) = liq2any_rfq::rules::trade_quote(side, give, top, spread_bps) else { return Ok("null".into()) };
+        let bps = u128::from(spread_bps);
+        let rate = u128::from(price) * if side == msg::TradeSide::Buy { 10_000 + bps } else { 10_000 - bps } / 10_000;
+        Ok(json!({ "at": at, "price": price.to_string(), "rate": rate.to_string(), "get": get.to_string() }).to_string())
+    }
+
     pub fn live(&self, local: f64) -> String {
         let local = local as u64;
         let (Some(top), Some(at)) = (self.0.live(local), self.0.bitfinex_now(local)) else { return "null".into() };

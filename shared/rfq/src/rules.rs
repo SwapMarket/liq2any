@@ -347,6 +347,9 @@ impl RateLimit {
 /// How long a maker's firm offer of its coins for a trade lasts, and so how long they are reserved: a minute at most (the user's
 /// decision, 2026-12-01). Long enough to watch the live price and accept, not to tie coins up.
 pub const MAX_TRADE_READY_SECS: u64 = 60;
+/// How long a maker holds its coins for one firm offer: the page's 10 seconds to confirm it, and Nostr's delays either way. Short,
+/// because a taker that doesn't confirm is offered again (up to four offers); asking again also frees the offer it replaces.
+pub const TRADE_HOLD_SECS: u64 = 20;
 /// The oldest acceptance a maker honours, in milliseconds: Nostr delays messages by seconds, and the taker's cancel follows 15
 /// seconds after it signs.
 pub const MAX_TRADE_ACCEPT_AGE_MS: u64 = 10_000;
@@ -357,11 +360,11 @@ pub const MAX_TRADE_COINS: usize = 8;
 /// L-BTC's base units per BTC, and L-USDt's per dollar: both 8 decimals on Liquid.
 const COIN: u128 = 100_000_000;
 
-/// What a trade pays the taker, from Bitfinex's `mid` (L-USDt base units per BTC) and the maker's spread: a buy gives L-USDt for
-/// L-BTC at the mid plus the spread, a sell L-BTC for L-USDt at the mid less it. Rounded down, so the taker never gets more than
-/// the price. The page and the maker run this same function, so they agree to the unit.
-pub fn trade_get(side: TradeSide, give: u64, mid: u64, spread_bps: u32) -> Option<u64> {
-    let (give, mid, bps) = (u128::from(give), u128::from(mid), u128::from(spread_bps));
+/// What a trade pays the taker, from Bitfinex's `price` (L-USDt base units per BTC; see `trade_quote`) and the maker's spread: a
+/// buy gives L-USDt for L-BTC at the price plus the spread, a sell L-BTC for L-USDt at the price less it. Rounded down, so the taker
+/// never gets more than the price. The page and the maker run this same function, so they agree to the unit.
+pub fn trade_get(side: TradeSide, give: u64, price: u64, spread_bps: u32) -> Option<u64> {
+    let (give, mid, bps) = (u128::from(give), u128::from(price), u128::from(spread_bps));
     if mid == 0 || bps >= 10_000 {
         return None;
     }
@@ -372,8 +375,22 @@ pub fn trade_get(side: TradeSide, give: u64, mid: u64, spread_bps: u32) -> Optio
     u64::try_from(get).ok().filter(|g| *g > 0)
 }
 
+/// The price a trade of `give` is made at, and what it pays, from Bitfinex's top levels: the bid walked for the L-BTC a seller gives,
+/// or the ask walked for the L-BTC a buyer gets, which is what the maker hedges at (the user's decision, 2026-12-02). A buyer's size
+/// is known only from the price, so the ask is walked for what its best level alone would buy, and the trade made at that average:
+/// one pass, the same on the page and at the maker. `None` if the top levels can't fill it.
+pub fn trade_quote(side: TradeSide, give: u64, top: &crate::book::Top, spread_bps: u32) -> Option<(u64, u64)> {
+    let price = match side {
+        TradeSide::Sell => top.walk(false, give)?,
+        TradeSide::Buy => top.walk(true, trade_get(side, give, top.asks.first()?.0, spread_bps)?)?,
+    };
+    Some((price, trade_get(side, give, price, spread_bps)?))
+}
+
+/// A Liquid address's shape only; that it is confidential and of this network is checked where it is parsed. The longest is a
+/// confidential taproot address: 121 characters on testnet (`tlq1`), 120 on mainnet (`lq1`), 119 on regtest (`el1`).
 fn plausible_address(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 120 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// The taker's check of the maker's coins for a trade, before building anything. That the secrets open the coins on chain, and
@@ -444,7 +461,7 @@ pub fn check_trade_price(side: TradeSide, give: u64, signed: &TradeSigned, sprea
         return Err(Refused::Stale);
     }
     // The taker's own arithmetic, at the mid it saw: it must be what it signed for.
-    if trade_get(side, give, signed.mid.0, spread_bps) != Some(signed.get.0) {
+    if trade_get(side, give, signed.price.0, spread_bps) != Some(signed.get.0) {
         return Err(Refused::BadAmounts);
     }
     let (give, get, hedge, tol) = (u128::from(give), u128::from(signed.get.0), u128::from(hedge), u128::from(tolerance_bps));

@@ -443,6 +443,13 @@ impl Handler {
         if self.store.paused().unwrap_or(false) {
             return self.reject(sender, id, "this maker is paused and takes no new trades for now", now);
         }
+        // Asking again for an offer it didn't confirm: that offer's coins are freed first. Only the taker it was made to can.
+        if let Some(old) = p.replaces.as_ref().and_then(|r| self.trades.get(r).filter(|h| h.asker == *sender).map(|h| (r.clone(), h.signer_id.clone()))) {
+            if matches!(self.signer.call(&Call::ReleaseTrade { id: old.1 }), Ok(Reply::Nothing)) {
+                self.trades.remove(&old.0);
+                println!("trade offer {} replaced by its taker: its coins are free again", old.0);
+            }
+        }
         let ready = match self.signer.call(&Call::TradeCoins { side: p.side, give: p.give.0 }) {
             Ok(Reply::TradeReady { id: signer_id, coins, pay_to, fee, valid_until }) => (signer_id, coins, pay_to, fee, valid_until),
             Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's price feed is down; no trades now", now),
@@ -477,7 +484,7 @@ impl Handler {
             Ok(tx) => tx,
             Err(e) => return self.reject(sender, id, &format!("declined: {e}"), now),
         };
-        let call = Call::SignTrade { id: held.signer_id, tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, mid: t.mid.0, at: t.at };
+        let call = Call::SignTrade { id: held.signer_id, tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, price: t.price.0, at: t.at };
         let raw = match self.signer.call(&call) {
             Ok(Reply::SignedTrade(raw)) => raw,
             Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's record of the book has a gap at that moment; not traded", now),

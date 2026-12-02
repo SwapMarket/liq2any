@@ -220,6 +220,110 @@ pub fn rebuild(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32], signa
     Ok((tx, utxos))
 }
 
+/// The fee for a refund of this shape at Liquid's relay floor, 0.1 sat per discount vbyte (docs/lbtc.md section 6), measured on
+/// the transaction itself: `discount_vsize` is what Liquid's nodes charge on.
+fn floor_fee(tx: &Transaction) -> u64 {
+    (tx.discount_vsize() as u64).div_ceil(10)
+}
+
+/// Every coin, signed by `key_for`, back to `to`: each asset's total in one blinded output, L-BTC less `fee` (left out when that is
+/// nothing), and the fee, explicit, last.
+fn refund_tx(
+    coins: &[SecretCoin],
+    to: &Address,
+    key_for: &impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>,
+    genesis: BlockHash,
+    fee: u64,
+) -> Res<Transaction> {
+    if to.blinding_pubkey.is_none() {
+        return Err(format!("{to} isn't a confidential address"));
+    }
+    let mut assets: Vec<AssetId> = vec![];
+    for c in coins {
+        if !assets.contains(&c.secrets.asset) {
+            assets.push(c.secrets.asset);
+        }
+    }
+    // L-BTC last, so a refund of L-USDt alone is one blinded output.
+    assets.sort_by_key(|a| *a == lbtc());
+    let mut pays = vec![];
+    for a in assets {
+        let owe = if a == lbtc() { fee } else { 0 };
+        let amount = left(total(coins, a)?, owe, "taker", a)?;
+        if amount > 0 {
+            pays.push((a, amount));
+        }
+    }
+    if !coins.iter().any(|c| c.secrets.asset == lbtc()) && fee > 0 {
+        return Err("no L-BTC to pay the refund's fee".into());
+    }
+    let spent: Vec<TxOutSecrets> = coins.iter().map(|c| c.secrets).collect();
+    let utxos: Vec<TxOut> = coins.iter().map(|c| c.coin.out.clone()).collect();
+    let secp = Secp256k1::new();
+    let mut rng = rand::rngs::OsRng;
+    let (last, rest) = pays.split_last().ok_or("nothing is left to refund after the fee")?;
+    let mut output = vec![];
+    let mut secrets = vec![];
+    for (asset, amount) in rest {
+        let (out, abf, vbf, _) = TxOut::new_not_last_confidential(&mut rng, &secp, *amount, to, *asset, &spent).map_err(|e| e.to_string())?;
+        output.push(out);
+        secrets.push(TxOutSecrets::new(*asset, abf, *amount, vbf));
+    }
+    let refs: Vec<&TxOutSecrets> = secrets.iter().collect();
+    let blinder = to.blinding_pubkey.ok_or("not confidential")?;
+    let (out, _, _, _) = TxOut::new_last_confidential(&mut rng, &secp, last.1, last.0, to.script_pubkey(), blinder, &spent, &refs).map_err(|e| e.to_string())?;
+    output.push(out);
+    output.push(TxOut::new_fee(fee, lbtc()));
+    let mut tx = Transaction {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        input: coins.iter().map(|c| input(c.coin.outpoint, Sequence::MAX)).collect(),
+        output,
+    };
+    let all: Vec<OutPoint> = coins.iter().map(|c| c.coin.outpoint).collect();
+    sign(&mut tx, &utxos, &all, key_for, genesis)?;
+    Ok(tx)
+}
+
+/// The taker's refund: every coin at its one-time address back to its own, so it spends whatever the trade would and stops it. The
+/// fee is Liquid's floor for this very transaction, from its L-BTC: with change if there is L-BTC beyond the fee, all of it as the
+/// fee if it covers the smaller shape without change, else refused with the sats it needs.
+pub fn refund(coins: &[SecretCoin], to: &Address, key_for: impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>, genesis: BlockHash) -> Res<Transaction> {
+    let have = total(coins, lbtc())?;
+    // Measured with a fee of 1 sat: the shape, so the size, is the same at any fee that leaves change.
+    if have > 1 {
+        let with = floor_fee(&refund_tx(coins, to, &key_for, genesis, 1)?);
+        if have > with {
+            return refund_tx(coins, to, &key_for, genesis, with);
+        }
+    }
+    if have > 0 && coins.iter().any(|c| c.secrets.asset != lbtc()) {
+        let without = floor_fee(&refund_tx(coins, to, &key_for, genesis, have)?);
+        if have >= without {
+            return refund_tx(coins, to, &key_for, genesis, have);
+        }
+    }
+    Err(format!("the refund needs at least {} sats of L-BTC for its fee", refund_fee_needed(coins, to, &key_for, genesis)?))
+}
+
+/// What to ask for when these coins hold no L-BTC to pay a refund's fee: the fee of the refund with one more coin, of L-BTC, at the
+/// same address. Built and measured with a stand-in for that coin: an input weighs the same whatever coin it spends.
+pub fn refund_fee_needed(coins: &[SecretCoin], to: &Address, key_for: &impl Fn(&simplicityhl::elements::Script) -> Option<Keypair>, genesis: BlockHash) -> Res<u64> {
+    let script = coins.first().ok_or("no coins")?.coin.out.script_pubkey.clone();
+    let stand_in = SecretCoin {
+        coin: crate::liquid::Coin {
+            outpoint: OutPoint::new(simplicityhl::elements::Txid::from_byte_array([0xfe; 32]), 0),
+            out: TxOut { asset: Asset::Explicit(lbtc()), value: Value::Explicit(1_000_000), nonce: Default::default(), script_pubkey: script, witness: Default::default() },
+            height: None,
+        },
+        secrets: TxOutSecrets::new(lbtc(), AssetBlindingFactor::zero(), 1_000_000, ValueBlindingFactor::zero()),
+    };
+    let mut with: Vec<SecretCoin> = coins.iter().filter(|c| c.secrets.asset != lbtc()).cloned().collect();
+    with.extend(coins.iter().filter(|c| c.secrets.asset == lbtc()).cloned());
+    with.push(stand_in);
+    Ok(floor_fee(&refund_tx(&with, to, key_for, genesis, 1)?))
+}
+
 /// A coin's secrets as messages carry them: the asset and blinding factors as hex, as their `Display` writes them.
 pub fn secrets_from_text(asset: &str, value: u64, asset_bf: &str, value_bf: &str) -> Res<TxOutSecrets> {
     use std::str::FromStr;
@@ -631,5 +735,38 @@ mod tests {
         assert!(named_coin(&parent, 0, maker.coins[0].secrets).is_ok());
         assert!(named_coin(&parent, 0, TxOutSecrets { value: 1, ..maker.coins[0].secrets }).is_err());
         assert!(named_coin(&parent, 1, maker.coins[0].secrets).is_err());
+    }
+    #[test]
+    fn a_refund_pays_liquids_floor_on_its_own_discount_vsize_and_says_what_it_needs() {
+        let (_, _, _, t, _) = sides();
+        let genesis = BlockHash::from_str(&"00".repeat(32)).unwrap();
+        let key = |s: &simplicityhl::elements::Script| (*s == t.address().script_pubkey()).then_some(t.key);
+        let me = wallet(9).address();
+        let fee_of = |tx: &Transaction| match tx.output.last().unwrap().value { Value::Explicit(v) => v, _ => panic!() };
+        let floor = |tx: &Transaction| (tx.discount_vsize() as u64).div_ceil(10);
+        // L-USDt alone: refused, naming the sats it needs, measured on the refund it would be.
+        let usdt = vec![coin(&t, 1, usd(), 1_000_000_000)];
+        let need = refund_fee_needed(&usdt, &me, &key, genesis).unwrap();
+        assert!((20..=80).contains(&need), "{need} sats");
+        assert!(refund(&usdt, &me, key, genesis).unwrap_err().contains(&format!("at least {need} sats")));
+        // Exactly that much L-BTC: all of it is the fee, and it covers this smaller refund, one output and the fee.
+        let exact = vec![usdt[0].clone(), coin(&t, 2, lbtc(), need)];
+        let tx = refund(&exact, &me, key, genesis).unwrap();
+        assert_eq!((tx.output.len(), fee_of(&tx)), (2, need));
+        assert!(fee_of(&tx) >= floor(&tx));
+        // More: the fee is the floor of this very transaction, and the rest comes back.
+        let more = vec![usdt[0].clone(), coin(&t, 2, lbtc(), 1_000)];
+        let tx = refund(&more, &me, key, genesis).unwrap();
+        assert_eq!(tx.output.len(), 3);
+        assert_eq!(fee_of(&tx), floor(&tx), "0.1 sat per discount vbyte, rounded up");
+        assert!(fee_of(&tx) <= need, "never more than was asked for");
+        let back: u64 = tx.output.iter().filter(|o| !o.is_fee()).map(|o| o.unblind(&Secp256k1::new(), wallet(9).blinding).unwrap()).filter(|s| s.asset == lbtc()).map(|s| s.value).sum();
+        assert_eq!(back, 1_000 - fee_of(&tx));
+        // L-BTC alone, as a seller's: its fee from itself.
+        let lbtc_only = vec![coin(&t, 3, lbtc(), 20_000)];
+        let tx = refund(&lbtc_only, &me, key, genesis).unwrap();
+        assert_eq!(fee_of(&tx), floor(&tx));
+        // Too little even for the smaller shape.
+        assert!(refund(&[usdt[0].clone(), coin(&t, 2, lbtc(), need / 2)], &me, key, genesis).is_err());
     }
 }

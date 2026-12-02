@@ -541,6 +541,20 @@ impl SignerLedger {
         Ok(self.conn.query_row("SELECT raw_tx FROM trades WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
     }
 
+    /// A firm offer its taker replaced with a new one: its coins free again at once, and the offer gone, so nothing can be signed
+    /// against it any more. Not once signed: then it is a trade, and stays one. Whether it was released.
+    pub fn release_trade(&self, id: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let signed: Option<i64> = tx.query_row("SELECT 1 FROM trades WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        if signed.is_some() {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM trade_holds WHERE offer = ?1", params![id])?;
+        let gone = tx.execute("DELETE FROM trade_offers WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(gone > 0)
+    }
+
     /// A trade signed: kept, its coins marked used so nothing else spends them, and its holds released, in one transaction before
     /// the signature leaves. `usdt` is its size in L-USDt base units, for the hourly limit.
     pub fn commit_trade(&self, id: &str, at_secs: u64, usdt: u64, raw_tx: &[u8], spends: &[String]) -> Result<()> {

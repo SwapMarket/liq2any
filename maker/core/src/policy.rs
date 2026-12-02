@@ -130,6 +130,8 @@ pub enum Refusal {
     TradeNoBook,
     /// The taker's trade isn't the one offered: inputs, outputs, fee, or the price against our hedge.
     TradeMismatch(String),
+    /// Not enough confirmed coins free for a firm offer: held for other offers, or change not yet confirmed.
+    TradeNoFreeCoins,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
