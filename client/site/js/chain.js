@@ -27,6 +27,8 @@ export class Esplora {
   }
 
   tip = async () => Number(await http(`${this.base}/blocks/tip/height`));
+  // The latest block's timestamp, in seconds: Liquid makes one a minute, on schedule, so the next is due 60 seconds after it.
+  tipTime = async () => JSON.parse(await http(`${this.base}/blocks`))[0].timestamp;
   genesis = () => http(`${this.base}/block-height/0`).then((h) => h.trim());
   history = async (address) => JSON.parse(await http(`${this.base}/address/${address}/txs`));
   utxos = async (address) => JSON.parse(await http(`${this.base}/address/${address}/utxo`));

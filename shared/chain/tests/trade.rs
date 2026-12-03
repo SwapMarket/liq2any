@@ -226,11 +226,12 @@ fn a_trade_confirms_whole_and_a_cancel_or_the_trade_wins_the_race() {
     )
     .unwrap();
     println!(
-        "    trade: {} inputs, {} outputs, vsize {}, discountvsize {}, fee {}",
+        "    trade: {} inputs, {} outputs, vsize {}, discountvsize {}, fee {} (at most {} offered)",
         tx.input.len(),
         tx.output.len(),
         decoded["vsize"],
         decoded["discountvsize"],
+        tx.output.last().unwrap().value.explicit().unwrap(),
         terms.fee
     );
     let txid = chain.broadcast(&tx).expect("the node accepts the trade");
@@ -254,7 +255,14 @@ fn a_trade_confirms_whole_and_a_cancel_or_the_trade_wins_the_race() {
         .secret_coins(&maker_w.address(), &maker_w.blinding)
         .unwrap();
     assert_eq!(sum(&maker_now, usdt()), 1_000 * 100_000_000);
-    assert_eq!(sum(&maker_now, lbtc()), 5_000_000 - 1_600_000 - terms.fee);
+    // The maker paid Liquid's floor for this very transaction, not the most it offered.
+    let paid = match tx.output.last().unwrap().value {
+        simplicityhl::elements::confidential::Value::Explicit(v) => v,
+        _ => panic!("the fee isn't explicit"),
+    };
+    assert_eq!(paid, decoded["discountvsize"].as_u64().unwrap().div_ceil(10), "0.1 sat per discount vbyte, as the node counts it");
+    assert!(paid < terms.fee);
+    assert_eq!(sum(&maker_now, lbtc()), 5_000_000 - 1_600_000 - paid);
     println!(
         "    ok: trade {} confirmed whole: each side got exactly its terms, the maker paid the fee",
         &txid.to_string()[..12]

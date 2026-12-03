@@ -42,12 +42,18 @@ async function esplora(pathname, method, body) {
   if (pathname === '/block-height/0') return cli('getblockhash', '0');
   if ((x = m(/^\/address\/([^/]+)\/utxo$/))) {
     const found = await scan(x[1]);
-    return JSON.stringify(found.unspents.map((u) => ({ txid: u.txid, vout: u.vout, status: { confirmed: true, block_height: u.height } })));
+    const confirmed = found.unspents.map((u) => ({ txid: u.txid, vout: u.vout, status: { confirmed: true, block_height: u.height } }));
+    // And, as Esplora lists them, coins still in the mempool, unconfirmed, unless the mempool already spends them.
+    const pool = await Promise.all(JSON.parse(await cli('getrawmempool')).map(async (txid) => JSON.parse(await cli('getrawtransaction', txid, '1'))));
+    const spent = new Set(pool.flatMap((t) => t.vin.map((i) => `${i.txid}:${i.vout}`)));
+    const pending = pool.flatMap((t) => t.vout.filter((o) => o.scriptPubKey?.address === x[1]).map((o) => ({ txid: t.txid, vout: o.n, status: { confirmed: false } })));
+    return JSON.stringify([...confirmed, ...pending].filter((u) => !spent.has(`${u.txid}:${u.vout}`)));
   }
   if ((x = m(/^\/tx\/([0-9a-f]+)\/hex$/))) return cli('getrawtransaction', x[1]);
   if ((x = m(/^\/tx\/([0-9a-f]+)\/status$/))) {
-    const info = JSON.parse(await cli('getrawtransaction', x[1], '1'));
-    return JSON.stringify({ confirmed: (info.confirmations ?? 0) > 0 });
+    // As Blockstream's Esplora answers: a transaction it has never seen is `{"confirmed":false}`, like one in its mempool.
+    const info = await cli('getrawtransaction', x[1], '1').then(JSON.parse, () => null);
+    return JSON.stringify({ confirmed: (info?.confirmations ?? 0) > 0 });
   }
   if ((x = m(/^\/address\/([^/]+)\/txs$/))) {
     const tip = Number(await cli('getblockcount'));
@@ -1690,7 +1696,30 @@ async function heldAt(address) {
 const mineOne = async () => walletCli('generatetoaddress', '1', await walletCli('getnewaddress'));
 
 // Up to the coins at the one-time address, confirmed: the page offers a maker's firm offer next.
-async function tradeFunded(side, typed, beforeConfirm = async () => {}) {
+// Whether some run saw the mempool screen: checked at the end, so one race with the miner doesn't hide it for good.
+let seenOnce = false;
+async function tradeFunded(side, typed, beforeConfirm = async () => {}, extra = 0) {
+  const { page, to, file, t } = await tradeStarted(side, typed);
+  await pay(t.key.address, Number(t.give) + extra, side === 'buy' ? env.USDT : 'bitcoin');
+  // Seen in the mempool: the price screen already, its Swap off until the coins confirm. The suite's miner may confirm them
+  // before the page looks, so this is checked whenever it shows.
+  const seen = page.locator('#trade-seen', { hasText: 'waiting for 1 confirmation' });
+  await Promise.race([seen.waitFor({ timeout: 30000 }), page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))?.state !== 'deposit', `liq2any.trade.${env.NETWORK_NAME}`, { timeout: 30000 })]);
+  if (await seen.isVisible()) {
+    // The button, read at once with the message: off. The suite's miner may confirm the coins any moment after, which is fine.
+    if (!(await page.locator('#trade-accept', { hasText: 'waiting for 1 confirmation' }).isDisabled())) throw new Error('Swap could be pressed with the coins unconfirmed');
+    seenOnce = true;
+  }
+  await beforeConfirm();
+  await mineOne();
+  // Once the coins are in, the page asks the maker for its firm offer by itself: no press.
+  await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))?.state !== 'deposit', `liq2any.trade.${env.NETWORK_NAME}`, { timeout: 30000 });
+  step(`${side}: the one-time address got the coins`);
+  return { page, to, give: BigInt(t.give), file };
+}
+
+// Up to the one-time address shown, nothing paid to it yet.
+async function tradeStarted(side, typed) {
   const page = await newPage();
   // L-BTC from the swap form's menus: chosen on one side, the other becomes L-USDt.
   await page.locator(side === 'buy' ? '#pick-target' : '#pick-source').click();
@@ -1717,15 +1746,7 @@ async function tradeFunded(side, typed, beforeConfirm = async () => {}) {
   // A reload in the middle loses nothing: the trade comes back where it was, the WebAssembly loaded first.
   await page.reload();
   await page.locator('.pay-address').waitFor({ timeout: 30000 });
-  const t = await tradeOf(page);
-  const address = t.key.address;
-  await pay(address, Number(t.give), side === 'buy' ? env.USDT : 'bitcoin');
-  await beforeConfirm();
-  await mineOne();
-  // Once the coins are in, the page asks the maker for its firm offer by itself: no press.
-  await page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))?.state !== 'deposit', `liq2any.trade.${env.NETWORK_NAME}`, { timeout: 30000 });
-  step(`${side}: the one-time address got the coins`);
-  return { page, to, give: BigInt(t.give), file };
+  return { page, to, file, t: await tradeOf(page) };
 }
 
 async function tradeOffered(page, side) {
@@ -1735,18 +1756,19 @@ async function tradeOffered(page, side) {
 }
 
 async function trades() {
-  for (const [side, typed] of [['buy', '20'], ['sell', '0.0003']]) {
-    const { page, to, give } = await tradeFunded(side, typed);
+  // The sale overpays by 5,000 sats: said on the card, and back with the trade.
+  for (const [side, typed, extra] of [['buy', '20', 0], ['sell', '0.0003', 5_000]]) {
+    const { page, to, give, file } = await tradeFunded(side, typed, async () => {}, extra);
+    if (extra) await page.locator('#trade-extra', { hasText: 'comes back to your address with the trade' }).waitFor({ timeout: 30000 });
     await tradeOffered(page, side);
-    const button = page.locator('#trade-accept');
-    const label = await button.innerText();
-    await button.click();
+    // Read and pressed at once, in the page: the button is drawn again each second, with the price then.
+    const label = await page.locator('#trade-accept').evaluate((b) => { const text = b.innerText; b.click(); return text; });
     await page.locator('#trade-done').waitFor({ timeout: 30000 });
     await page.screenshot({ path: path.join(shots, `trade-${side}-done.png`) });
     const t = await tradeOf(page);
     // Exactly what was signed, at the taker's own address.
     const held = await heldAt(to);
-    const want = side === 'buy' ? { usdt: 0n, lbtc: BigInt(t.signed.get) } : { usdt: BigInt(t.signed.get), lbtc: 0n };
+    const want = side === 'buy' ? { usdt: 0n, lbtc: BigInt(t.signed.get) } : { usdt: BigInt(t.signed.get), lbtc: BigInt(extra) };
     if (held.usdt !== want.usdt || held.lbtc !== want.lbtc) throw new Error(`${side}: the taker holds ${held.usdt} L-USDt and ${held.lbtc} sats, not ${want.usdt} and ${want.lbtc}`);
     step(`${side}: done, and the taker's address holds exactly what it signed for`);
     // What was signed is what the button said when pressed: L-BTC to 8 places, L-USDt to cents, rounded down.
@@ -1759,8 +1781,25 @@ async function trades() {
     if (!href.includes(`/tx/${t.signed.txid}#blinded=${t.signed.get},`) && !href.includes(`,${t.signed.get},`)) throw new Error(`the explorer link doesn't unblind ${t.signed.get}: ${href}`);
     step(`${side}: the explorer link unblinds what the taker got`);
     console.log(`TRADE ${side} ${give} ${t.signed.get} ${t.signed.txid}`);
+    // Ended, it stays in History, as swaps do: what was given and got, and the explorer link unblinding it.
+    await page.locator('.tab[data-tab="history"]').click();
+    const row = page.locator('.trade-record', { hasText: 'done' });
+    await row.locator('.history-row').click();
+    const recorded = await row.locator('a').getAttribute('href');
+    if (!recorded.includes(`/tx/${t.signed.txid}#blinded=`)) throw new Error(`History's link: ${recorded}`);
+    if ((await page.evaluate((k) => localStorage.getItem(k), `liq2any.trade-history.${env.NETWORK_NAME}`)).includes(t.key.secret)) throw new Error('History kept the one-time key');
+    step(`${side}: in History, with its explorer link, and without the one-time key`);
     await checkNoErrors(page);
     await page.context().close();
+    // Its recovery file, restored once the trade is done: the used address is looked up, and never offered to be paid again.
+    const later = await newPage();
+    await later.locator('.tab[data-tab="rescue"]').click();
+    await later.locator('#rescue-file').setInputFiles(file);
+    // The suite's stand-in for Esplora reads an address's history by scanning every block the first time: slow on a long chain.
+    await later.locator('#trade-spent', { hasText: 'already used' }).waitFor({ timeout: 120000 });
+    if (await later.locator('.pay-address').count()) throw new Error('a used one-time address was shown to be paid again');
+    step(`${side}: restored after it went through, its used address isn't offered again`);
+    await later.context().close();
   }
 
   // The maker doesn't answer: after a minute the page offers the refund, and all of it comes back, less the refund's fee.
@@ -1803,6 +1842,31 @@ async function trades() {
     await page.context().close();
   }
 
+  // The wrong coins: selling L-BTC, the taker sends L-USDt and too little L-BTC. The page says what arrived and why it doesn't
+  // start the trade, won't drop it while coins are there, and returns all of them, whatever their asset.
+  {
+    const { page, to, t } = await tradeStarted('sell', '0.0002');
+    await pay(t.key.address, 5_00000000, env.USDT);
+    await pay(t.key.address, 10_000, 'bitcoin');
+    await mineOne();
+    const arrived = page.locator('#trade-arrived');
+    await arrived.filter({ hasText: 'less than' }).waitFor({ timeout: 30000 });
+    if (!(await arrived.innerText()).includes('L-USDt')) throw new Error(`what arrived: ${await arrived.innerText()}`);
+    if (await page.locator('#trade-drop').count()) throw new Error('the trade could be dropped with coins at its address');
+    await page.screenshot({ path: path.join(shots, 'trade-wrong-coins.png') });
+    step('the wrong coins: the page says what arrived and why it is not the trade, and offers no way to leave them behind');
+    await page.locator('#trade-return').click();
+    await page.locator('#trade-cancelled').waitFor({ timeout: 30000 });
+    const held = await heldAt(to);
+    if (held.usdt !== 5_00000000n || held.lbtc >= 10_000n || held.lbtc < 9_900n) throw new Error(`returned ${held.usdt} L-USDt and ${held.lbtc} sats`);
+    step(`and returns all of them: 5 L-USDt and ${held.lbtc} of 10,000 sats, a fee of ${10_000n - held.lbtc}`);
+    await checkNoErrors(page);
+    await page.context().close();
+  }
+
+  if (!seenOnce) throw new Error('no deposit was ever seen in the mempool before it confirmed');
+  step('a deposit in the mempool showed the price screen, its Swap off until it confirmed');
+
   // A taker who never presses Swap: one offer, 30 seconds counted down on the button, then only the refund.
   {
     const { page, to, give } = await tradeFunded('sell', '0.0002');
@@ -1821,7 +1885,7 @@ async function trades() {
     await page.context().close();
   }
 
-  // The maker stops answering once it has made its offer: the page signs, waits 15 seconds, and cancels.
+  // The maker stops answering once it has made its offer: the page signs, waits 30 seconds, and cancels.
   {
     const { page, to, give } = await tradeFunded('buy', '10');
     await tradeOffered(page, 'abandoned');
@@ -1830,15 +1894,20 @@ async function trades() {
     let t;
     try {
       await page.locator('#trade-accept').click();
+      // The wait for the maker counts down on the card.
+      const waiting = page.locator('#trade-waiting', { hasText: 's left' });
+      const first = await waiting.innerText({ timeout: 10000 });
+      await page.waitForFunction((t) => document.querySelector('#trade-waiting')?.textContent !== t, first, { timeout: 5000 });
+      step('while the maker has the signed trade, the card counts down its 30 seconds');
       // L-USDt alone can't pay the refund's fee: the page asks for a little L-BTC, and sends everything back once it's there.
-      await page.locator('#trade-fee').waitFor({ timeout: 40000 });
+      await page.locator('#trade-fee').waitFor({ timeout: 60000 });
       await page.screenshot({ path: path.join(shots, 'trade-refund-fee.png') });
       t = await tradeOf(page);
       // Exactly what it asks: the refund's own fee at 0.1 sat per discount vbyte, measured on the refund.
       if (!(Number(t.need) > 0 && Number(t.need) < 100)) throw new Error(`the page asks for ${t.need} sats`);
       await pay(t.key.address, Number(t.need), 'bitcoin');
       await mineOne();
-      await page.locator('#trade-cancelled', { hasText: 'skipped from now on' }).waitFor({ timeout: 40000 });
+      await page.locator('#trade-cancelled', { hasText: 'notes it beside this maker' }).waitFor({ timeout: 40000 });
       t = await tradeOf(page);
       await page.screenshot({ path: path.join(shots, 'trade-abandoned.png') });
     } finally {
@@ -1846,7 +1915,7 @@ async function trades() {
     }
     const held = await heldAt(to);
     if (held.usdt !== give || held.lbtc !== 0n) throw new Error(`after the cancel the taker holds ${held.usdt} L-USDt and ${held.lbtc} sats`);
-    step(`abandoned: after 15 seconds the page asked for ${t.need} sats for the refund's fee, then sent back all ${held.usdt} L-USDt`);
+    step(`abandoned: after 30 seconds the page asked for ${t.need} sats for the refund's fee, then sent back all ${held.usdt} L-USDt`);
     const refundHref = await page.locator('.explorer-trade').getAttribute('href');
     if (!refundHref.includes(`#blinded=${give},`)) throw new Error(`the refund's explorer link doesn't unblind the L-USDt: ${refundHref}`);
     // Woken, the maker gets the signed trade late: its signer refuses it, and the cancel holds the coins anyway.
@@ -1854,11 +1923,21 @@ async function trades() {
     await mineOne();
     if (await cli('getrawtransaction', t.signed.txid).then(() => true, () => false)) throw new Error('the abandoned trade went out after the cancel');
     console.log(`ABANDONED ${t.signed.txid}`);
-    // The maker that abandoned it is skipped: with no other, nobody offers.
     await page.getByRole('button', { name: 'New trade' }).click();
     await page.locator('#amount').fill('10');
-    await page.locator('#go:disabled', { hasText: 'No maker offers' }).waitFor({ timeout: 5000 });
-    step('a maker that abandoned a trade is skipped from then on, and its trade never went out');
+    // Not skipped: still offered, with what it did noted beside it in the book. The taker decides, with its favorites.
+    await page.locator('#go', { hasText: 'Start swap' }).waitFor({ timeout: 10000 });
+    await page.locator('#trade-makers .abandoned-note').hover();
+    await page.locator('.balloon', { hasText: "Didn't complete a trade of yours" }).waitFor({ timeout: 5000 });
+    await page.locator('#trade-only-favorites').check();
+    await page.locator('#go:disabled', { hasText: 'hidden by the switches' }).waitFor({ timeout: 5000 });
+    await page.locator('#trade-makers .empty', { hasText: 'hidden by the switches' }).waitFor({ timeout: 5000 });
+    await page.locator('#trade-only-favorites').uncheck();
+    await page.locator('#trade-makers .star').click();
+    await page.locator('#trade-only-favorites').check();
+    await page.locator('#go', { hasText: 'Start swap' }).waitFor({ timeout: 5000 });
+    step('a maker that left a trade incomplete is still offered, noted in the book; only favorites hides others, and a star shows it again');
+    step('the abandoned trade never went out');
     await checkNoErrors(page);
     await page.context().close();
   }

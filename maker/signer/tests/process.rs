@@ -1343,6 +1343,26 @@ fn the_signer_trades_only_within_its_own_checks() {
     assert!(matches!(sign_trade(&mut client, &id, &short, get, at), Reply::Refused(Refusal::TradeMismatch(_))));
     println!("    ok: refused a price one sat too good, a stale acceptance, an unknown offer, and a trade paying us less");
 
+    // Refused: a taker coin still in the mempool, which could be replaced after we had hedged.
+    let pending = node.rpc.call(&["sendtoaddress", &taker.address().to_string(), "150.00000000", "", "", "false", "false", "1", "UNSET", "false", &usdt_id]).unwrap();
+    let pending = chain.tx(&simplicityhl::elements::Txid::from_str(pending.trim()).unwrap()).unwrap();
+    let vout = pending.output.iter().position(|o| liq2any_chain::liquid::read_output(o, &taker.blinding).is_some_and(|s| s.asset == usdt())).unwrap();
+    let out = pending.output[vout].clone();
+    let secrets = liq2any_chain::liquid::read_output(&out, &taker.blinding).unwrap();
+    let unconfirmed = Side {
+        coins: vec![SecretCoin { coin: liq2any_chain::liquid::Coin { outpoint: OutPoint::new(pending.txid(), vout as u32), out, height: None }, secrets }],
+        pay_to: taker.address(),
+        change_to: taker.address(),
+    };
+    let (mut early, early_utxos) = build(&terms, &unconfirmed, &maker).unwrap();
+    sign(&mut early, &early_utxos, &[unconfirmed.coins[0].coin.outpoint], |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
+    match sign_trade(&mut client, &id, &serialize_hex(&early), get, at) {
+        Reply::Refused(Refusal::TradeMismatch(why)) => assert!(why.contains("isn't confirmed"), "{why}"),
+        other => panic!("an unconfirmed taker coin: {other:?}"),
+    }
+    node.mine(1);
+    println!("    ok: refused a trade spending a taker coin not yet confirmed");
+
     let Reply::SignedTrade(raw) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("the honest trade") };
     let Reply::SignedTrade(again) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("a retry") };
     assert_eq!(raw, again, "a retry gets the same bytes");

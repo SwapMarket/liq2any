@@ -9,7 +9,7 @@ import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
 import { Relays } from './relay.js';
 import { addressIn, canScan, scanQr } from './scan.js';
-import { initTrade, restoreTrade, resumeTrade, startTrade, tradeActive, tradeAmountText, tradeBook, tradeForm, tradeView } from './trade.js';
+import { initTrade, restoreTrade, resumeTrade, startTrade, tradeHistoryItems, tradeActive, tradeAmountText, tradeBook, tradeForm, tradeView } from './trade.js';
 import { CANCELLABLE, CLAIM_GAS_FOR_QUOTE, Engine, FINISHED, deriveSwap, payBy, phase, rulesJson } from './swap.js';
 import { forgetDirect, forgetInbound, loadDirect, loadInbound, loadOnward, loadSettings, loadSwaps, removeSwap, saveDirect, saveInbound, saveOnward, saveSettings, saveSwap, withSwap } from './store.js';
 import { captureConsole, clearLogs, log, logsCount, logsText } from './logs.js';
@@ -1602,12 +1602,45 @@ book.el = h('div', { class: 'book' }, book.title,
 // The makers' book for an L-BTC pair, beside the swap makers' book and shown instead of it: the makers offering trades, their price
 // now from Bitfinex's mid and their spread, and their limits.
 const tradeBookEl = h('div', { class: 'book', id: 'trade-makers', hidden: true });
+// A small balloon with `text` beside `el`: on hover, on keyboard focus, and on a tap, where there is no hover. Drawn over the
+// page, so a scrolling table doesn't clip it. The same words are the element's label for screen readers.
+function withBalloon(el, text) {
+  let shown = null;
+  let watch = null;
+  const hide = () => { shown?.remove(); shown = null; clearInterval(watch); };
+  const show = () => {
+    if (shown) return;
+    shown = h('div', { class: 'balloon', role: 'tooltip' }, text);
+    document.body.append(shown);
+    // The book is drawn again as the price moves, which takes the element away without a mouseleave: the balloon goes with it.
+    watch = setInterval(() => { if (!el.isConnected) hide(); }, 300);
+    const r = el.getBoundingClientRect();
+    const w = shown.offsetWidth;
+    shown.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2))}px`;
+    shown.style.top = `${r.top - shown.offsetHeight - 8}px`;
+  };
+  el.tabIndex = 0;
+  el.setAttribute('aria-label', text);
+  el.addEventListener('mouseenter', show);
+  el.addEventListener('mouseleave', hide);
+  el.addEventListener('focus', show);
+  el.addEventListener('blur', hide);
+  el.addEventListener('click', (e) => { e.stopPropagation(); if (shown) hide(); else show(); });
+  return el;
+}
+
+// Whether a maker is shown, and can be traded with: the taker's switches, as for swaps' makers.
+const shownMaker = (maker) => (!settings.onlyFavorites || favorites().has(maker)) && (!onlyVetted() || vettedMaker(NETWORK.name, maker));
+
 function updateTradeBook(side) {
-  const rows = tradeBook(side, ui.amount);
+  const all = tradeBook(side, ui.amount);
+  const fav = favorites();
+  // Favorites first, then the best price, as the swap book lists them.
+  const rows = all.filter((r) => shownMaker(r.maker)).sort((a, b) => Number(fav.has(b.maker)) - Number(fav.has(a.maker)));
   const [gives, gets] = side === 'buy' ? ['L-USDt', 'L-BTC'] : ['L-BTC', 'L-USDt'];
   const amount = (u) => tradeAmountText(side, u);
   const usdt = (u) => `${(u / 100_000_000n).toLocaleString('en-US')}.${((u % 100_000_000n) / 1_000_000n).toString().padStart(2, '0')}`;
-  const key = JSON.stringify(rows, (k, v) => (typeof v === 'bigint' ? v.toString() : v));
+  const key = JSON.stringify([rows, [...fav], settings.onlyFavorites, onlyVetted()], (k, v) => (typeof v === 'bigint' ? v.toString() : v));
   if (tradeBookEl.dataset.key === key) return;
   tradeBookEl.dataset.key = key;
   tradeBookEl.replaceChildren(
@@ -1618,12 +1651,23 @@ function updateTradeBook(side) {
         h('th', { title: `L-USDt per BTC now, for ${ui.amount ? 'this amount' : 'the maker\'s smallest trade'}: Bitfinex's ${side === 'buy' ? 'ask' : 'bid'} walked for the size, ${side === 'buy' ? 'plus' : 'less'} the maker's spread, fixed when you accept` }, 'Price'),
         h('th', { title: `The smallest and largest trade, in ${gives}` }, 'Size'))),
       h('tbody', {}, rows.map((r) => h('tr', { class: r.chosen ? 'on' : '' },
-        h('td', { class: 'mono', title: r.maker }, h('div', { class: 'maker-cell' }, h('span', {}, short(r.maker)),
+        h('td', { class: 'mono', title: r.maker }, h('div', { class: 'maker-cell' },
+          h('button', {
+            class: `star${fav.has(r.maker) ? ' on' : ''}`, type: 'button', 'aria-pressed': String(fav.has(r.maker)),
+            title: fav.has(r.maker) ? 'Remove from favorites' : 'Add to favorites', 'aria-label': `${fav.has(r.maker) ? 'Remove' : 'Add'} ${short(r.maker)} ${fav.has(r.maker) ? 'from' : 'to'} favorites`,
+            onclick: (e) => { e.stopPropagation(); toggleFavorite(r.maker); },
+          }, fav.has(r.maker) ? '★' : '☆'),
+          h('span', {}, short(r.maker)),
           vettedMaker(NETWORK.name, r.maker) && h('span', { class: 'vetted', title: 'Vetted by SwapMarket', 'aria-label': 'Vetted by SwapMarket' }, '✓'),
-          r.abandoned && h('span', { class: 'custodial', title: `Didn't complete a trade of yours on ${new Date(r.abandoned.at).toLocaleString()}, so it is skipped` }, ' skipped'))),
+          // Shown, not acted on: the taker decides, with its favorites (the user's decision, 2026-12-02).
+          r.abandoned && withBalloon(h('span', { class: 'abandoned-note', role: 'img' }, '⚠'), `Didn't complete a trade of yours, on ${new Date(r.abandoned.at).toLocaleString()}`))),
         h('td', { class: 'rate', title: `${r.spread / 100}% ${side === 'buy' ? 'above Bitfinex\'s ask' : 'below Bitfinex\'s bid'}, walked for the size` }, r.price === null ? '…' : usdt(r.price)),
         h('td', { class: 'size' }, `${amount(r.min)} – ${amount(r.max)}`))))))
-      : h('div', { class: 'empty' }, 'No maker offers L-BTC trades now.'));
+      : h('div', { class: 'empty' }, all.length ? 'The makers offering this are hidden by the switches below.' : 'No maker offers L-BTC trades now.'),
+    // The same switches as the swap book's, and the same settings.
+    h('div', { class: 'book-filters' },
+      anyVetted(NETWORK.name) && h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'trade-only-vetted', checked: onlyVetted(), onchange: (e) => setOnlyVetted(e.target.checked) }), 'Only vetted by SwapMarket'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'trade-only-favorites', checked: !!settings.onlyFavorites, onchange: (e) => setOnlyFavorites(e.target.checked) }), 'Only my favorites')));
 }
 
 function newBookRow(maker) {
@@ -1947,18 +1991,25 @@ function cameraIcon() {
 }
 
 // The Liquid address field, with a button that fills it from a QR code where the device has a camera.
-const scanTo = h('button', {
-  class: 'scan-btn', id: 'scan-to', type: 'button', title: 'Scan a QR code', 'aria-label': 'Scan the address from a QR code',
-  onclick: async (e) => {
-    e.preventDefault();
-    const text = await scanQr(h, 'Scan a Liquid address');
-    if (!text) return;
-    toInput.value = addressIn(text);
-    setLiquidTo(toInput.value);
-    updateForm();
-  },
-}, cameraIcon());
-const toField = () => h('span', { class: 'with-scan' }, toInput, canScan() && scanTo);
+// An address field with a button that fills it from a QR code, where the device has a camera: every address the page asks for.
+// The field's own input handler takes the scanned address, as if typed. Built once per field, so redraws keep it.
+const scanButtons = new Map();
+function withScan(input, title) {
+  if (!scanButtons.has(input)) {
+    scanButtons.set(input, h('button', {
+      class: 'scan-btn', id: `scan-${input.id}`, type: 'button', title: 'Scan a QR code', 'aria-label': `${title} from a QR code`,
+      onclick: async (e) => {
+        e.preventDefault();
+        const text = await scanQr(h, title);
+        if (!text) return;
+        input.value = addressIn(text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      },
+    }, cameraIcon()));
+  }
+  return h('span', { class: 'with-scan' }, input, canScan() && scanButtons.get(input));
+}
+const toField = () => withScan(toInput, 'Scan a Liquid address');
 
 function arrowDown() {
   const NS = 'http://www.w3.org/2000/svg';
@@ -2171,13 +2222,13 @@ function updateForm() {
   slot(form.toCoin, `${currentPair().to}|${picks()}`, () => (picks() ? tokenButton('to') : coinPill(to)));
   recipientInput.placeholder = ownDefault ? `${short(ownDefault)} (this wallet)` : onwards ? R.addressHint(t) : '';
   slot(form.address, `${needsAddress}|${onwards && t.id}|${!!ownDefault}|${inbound && src.id}|${!!ownRefund}|${needsRefund}|${walletless}`, () => (walletless ? [
-    h('label', { class: 'field' }, h('span', {}, 'Your Polygon address, where the USDT0 goes'), polygonToInput),
+    h('label', { class: 'field' }, h('span', {}, 'Your Polygon address, where the USDT0 goes'), withScan(polygonToInput, 'Scan a Polygon address')),
     polygonToNote,
   ] : needsAddress ? [
     h('label', { class: 'field' }, h('span', {}, 'Your Liquid address, confidential'), toField()),
-    needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), refundInput),
+    needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), withScan(refundInput, 'Scan a refund address')),
   ]
-    : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), recipientInput,
+    : onwards && h('label', { class: 'field' }, h('span', {}, ownDefault ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), withScan(recipientInput, 'Scan an address'),
       R.RECIPIENT_NOTE[t.format] && h('small', { class: 'note' }, R.RECIPIENT_NOTE[t.format]))));
   // The main button connects, so the form only needs this once there is a wallet to show.
   slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
@@ -2313,8 +2364,8 @@ function updateTradeForm() {
   slot(form.wallet, '', () => null);
   slot(form.agree, '', () => null);
   slot(form.unfilled, '', () => null);
-  slot(form.facts, `trade|${f.bookLine}`, () => f.bookLine && h('dl', { class: 'facts' },
-    h('div', {}, h('dt', {}, 'Price'), h('dd', { id: 'trade-book' }, f.bookLine))));
+  // No line about Bitfinex's book: without it live no maker offers, and the makers' table says so (the user's decision).
+  slot(form.facts, 'trade', () => null);
   form.limits = f.limits;
   form.held.hidden = true;
   form.links.hidden = !f.limits;
@@ -3858,7 +3909,8 @@ const expanded = new Set();
 
 function historyView() {
   const all = Object.values(loadSwaps()).sort((a, b) => b.created_at - a.created_at);
-  const legs = legRows(all);
+  // L-BTC trades too, once ended (trade.js).
+  const legs = [...legRows(all), ...tradeHistoryItems(expanded)];
   if (!all.length && !legs.length) return h('div', { class: 'card' }, h('h2', {}, 'History'), h('p', { class: 'sub' }, 'Swaps from this browser appear here.'));
   const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
   const items = all.map((s) => {
@@ -4149,7 +4201,7 @@ const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.
 
 // The trade view's share of the page (client/site/js/trade.js).
 initTrade({
-  W, NETWORK, h, now, log, render, negotiations, sendTo, waitFor, WRAP_KIND, tradeOffers, trading: () => !!ui.trade && form.el.isConnected,
+  W, NETWORK, h, now, log, render, negotiations, sendTo, waitFor, WRAP_KIND, tradeOffers, trading: () => !!ui.trade && form.el.isConnected, shownMaker,
   tradeRecovery: tradeRecoveryView,
   esplora: () => esplora, relays: () => relays,
   copyable,

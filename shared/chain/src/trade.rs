@@ -128,7 +128,39 @@ pub fn build_from(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) ->
 }
 
 /// [`build_from`], with each blinded output's secrets, in output order: what the taker's page shows its own outputs with.
+///
+/// `terms.fee` is the most the maker will pay. The fee paid is Liquid's floor for this very transaction once signed, 0.1 sat per
+/// discount vbyte (the user's decision, 2026-12-02): built once, measured with every input's signature in place, and built again
+/// from the same seed with that fee. The page and the maker do the same, so they agree on the bytes.
 pub fn build_secrets(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) -> Res<(Transaction, Vec<TxOut>, Vec<TxOutSecrets>)> {
+    let mut fee = terms.fee;
+    // Twice is enough: the fee changes no size, unless the maker's L-BTC change comes or goes with it.
+    for _ in 0..3 {
+        let built = build_at(&Terms { fee, ..terms.clone() }, taker, maker, seed)?;
+        let floor = signed_floor(&built.0);
+        if floor > terms.fee {
+            return Err(format!("the trade's fee would be {floor} sats, more than the maker's {}", terms.fee));
+        }
+        if floor == fee {
+            return Ok(built);
+        }
+        fee = floor;
+    }
+    Err("the trade's fee doesn't settle".into())
+}
+
+/// The fee at Liquid's floor for this transaction once every input is signed: each a key-path Schnorr signature of 65 bytes
+/// (with its sighash type), whatever it signs, so stand-ins of that size give the size exactly.
+pub fn signed_floor(tx: &Transaction) -> u64 {
+    let mut t = tx.clone();
+    for i in &mut t.input {
+        i.witness.script_witness = simplicityhl::elements::Witness::from_slice(&[vec![0u8; 65]]);
+    }
+    floor_fee(&t)
+}
+
+/// The trade at exactly `terms.fee`.
+fn build_at(terms: &Terms, taker: &Side, maker: &Side, seed: &[u8; 32]) -> Res<(Transaction, Vec<TxOut>, Vec<TxOutSecrets>)> {
     if terms.give_asset == terms.get_asset || terms.give == 0 || terms.get == 0 {
         return Err("a trade gives one asset for another, both more than zero".into());
     }
@@ -415,14 +447,17 @@ pub fn maker_check(
     {
         return Err("the trade doesn't spend exactly the maker's quoted coins, once each".into());
     }
-    let fee = tx.output.last().ok_or("no outputs")?;
-    if !fee.is_fee()
-        || fee.asset != Asset::Explicit(lbtc())
-        || fee.value != Value::Explicit(terms.fee)
-        || tx.output.iter().filter(|o| o.is_fee()).count() != 1
-    {
-        return Err("the fee isn't the agreed one".into());
+    // The fee: explicit, last, the only one, no more than the maker offered to pay, and no less than Liquid's floor for this
+    // transaction, so it relays. It is ours, so what we get back is less by it.
+    let out = tx.output.last().ok_or("no outputs")?;
+    let paid = match (out.asset, out.value) {
+        (Asset::Explicit(a), Value::Explicit(v)) if out.is_fee() && a == lbtc() => v,
+        _ => return Err("the fee isn't explicit L-BTC, last".into()),
+    };
+    if tx.output.iter().filter(|o| o.is_fee()).count() != 1 || paid > terms.fee || paid < signed_floor(tx) {
+        return Err(format!("the fee of {paid} sats isn't between Liquid's floor and the {} offered", terms.fee));
     }
+    let terms = &Terms { fee: paid, ..terms.clone() };
     let maker_change = maker_change(terms, maker)?;
     let mut want: Vec<(AssetId, u64)> = vec![(terms.give_asset, terms.give)];
     want.extend(maker_change);
@@ -548,18 +583,12 @@ mod tests {
         .unwrap()
         .0;
         assert!(maker_check(&less, &terms, &maker, &[m.blinding]).is_err());
-        // A higher fee, taken from the maker's change.
-        let fee = build(
-            &Terms {
-                fee: terms.fee + 1000,
-                ..terms.clone()
-            },
-            &taker,
-            &maker,
-        )
-        .unwrap()
-        .0;
-        assert!(maker_check(&fee, &terms, &maker, &[m.blinding]).is_err());
+        // A higher fee than offered, taken from the maker's change; or one below Liquid's floor, which wouldn't relay.
+        let at = |fee| build_at(&Terms { fee, ..terms.clone() }, &taker, &maker, &[1; 32]).unwrap().0;
+        assert!(maker_check(&at(terms.fee + 1), &terms, &maker, &[m.blinding]).is_err());
+        let floor = signed_floor(&tx);
+        assert!(maker_check(&at(floor - 1), &terms, &maker, &[m.blinding]).is_err());
+        assert!(maker_check(&at(floor), &terms, &maker, &[m.blinding]).is_ok(), "the floor itself");
         // Its payment sent to the taker's address instead.
         let stolen = build(
             &terms,
@@ -759,6 +788,23 @@ mod tests {
         assert!(named_coin(&parent, 0, TxOutSecrets { value: 1, ..maker.coins[0].secrets }).is_err());
         assert!(named_coin(&parent, 1, maker.coins[0].secrets).is_err());
     }
+    #[test]
+    fn a_trade_pays_exactly_liquids_floor_for_itself_once_signed() {
+        let (terms, taker, maker, t, _) = sides();
+        let (mut tx, utxos) = build(&terms, &taker, &maker).unwrap();
+        let fee = match tx.output.last().unwrap().value { Value::Explicit(v) => v, _ => panic!() };
+        // Signed for real by both sides: the fee is 0.1 sat per discount vbyte of the transaction that goes out, rounded up.
+        let genesis = BlockHash::from_str(&"00".repeat(32)).unwrap();
+        let m = wallet(2);
+        sign(&mut tx, &utxos, &[taker.coins[0].coin.outpoint, maker.coins[0].coin.outpoint], |s| {
+            if *s == t.address().script_pubkey() { Some(t.key) } else if *s == m.address().script_pubkey() { Some(m.key) } else { None }
+        }, genesis).unwrap();
+        assert_eq!(fee, (tx.discount_vsize() as u64).div_ceil(10));
+        assert!(fee < terms.fee, "below the most offered: {fee}");
+        // An offer too small for the floor: refused, not built underpaying.
+        assert!(build(&Terms { fee: fee - 1, ..terms.clone() }, &taker, &maker).unwrap_err().contains("more than the maker's"));
+    }
+
     #[test]
     fn a_refund_pays_liquids_floor_on_its_own_discount_vsize_and_says_what_it_needs() {
         let (_, _, _, t, _) = sides();

@@ -1,13 +1,14 @@
 // L-BTC against L-USDt in one Liquid transaction (docs/lbtc.md): the page's side. The taker sends to a one-time address the page
 // holds, asks a maker for a firm offer of its coins (a minute, no price), watches Bitfinex's book live, and accepts at the price
-// shown, irrevocably, by signing the whole trade. The maker signs last and broadcasts; if the trade isn't in the mempool within 15
+// shown, irrevocably, by signing the whole trade. The maker signs last and broadcasts; if the trade isn't in the mempool within 30
 // seconds, the page cancels, which also returns the coins. What the taker gets, and its change, go to its own address.
 //
 // app.js gives this module what it shares: the WebAssembly, the network, the Esplora clients, the relays and the messaging.
 
 const STORE = (network) => `liq2any.trade.${network}`;
 const ABANDONED = (network) => `liq2any.trade-abandoned.${network}`;
-const CANCEL_AFTER_MS = 15_000;
+// How long the maker has to complete a signed trade (the user's decision, 2026-12-02, in place of 15 seconds).
+const CANCEL_AFTER_MS = 30_000;
 const BITFINEX = 'wss://api-pub.bitfinex.com/ws/2';
 
 let ctx = null;
@@ -19,6 +20,8 @@ let watching = null;
 let asking = false;
 // The last press that failed, shown on the trade's card until the next one.
 let lastError = null;
+// A press being carried out: said on the card, and its buttons stay off until it is done.
+let working = null;
 // A Swap press being carried out: no new offer is asked for meanwhile, which would overwrite the trade it signs.
 let accepting = false;
 // How long the maker has to answer with its firm offer before the page offers the refund (the user's decision, 2026-12-02).
@@ -29,12 +32,80 @@ const CONFIRM_MS = 30_000;
 const MAX_ASKS = 1;
 // Until the 5 seconds are up, or the maker's hold ends, whichever is first: the maker takes no acceptance after that.
 const confirmLeft = (t) => Math.min(t.readyAt + CONFIRM_MS, (t.ready.valid_until - 1) * 1000) - Date.now();
+// A press just after the countdown shows 0 still counts: the countdown is drawn once a second, rounded up. Only while the maker's
+// own hold has 5 seconds left, so the maker still takes it.
+const GRACE_MS = 2_000;
+const pressable = (t) => confirmLeft(t) + GRACE_MS > 0 && t.ready.valid_until * 1000 - Date.now() > 5_000;
 
 const read = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
 const load = () => read(STORE(ctx.NETWORK.name), null);
-const save = (t) => { localStorage.setItem(STORE(ctx.NETWORK.name), JSON.stringify(t)); ctx.render(); };
+const HISTORY = (network) => `liq2any.trade-history.${network}`;
+const ENDED = ['done', 'cancelled', 'spent'];
+const save = (t) => {
+  localStorage.setItem(STORE(ctx.NETWORK.name), JSON.stringify(t));
+  if (ENDED.includes(t.state)) keepRecord(t);
+  ctx.render();
+};
+
+// ---- History: a record of each trade once it ends, without its key, kept in this browser like swaps ----
+
+const records = () => read(HISTORY(ctx.NETWORK.name), {});
+function keepRecord(t) {
+  const all = records();
+  all[t.id] = {
+    id: t.id, side: t.side, give: t.give, get: t.signed?.get ?? null, state: t.state, maker: t.maker ?? null, byMaker: !!t.byMaker,
+    created: t.created, ended: all[t.id]?.ended ?? Date.now(),
+    // The transaction that ended it, and what shows the taker's own amounts on the explorer; for a spent address, the address.
+    txid: t.state === 'done' ? t.signed?.txid : t.state === 'cancelled' ? t.cancel : null,
+    blinders: t.state === 'done' ? t.signed?.blinders ?? null : t.state === 'cancelled' ? t.cancelBlinders ?? null : null,
+    address: ctx.W.plain_address(t.key.address),
+  };
+  localStorage.setItem(HISTORY(ctx.NETWORK.name), JSON.stringify(all));
+}
+
+// History's rows for trades: { at, el } as the swaps' are, newest first by `at` (seconds). `expanded` keeps rows open across redraws.
+export function tradeHistoryItems(expanded) {
+  const { h } = ctx;
+  const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
+  const ended = { done: 'done', cancelled: 'refunded', spent: 'spent' };
+  return Object.values(records()).map((r) => {
+    const key = `trade:${r.id}`;
+    const price = r.get && (r.side === 'buy' ? (BigInt(r.give) * 100_000_000n) / BigInt(r.get) : (BigInt(r.get) * 100_000_000n) / BigInt(r.give));
+    const href = r.txid ? `${ctx.NETWORK.explorer}/tx/${r.txid}${r.blinders ? `#blinded=${r.blinders}` : ''}` : `${ctx.NETWORK.explorer}/address/${r.address}`;
+    const details = h('dl', { class: 'facts history-details', hidden: !expanded.has(key) },
+      fact('Created', new Date(r.created).toLocaleString()),
+      fact('Gave', fmt(r.side, r.give)),
+      r.state === 'done' && fact('Got', fmtGet(r.side, r.get)),
+      price && fact('Price', `${usd(price)} L-USDt per BTC`),
+      r.maker && fact('Maker', h('span', { class: 'mono', title: r.maker }, `${r.maker.slice(0, 8)}…${r.maker.slice(-6)}`)),
+      r.state === 'cancelled' && fact('Refund', r.byMaker ? "The maker didn't complete it in time; your coins came back" : 'Your coins came back'),
+      fact('Explorer', h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, r.blinders ? 'See on the explorer, with your amount unblinded' : 'See on the explorer')),
+      h('div', { class: 'history-actions' }, h('button', {
+        class: 'btn quiet', onclick: () => {
+          const all = records();
+          delete all[r.id];
+          localStorage.setItem(HISTORY(ctx.NETWORK.name), JSON.stringify(all));
+          expanded.delete(key);
+          ctx.render();
+        },
+      }, 'Forget')));
+    const summary = h('button', {
+      class: 'history-row', type: 'button', 'aria-expanded': String(!details.hidden),
+      onclick: () => {
+        details.hidden = !details.hidden;
+        if (details.hidden) expanded.delete(key);
+        else expanded.add(key);
+        summary.setAttribute('aria-expanded', String(!details.hidden));
+      },
+    },
+    h('span', { class: 'history-swap' }, h('span', { class: 'nowrap' }, fmt(r.side, r.give)), ' ', h('span', { class: 'nowrap' }, `→ ${gets(r.side)}`)),
+    h('span', { class: 'mono history-state' }, ended[r.state]),
+    h('span', { class: 'history-date' }, new Date(r.created).toLocaleDateString(undefined, { dateStyle: 'short' })));
+    return { at: Math.floor(r.created / 1000), el: h('div', { class: 'history-item trade-record' }, summary, details) };
+  });
+}
 const forget = () => { localStorage.removeItem(STORE(ctx.NETWORK.name)); ctx.render(); };
 const abandoned = () => read(ABANDONED(ctx.NETWORK.name), {});
 
@@ -88,7 +159,9 @@ function bestMaker(side, give) {
   for (const [maker, o] of ctx.tradeOffers) {
     const s = o.offer.sides.find((x) => x.side === side);
     if (!s || give < BigInt(s.min) || give > BigInt(s.max)) continue;
-    if (abandoned()[maker]) continue;
+    // The taker's own choice, as for swaps: its favorites and the vetted list, if it asked for them. No maker is skipped for a
+    // trade it left incomplete: that is shown in the book, and the taker decides (the user's decision, 2026-12-02).
+    if (!ctx.shownMaker(maker)) continue;
     if (!best || s.spread_bps < best.spread_bps) best = { maker, spread_bps: s.spread_bps };
   }
   return best;
@@ -121,8 +194,10 @@ async function coinsOf(t) {
 const sum = (coins, pred) => coins.filter(pred).reduce((a, c) => a + BigInt(c.amount), 0n);
 
 // Enough at the one-time address: what the taker gives.
+// Confirmed coins only: a payment still in the mempool could be replaced after the trade, which the maker would already have
+// hedged (the user's decision, 2026-12-02). The maker's signer refuses unconfirmed coins too.
 async function funded(t) {
-  const coins = await coinsOf(t);
+  const coins = (await coinsOf(t)).filter((c) => c.confirmations >= 1);
   const give = BigInt(t.give);
   const ok = t.side === 'buy' ? sum(coins, (c) => c.is_usdt) >= give : sum(coins, (c) => c.is_lbtc) >= give;
   return ok ? coins.filter((c) => c.is_usdt || c.is_lbtc) : null;
@@ -159,7 +234,7 @@ const SHOWN_MAX_MS = 2_000;
 async function accept(t, shown) {
   if (accepting) return;
   const now = load();
-  if (now?.state !== 'ready' || now.readyRumor !== t.readyRumor || confirmLeft(now) <= 0) throw new Error('Too late for that offer: a new one is being asked for. Nothing was sent.');
+  if (now?.state !== 'ready' || now.readyRumor !== t.readyRumor || !pressable(now)) throw new Error('Too late for that offer. Nothing was sent.');
   accepting = true;
   try {
     await acceptNow(t, shown);
@@ -201,17 +276,22 @@ async function acceptNow(t, shown) {
   });
 }
 
-// After signing: in the mempool or confirmed is done; not there 15 seconds after sending, cancelled.
+// Whether a transaction is in a mempool or a block: fetched whole. Esplora's status of a transaction it has never seen is
+// `{"confirmed": false}`, as for one in its mempool, so it can't tell the two apart; that once made a trade that never went out
+// look done.
+const onChain = (txid) => ctx.esplora()[0].txHex(txid).then(() => true, () => false);
+
+// After signing: in the mempool or confirmed is done; not there 30 seconds after sending, cancelled.
 async function follow(t) {
   const es = ctx.esplora()[0];
-  const seen = await es.status(t.signed.txid).then(() => true, () => false);
+  const seen = await onChain(t.signed.txid);
   if (seen) return save({ ...t, state: 'done' });
   if (Date.now() - t.signed.sent < CANCEL_AFTER_MS) return;
   try {
     await cancel(t, true);
   } catch (e) {
     // The trade may have just won the race: look once more before saying so.
-    if (await es.status(t.signed.txid).then(() => true, () => false)) return save({ ...t, state: 'done' });
+    if (await onChain(t.signed.txid)) return save({ ...t, state: 'done' });
     throw e;
   }
 }
@@ -224,10 +304,11 @@ async function cancel(t, abandonedByMaker) {
     all[t.maker] = { at: Date.now(), trade: t.signed?.txid };
     localStorage.setItem(ABANDONED(ctx.NETWORK.name), JSON.stringify(all));
   }
-  const coins = (await coinsOf(t)).filter((c) => c.is_usdt || c.is_lbtc);
+  // Every coin at the address, whatever its asset: a wrong one comes back too.
+  const coins = await coinsOf(t);
   if (!coins.length) {
     // Gone because the signed trade went through: done, not a failed refund.
-    if (t.signed && (await ctx.esplora()[0].status(t.signed.txid).then(() => true, () => false))) return save({ ...t, state: 'done' });
+    if (t.signed && (await onChain(t.signed.txid))) return save({ ...t, state: 'done' });
     // Spent by something this page has no record of: said so, with the address to look up, and the trade can be dropped.
     return save({ ...t, state: 'spent' });
   }
@@ -239,9 +320,97 @@ async function cancel(t, abandonedByMaker) {
   save({ ...t, state: 'cancelled', cancel: built.txid, cancelBlinders: built.blinders, byMaker: !!abandonedByMaker });
 }
 
+// Waiting for the taker's coins: enough of the asset it gives starts the trade. Anything else that arrived (too little, the other
+// asset, or one this trade doesn't use) is said, with what's wrong, and can be returned. Kept with the trade only when it changes.
+// Assets this page doesn't trade, by id: their registry entry once looked up, or null where there is none.
+const assetInfo = new Map();
+async function assetOf(id) {
+  if (!assetInfo.has(id)) {
+    const r = await ctx.esplora()[0].asset(id).catch(() => null);
+    assetInfo.set(id, r?.ticker || r?.name ? { ticker: r.ticker ?? null, name: r.name ?? null, precision: Number.isInteger(r.precision) ? r.precision : 0 } : null);
+  }
+  return assetInfo.get(id);
+}
+
+async function deposited(t) {
+  const coins = await coinsOf(t);
+  const give = BigInt(t.give);
+  const of = (pred) => coins.filter(pred).reduce((a, c) => a + BigInt(c.amount), 0n);
+  const right = (c) => (t.side === 'buy' ? c.is_usdt : c.is_lbtc);
+  const confirmed = of((c) => right(c) && c.confirmations >= 1);
+  // Enough, confirmed: the trade goes on. What is over the amount comes back with it, as change, and the card says so.
+  if (confirmed >= give) return save({ ...t, state: 'funded', arrived: null, seen: null, extra: confirmed > give ? (confirmed - give).toString() : null });
+  // Enough, but some still in the mempool: said, and waited for.
+  if (of(right) >= give) {
+    await nextBlockAt(t);
+    if (!t.seen) save({ ...t, seen: true, arrived: null });
+    else ctx.render();
+    return;
+  }
+  const arrived = coins.length ? await Promise.all(coins.map(async (c) => ({
+    asset: c.asset, amount: c.amount, usdt: c.is_usdt, lbtc: c.is_lbtc, info: c.is_usdt || c.is_lbtc ? null : await assetOf(c.asset),
+  }))) : null;
+  if (JSON.stringify(arrived) !== JSON.stringify(t.arrived ?? null)) save({ ...t, arrived });
+  else ctx.render();
+}
+
+// When the next Liquid block is due, in ms: 60 seconds after the latest one's timestamp (measured on testnet and mainnet,
+// 2026-12-02: 59 to 61 seconds apart). Read once per trade, when its coins are first seen, so the countdown runs once (the
+// user's decision); tried again every 10 seconds only while it can't be read.
+let nextBlock = { trade: null, at: null, read: 0 };
+async function nextBlockAt(t) {
+  if (nextBlock.trade !== t.id || (!nextBlock.at && Date.now() - nextBlock.read > 10_000)) {
+    const ts = await ctx.esplora()[0].tipTime().catch(() => null);
+    // The block's time is the federation's clock, near true time; this computer's may be off. Bitfinex's clock, which the book's
+    // connection keeps within milliseconds, gives the offset; without a live book, this computer's clock is used as it is.
+    const offset = (live()?.at ?? Date.now()) - Date.now();
+    nextBlock = { trade: t.id, at: Number.isFinite(ts) ? (ts + 60) * 1000 - offset : null, read: Date.now() };
+  }
+  return nextBlock.at;
+}
+
+// What arrived at the one-time address, and why it doesn't start the trade.
+function arrivedText(t) {
+  // Another asset by its registry ticker and name, in its own decimals; with no entry, by its id.
+  const inUnits = (amount, places) => {
+    const v = BigInt(amount);
+    const unit = 10n ** BigInt(places);
+    return places ? `${v / unit}.${(v % unit).toString().padStart(places, '0')}` : `${v}`;
+  };
+  const other = (c) => (c.info
+    ? `${inUnits(c.amount, c.info.precision)} ${c.info.ticker ?? ''}${c.info.name ? ` (${c.info.name})` : ''}`.replace('  ', ' ')
+    : `${c.amount} units of asset ${c.asset.slice(0, 8)}…`);
+  const name = (c) => (c.usdt ? `${usd(c.amount)} L-USDt` : c.lbtc ? `${btc(c.amount)} L-BTC` : other(c));
+  const right = t.arrived.filter((c) => (t.side === 'buy' ? c.usdt : c.lbtc));
+  const why = !right.length ? `this trade takes ${gives(t.side)}`
+    : `that is less than ${fmt(t.side, t.give)}`;
+  return `Arrived at the one-time address: ${t.arrived.map(name).join(', ')}. It doesn't start the trade: ${why}. Send the rest, or take what arrived back.`;
+}
+
+// A trade back from its recovery file: its coins still at the one-time address, it goes on; gone, the address was used and the
+// trade is over, so it isn't offered to be paid again; never paid, it waits for the coins as at the start.
+let lookingUp = false;
+async function restored(t) {
+  // One look at a time: the watch ticks each second, and an address's history can take longer.
+  if (lookingUp) return;
+  lookingUp = true;
+  try {
+    await lookUp(t);
+  } finally {
+    lookingUp = false;
+  }
+}
+async function lookUp(t) {
+  if (await funded(t)) return save({ ...t, state: 'funded' });
+  // Some coins, but short: nothing more is asked of a used address, only a refund.
+  if ((await coinsOf(t)).some((c) => c.is_usdt || c.is_lbtc)) return save({ ...t, state: 'no-offer', asks: MAX_ASKS, why: "Less than this trade's amount is at its one-time address." });
+  const history = await ctx.esplora()[0].history(ctx.W.plain_address(t.key.address));
+  save({ ...t, state: history.length ? 'spent' : 'deposit' });
+}
+
 // Waiting for the refund's fee: sent back once it arrives. A maker completing the trade meanwhile, which it still can, makes it done.
 async function refundWhenPaid(t) {
-  if (t.signed && (await ctx.esplora()[0].status(t.signed.txid).then(() => true, () => false))) return save({ ...t, state: 'done' });
+  if (t.signed && (await onChain(t.signed.txid))) return save({ ...t, state: 'done' });
   const coins = await coinsOf(t);
   if (sum(coins, (c) => c.is_lbtc) >= BigInt(t.need)) await cancel(t, t.byMaker);
 }
@@ -258,9 +427,9 @@ function keepWatching() {
       return;
     }
     try {
-      if (t.state === 'deposit' && (await funded(t))) save({ ...t, state: 'funded' });
+      if (t.state === 'deposit') await deposited(t);
       // Coins in: the maker's firm offer is asked for at once. Not confirmed in time, only a refund is left (MAX_ASKS).
-      else if ((t.state === 'funded' || (t.state === 'ready' && confirmLeft(t) <= 0)) && !asking && !accepting) {
+      else if ((t.state === 'funded' || (t.state === 'ready' && !pressable(t))) && !asking && !accepting) {
         if ((t.asks ?? 0) >= MAX_ASKS) {
           save({ ...t, state: 'no-offer', why: "The maker's firm offer wasn't confirmed in time." });
         } else {
@@ -274,7 +443,12 @@ function keepWatching() {
             .finally(() => { asking = false; });
         }
       }
-      else if (t.state === 'signed') await follow(t);
+      else if (t.state === 'signed') {
+        await follow(t);
+        // Still waiting: drawn again, so its countdown moves.
+        if (load()?.state === 'signed') ctx.render();
+      }
+      else if (t.state === 'restoring') await restored(t);
       else if (t.state === 'refund-fee') await refundWhenPaid(t);
       else ctx.render();
     } catch (e) {
@@ -303,9 +477,12 @@ export const tradeActive = () => !!load();
 // are: at the one-time address, it goes on with the trade or sends them back; already gone, there is nothing left to do.
 export function restoreTrade(raw) {
   const t = load();
-  if (t?.id === raw.id) return;
-  if (t) throw new Error('Another L-BTC trade is under way in this browser. Finish or drop it first, then restore this one.');
-  save({ id: raw.id, side: raw.side, give: raw.give, to: raw.to, key: raw.key, created: raw.created, state: 'deposit', recoverySaved: true, restored: true });
+  // The same trade, still under way here: nothing to restore. Ended here, it is looked up again, since what ended it may be wrong.
+  if (t?.id === raw.id && !ENDED.includes(t.state)) return;
+  if (t?.id === raw.id) localStorage.removeItem(STORE(ctx.NETWORK.name));
+  if (t && t.id !== raw.id) throw new Error('Another L-BTC trade is under way in this browser. Finish or drop it first, then restore this one.');
+  // Checked on the chain before anything is shown: an address already used is never shown to be paid again.
+  save({ id: raw.id, side: raw.side, give: raw.give, to: raw.to, key: raw.key, created: raw.created, state: 'restoring', recoverySaved: true, restored: true });
 }
 
 // The swap form's figures for an L-BTC pair: `side` is the taker's, `typed` what it typed to give. What it would get now, the line
@@ -313,16 +490,15 @@ export function restoreTrade(raw) {
 export function tradeForm(side, typed) {
   connect();
   keepWatching();
-  const b = live();
-  // Said only while there is no live book, as the reason there is no price.
-  const bookLine = b ? null : 'Connecting to Bitfinex\'s book… No trade without a live price.';
-  const sides = [...ctx.tradeOffers].filter(([maker]) => !abandoned()[maker]).map(([, o]) => o.offer.sides.find((x) => x.side === side)).filter(Boolean);
+  const sides = [...ctx.tradeOffers].filter(([maker]) => ctx.shownMaker(maker)).map(([, o]) => o.offer.sides.find((x) => x.side === side)).filter(Boolean);
   const limits = sides.length ? { min: sides.reduce((a, x) => (BigInt(x.min) < a ? BigInt(x.min) : a), BigInt(sides[0].min)), max: sides.reduce((a, x) => (BigInt(x.max) > a ? BigInt(x.max) : a), 0n) } : null;
   const give = units(typed ?? '');
   const best = give && bestMaker(side, give);
   const p = best && priceFor(side, give, best.spread_bps);
-  const problem = !give ? 'Enter an amount' : !sides.length ? 'No maker offers L-BTC trades now' : !best ? 'No maker fits this amount' : !p ? 'Waiting for a live price' : null;
-  return { give, get: p ? p.get : null, getText: p ? (side === 'buy' ? btc(p.get) : usd(p.get)) : '', spread: best?.spread_bps ?? null, bookLine, limits, problem };
+  // Offers there, but every one hidden by the book's switches: said so.
+  const hidden = !sides.length && [...ctx.tradeOffers].some(([, o]) => o.offer.sides.some((x) => x.side === side));
+  const problem = !give ? 'Enter an amount' : hidden ? 'The makers offering trades are hidden by the switches below' : !sides.length ? 'No maker offers L-BTC trades now' : !best ? 'No maker fits this amount' : !p ? 'Waiting for a live price' : null;
+  return { give, get: p ? p.get : null, getText: p ? (side === 'buy' ? btc(p.get) : usd(p.get)) : '', spread: best?.spread_bps ?? null, limits, problem };
 }
 
 // The makers' book for an L-BTC pair: every maker offering this side, its price now (Bitfinex's mid plus or minus its spread, in
@@ -363,22 +539,34 @@ export function tradeView() {
   keepWatching();
   const { h } = ctx;
   const t = load();
-  const b = live();
-  const card = (...children) => h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, t.side === 'buy' ? 'L-USDt → L-BTC' : 'L-BTC → L-USDt'), ...children);
-  const book = !b && h('p', { class: 'note', id: 'trade-book' }, 'Connecting to Bitfinex\'s book… No trade without a live price.');
+  const card = (...children) => {
+    const el = h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, t.side === 'buy' ? 'L-USDt → L-BTC' : 'L-BTC → L-USDt'), ...children,
+      working === t.id && h('p', { class: 'status spin', id: 'trade-working' }, 'Working on it…'));
+    if (working === t.id) for (const b of el.querySelectorAll('button')) b.disabled = true;
+    return el;
+  };
+  const book = null;
   // What went wrong last, kept until the next press: the card is drawn again each second, which would wipe it.
-  const status = h('p', { class: 'warn', id: 'trade-status', hidden: !(lastError?.id === t.id) }, lastError?.id === t.id ? lastError.text : '');
+  // Only on the card it happened on: once the trade moves on, it no longer applies.
+  const shownError = lastError?.id === t.id && lastError.state === t.state ? lastError.text : '';
+  const status = h('p', { class: 'warn', id: 'trade-status', hidden: !shownError }, shownError);
   const run = (f) => async (e) => {
+    if (working) return;
     e.currentTarget.disabled = true;
     lastError = null;
+    working = t.id;
+    ctx.render();
     try {
       await f();
     } catch (err) {
-      lastError = { id: t.id, text: err.message };
+      lastError = { id: t.id, state: t.state, text: err.message };
       ctx.log?.('warn', `trade ${t.id}: ${err.message}`);
+    } finally {
+      working = null;
       ctx.render();
     }
   };
+  const extraNote = t.extra && h('p', { class: 'note', id: 'trade-extra' }, `${fmt(t.side, t.extra)} more than the trade's amount arrived: it comes back to your address with the trade.`);
   const giveBack = t.state === 'ready' && h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address');
 
   const head = h('p', { class: 'note' }, `${t.side === 'buy' ? 'Buying L-BTC' : 'Selling L-BTC'}: ${fmt(t.side, t.give)} → your address ${t.to.slice(0, 10)}…${t.to.slice(-6)}`);
@@ -389,24 +577,44 @@ export function tradeView() {
     return card(head, ctx.tradeRecovery(t, () => save({ ...load(), recoverySaved: true })),
       h('button', { class: 'btn quiet', onclick: () => forget() }, 'Cancel. Nothing was sent'), status);
   }
+  // Coins seen in the mempool: the next step already, priced live from the best maker's spread, its Swap off until they confirm.
+  if (t.state === 'deposit' && t.seen && !t.arrived) {
+    const best = bestMaker(t.side, BigInt(t.give));
+    const p = best && priceFor(t.side, BigInt(t.give), best.spread_bps);
+    return card(head, book,
+      h('p', { class: 'big', id: 'trade-price' }, p ? `You get ≈ ${fmtGet(t.side, p.get)}` : 'Waiting for a live price…'),
+      h('button', { class: 'btn', id: 'trade-accept', disabled: true }, 'Swap: waiting for 1 confirmation'),
+      h('p', { class: 'status spin', id: 'trade-seen' }, nextBlock.trade !== t.id || !nextBlock.at
+        ? 'Your coins are in the mempool: waiting for 1 confirmation.'
+        : nextBlock.at > Date.now()
+          ? `Your coins are in the mempool: waiting for 1 confirmation, in about ${Math.ceil((nextBlock.at - Date.now()) / 1000)} s, with the next block.`
+          : 'Your coins are in the mempool: waiting for 1 confirmation. The next block is due now.'), status);
+  }
   if (t.state === 'deposit') {
     const amount = (t.side === 'buy' ? show(t.give, 8) : btc(t.give)).replaceAll(',', '');
     return card(head, h('p', { class: 'note' }, `Send exactly this amount of ${gives(t.side)}, once, from any Liquid wallet:`),
       ctx.copyable('pay-amount', `${amount} ${gives(t.side)}`, amount, 'Amount'), payTo(),
-      h('p', { class: 'status spin' }, 'Waiting for your coins…'),
-      t.restored && h('p', { class: 'note' }, 'Restored from its recovery file. If this trade already went through, or its coins already came back, nothing is left at this address: drop it below.'),
-      h('button', { class: 'btn quiet', onclick: () => forget() }, t.restored ? 'Drop it' : 'Cancel (only if you sent nothing)'), status);
+      t.arrived ? h('p', { class: 'warn', id: 'trade-arrived' }, arrivedText(t))
+        : h('p', { class: 'status spin' }, 'Waiting for your coins…'),
+      t.arrived && h('button', { class: 'btn', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address'),
+      // Never drops a trade whose address holds coins: they would be left behind.
+      !t.arrived && h('button', {
+        class: 'btn quiet', id: 'trade-drop', onclick: run(async () => {
+          if ((await coinsOf(t)).length) throw new Error('Coins are at the one-time address: return them to your address instead.');
+          forget();
+        }),
+      }, 'Cancel (only if you sent nothing)'), status);
   }
   if (t.state === 'refund-fee') {
     return card(head,
-      t.byMaker && h('p', { class: 'warn' }, "The maker didn't complete the trade in time, so the page is sending your coins back. This maker is skipped from now on."),
-      h('p', { class: 'note', id: 'trade-fee' }, `Liquid's fees are paid in L-BTC, which the one-time address doesn't hold. Send at least this much L-BTC to it, from any Liquid wallet, for the refund's network fee: your ${gives(t.side)} then comes back to your address, with any L-BTC the fee doesn't use.`),
+      t.byMaker && h('p', { class: 'warn' }, "The maker didn't complete the trade in time, so the page is sending your coins back. The makers' book notes it beside this maker."),
+      h('p', { class: 'note', id: 'trade-fee' }, `Liquid's fees are paid in L-BTC, which the one-time address doesn't hold. Send at least this much L-BTC to it, from any Liquid wallet, for the refund's network fee: everything at the one-time address then comes back to your address, with any L-BTC the fee doesn't use.`),
       ctx.copyable('pay-amount', `${btc(t.need).replace(/0+$/, '')} L-BTC (${t.need} sats)`, btc(t.need).replace(/0+$/, ''), 'Amount'),
       payTo(),
       h('p', { class: 'status spin' }, 'Waiting for the L-BTC…'), status);
   }
   if (t.state === 'funded') {
-    return card(head, book, h('p', { class: 'good' }, 'Your coins arrived.'),
+    return card(head, book, h('p', { class: 'good' }, 'Your coins arrived and confirmed.'), extraNote,
       h('p', { class: 'status spin', id: 'trade-asking' }, "Asking the maker for its firm offer…"), status);
   }
   if (t.state === 'no-offer') {
@@ -420,32 +628,39 @@ export function tradeView() {
     const p = priceFor(t.side, BigInt(t.give), t.spread);
     const drawn = Date.now();
     return card(head, book,
-      h('p', { class: 'big', id: 'trade-price' }, p ? `You get ${fmtGet(t.side, p.get)}` : 'No live price: swapping is off until the book is back.'),
-      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !left, onclick: run(() => accept(t, { price: p, drawn })) }, p ? `Swap: ${fmt(t.side, t.give)} for ${fmtGet(t.side, p.get)} (${left})` : 'No live price'),
-      h('p', { class: 'note' }, "The price follows Bitfinex's book until you press, and is then fixed: the swap can't be taken back. The maker completes it within 15 seconds, or the page cancels it."),
+      h('p', { class: 'big', id: 'trade-price' }, p ? `You get ${fmtGet(t.side, p.get)}` : 'No live price: swapping is off until the book is back.'), extraNote,
+      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: run(() => accept(t, { price: p, drawn })) }, p ? `Swap: ${fmt(t.side, t.give)} for ${fmtGet(t.side, p.get)} (${left})` : 'No live price'),
+      h('p', { class: 'note' }, "The price follows Bitfinex's book until you press, and is then fixed: the swap can't be taken back. The maker completes it within 30 seconds, or the page cancels it."),
       giveBack, status);
+  }
+  if (t.state === 'restoring') {
+    return card(head, h('p', { class: 'status spin', id: 'trade-restoring' }, 'Restored from its recovery file. Looking up its one-time address on the chain…'));
   }
   if (t.state === 'spent') {
     const plain = ctx.W.plain_address(t.key.address);
-    return card(head, h('p', { class: 'warn', id: 'trade-spent' }, "Nothing is at the one-time address any more: its coins were spent, and this page has no record of how. If you pressed Swap, the trade most likely went through: look for it at your address. The explorer shows where the coins went."),
+    return card(head, h('p', { class: 'warn', id: 'trade-spent' }, t.restored
+      ? "This trade's one-time address was already used, and nothing is at it now: the trade went through, or its coins came back to you. It isn't used again. The explorer shows where the coins went."
+      : "Nothing is at the one-time address any more: its coins were spent, and this page has no record of how. If you pressed Swap, the trade most likely went through: look for it at your address. The explorer shows where the coins went."),
       h('p', { class: 'note' }, h('a', { href: `${ctx.NETWORK.explorer}/address/${plain}`, target: '_blank', rel: 'noopener noreferrer' }, 'The one-time address on the explorer')),
       h('button', { class: 'btn', id: 'trade-drop', onclick: () => forget() }, 'Drop it'));
   }
   if (t.state === 'signed') {
-    const waited = Math.floor((Date.now() - t.signed.sent) / 1000);
-    return card(head, h('p', { class: 'status spin' }, `Signed at ${fmtGet(t.side, t.signed.get)}. Waiting for the maker to complete it… ${waited}s of 15.`), status);
+    const left = Math.max(0, Math.ceil((t.signed.sent + CANCEL_AFTER_MS - Date.now()) / 1000));
+    return card(head, h('p', { class: 'status spin', id: 'trade-waiting' }, left
+      ? `Signed at ${fmtGet(t.side, t.signed.get)}. Waiting for the maker to complete it: ${left} s left.`
+      : `Signed at ${fmtGet(t.side, t.signed.get)}. The maker didn't complete it in time: sending your coins back…`), status);
   }
   // A transaction on the explorer, with what this page paid to the taker's address shown in the clear.
   const onExplorer = (txid, blinders) => h('p', { class: 'note' }, h('a', {
     class: 'explorer-trade', href: `${ctx.NETWORK.explorer}/tx/${txid}${blinders ? `#blinded=${blinders}` : ''}`, target: '_blank', rel: 'noopener noreferrer',
-  }, blinders ? 'On the explorer, with your amounts unblinded' : 'On the explorer'));
+  }, blinders ? 'See on the explorer, with your amount unblinded' : 'See on the explorer'));
   if (t.state === 'done') {
     return card(head, h('p', { class: 'good', id: 'trade-done' }, `Done: ${fmtGet(t.side, t.signed.get)} paid to your address.`),
       onExplorer(t.signed.txid, t.signed.blinders),
       h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));
   }
   return card(head, h('p', { class: t.byMaker ? 'warn' : 'note', id: 'trade-cancelled' },
-    t.byMaker ? `The maker didn't complete it in time, so the page cancelled it: your coins went back to your address. This maker is skipped from now on.`
+    t.byMaker ? `The maker didn't complete it in time, so the page cancelled it: your coins went back to your address. The makers' book notes it beside this maker.`
       : 'Your coins went back to your address.'),
   onExplorer(t.cancel, t.cancelBlinders),
   h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));

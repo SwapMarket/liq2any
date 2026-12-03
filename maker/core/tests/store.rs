@@ -203,6 +203,8 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert!(!ledger.is_trade_held(&b, 1_110).unwrap(), "and no longer held");
     assert_eq!(ledger.traded_since(1_000).unwrap(), 1_000_00000000);
     assert_eq!(ledger.traded_since(1_101).unwrap(), 0);
+    assert_eq!(ledger.trades_since(1_000).unwrap(), vec![b"raw".to_vec()], "the trades we signed, for their change");
+    assert!(ledger.trades_since(1_101).unwrap().is_empty());
 
     // An offer its taker replaced: its coins free at once, the offer gone; a signed trade can't be released.
     let d = "dd:3".to_string();

@@ -310,7 +310,8 @@ pub enum Reply {
     },
     /// Nothing needed doing.
     Nothing,
-    TradeTerms { buy_spread_bps: u32, sell_spread_bps: u32, max_per_trade: u64, live: bool },
+    /// `buy_max` and `sell_max`: the most a taker may give on each side, in its own base units, that our free coins can pay now.
+    TradeTerms { buy_spread_bps: u32, sell_spread_bps: u32, max_per_trade: u64, live: bool, buy_max: u64, sell_max: u64 },
     /// A firm offer: its id, our coins with their secrets, our address, the fee we pay, and until when (seconds).
     TradeReady { id: String, coins: Vec<TradeCoin>, pay_to: String, change_to: String, fee: u64, valid_until: u64 },
     /// The trade, signed by both, as hex: for the daemon to broadcast.
@@ -704,9 +705,45 @@ impl Signer {
         self.trade.as_ref().ok_or(Stop::Refused(Refusal::TradeUnknown))
     }
 
+    /// Coins a firm offer may use: confirmed, or the change of a trade we signed ourselves, which counts at once (the user's
+    /// decision, 2026-12-02). Never an unconfirmed coin from anyone else: it could be replaced.
+    fn trade_usable(&self) -> Result<impl Fn(&SecretCoin) -> bool, String> {
+        let since = now_secs().saturating_sub(86_400);
+        let ours: std::collections::HashSet<simplicityhl::elements::Txid> = self
+            .ledger
+            .trades_since(since)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter_map(|raw| deserialize::<LiquidTx>(raw).ok().map(|t| t.txid()))
+            .collect();
+        Ok(move |c: &SecretCoin| c.coin.height.is_some() || ours.contains(&c.coin.outpoint.txid))
+    }
+
     fn trade_terms(&self) -> Outcome {
         let (t, live) = self.trading()?;
-        Ok(Reply::TradeTerms { buy_spread_bps: t.buy_spread_bps, sell_spread_bps: t.sell_spread_bps, max_per_trade: t.max_per_trade, live: live.live().is_some() })
+        let top = live.live();
+        // What our free coins can pay, as a firm offer would pick them: confirmed, not held for another offer.
+        let now = now_secs();
+        let (mut usdt_free, mut lbtc_free) = (0u64, 0u64);
+        let usable = self.trade_usable()?;
+        for c in self.payable_coins()? {
+            if usable(&c) && !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
+                if c.secrets.asset == usdt() {
+                    usdt_free = usdt_free.saturating_add(c.secrets.value);
+                } else if c.secrets.asset == liquid::lbtc() {
+                    lbtc_free = lbtc_free.saturating_add(c.secrets.value);
+                }
+            }
+        }
+        let fee = trade::trade_fee(8, 6);
+        let (buy_max, sell_max) = match top.as_ref() {
+            Some(top) => (
+                top.asks.first().map_or(0, |a| liq2any_rfq::rules::trade_capacity(TradeSide::Buy, usdt_free, lbtc_free, a.0, t.buy_spread_bps, fee)),
+                top.bids.first().map_or(0, |b| liq2any_rfq::rules::trade_capacity(TradeSide::Sell, usdt_free, lbtc_free, b.0, t.sell_spread_bps, fee)),
+            ),
+            None => (0, 0),
+        };
+        Ok(Reply::TradeTerms { buy_spread_bps: t.buy_spread_bps, sell_spread_bps: t.sell_spread_bps, max_per_trade: t.max_per_trade, live: top.is_some(), buy_max, sell_max })
     }
 
     /// A trade's size in L-USDt base units, for the limits: what the taker gives when it buys, what it gets when it sells.
@@ -744,8 +781,9 @@ impl Signer {
         };
         let fee = trade::trade_fee(8, 6);
         let mut free = vec![];
+        let usable = self.trade_usable()?;
         for c in self.payable_coins()? {
-            if !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? && c.coin.height.is_some() {
+            if usable(&c) && !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
                 free.push(c);
             }
         }
@@ -857,7 +895,13 @@ impl Signer {
             let prev = &input.previous_output;
             match mine.iter().find(|c| c.coin.outpoint == *prev) {
                 Some(c) => utxos.push(c.coin.out.clone()),
-                None => utxos.push(self.chain.tx(&prev.txid)?.output.get(prev.vout as usize).cloned().ok_or("a taker's coin isn't there")?),
+                None => {
+                    // Confirmed only: a payment still in the mempool could be replaced once we had hedged, undoing the trade.
+                    if !self.chain.is_confirmed(&prev.txid).unwrap_or(false) {
+                        return Err(Stop::Refused(Refusal::TradeMismatch("a taker's coin isn't confirmed yet".into())));
+                    }
+                    utxos.push(self.chain.tx(&prev.txid)?.output.get(prev.vout as usize).cloned().ok_or("a taker's coin isn't there")?)
+                }
             }
         }
         let wallets = self.wallets()?;

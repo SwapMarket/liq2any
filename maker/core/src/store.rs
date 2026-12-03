@@ -568,6 +568,13 @@ impl SignerLedger {
         Ok(())
     }
 
+    /// The transactions of the trades we signed since `since_secs`: their change is ours to spend before it confirms.
+    pub fn trades_since(&self, since_secs: u64) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare("SELECT raw_tx FROM trades WHERE at_secs >= ?1")?;
+        let rows = stmt.query_map(params![since_secs as i64], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// L-USDt base units traded since `since_secs`.
     pub fn traded_since(&self, since_secs: u64) -> Result<u64> {
         let total: i64 = self.conn.query_row("SELECT COALESCE(SUM(usdt), 0) FROM trades WHERE at_secs >= ?1", params![since_secs as i64], |r| r.get(0))?;

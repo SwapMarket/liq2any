@@ -74,10 +74,10 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
    when it sells. The moment must be no older than 10 seconds, and the trade must cover that hedge within the maker's tolerance,
    in basis points, a setting in its own config. If those hold, it has no choice left: it signs
    last, broadcasts, and hedges as soon as its node accepts the broadcast, without waiting for a confirmation (section 4).
-6. **The cancel:** if the transaction isn't in the mempool within 15 seconds of the acceptance, the page spends the taker's input
+6. **The cancel:** if the transaction isn't in the mempool within 30 seconds of the acceptance, the page spends the taker's input
    back to the taker. Whichever a node sees first wins there; neither signals RBF, so neither can replace the other.
 
-The maker's option is at most those 15 seconds and the propagation of the cancel. A maker could still decline to complete when
+The maker's option is at most those 30 seconds and the propagation of the cancel: it could sign at once and hold the broadcast back until the price moved its way. A maker could still decline to complete when
 the price moved against it in that time. The page keeps a record of every quote a maker didn't complete, per maker, shows it in the
 book, and the vetted list can use it. A bond forfeited on abandonment is possible later, with a Simplicity contract; the record is
 cheaper and probably enough.
@@ -87,7 +87,7 @@ cheaper and probably enough.
 | Case | Result |
 |---|---|
 | The maker never answers the quote request | Nothing was signed; the page asks another maker |
-| The maker never signs | The cancel after 15 seconds; the taker pays one Liquid fee |
+| The maker never signs | The cancel after 30 seconds; the taker pays one Liquid fee |
 | The maker broadcasts as the cancel goes out | One confirms, the other is invalid; either way nothing is lost but a fee |
 | The maker signs a different transaction | Impossible: the taker's signature covers every input and output |
 | The maker's inputs were already spent | The transaction is invalid; the cancel isn't even needed, but is harmless |
@@ -193,9 +193,13 @@ standing offers.
    option lasts that much longer, though the taker can't lose its coins to it. One extra Liquid
    transaction (about a minute, a few sats); the recovery file keeps the key, as for swaps. Signing in the taker's own wallet,
    which few Liquid wallets can, is left for later.
-3. **The swap's Liquid fee:** paid by the maker, inside its spread. A cancel's fee is the taker's, from the page's key.
-4. **The cancel window:** 15 seconds.
-5. **The abandonment record:** shown in the book only; the vetted list isn't changed by it automatically.
+3. **The swap's Liquid fee:** paid by the maker, inside its spread. A cancel's fee is the taker's, from the page's key. Both
+   are exactly Liquid's floor for the transaction once signed, 0.1 sat per discount vbyte rounded up (2026-12-02): the trade is
+   built, measured with every signature in place, and built again from its seed at that fee (`trade::build_secrets`,
+   `trade::signed_floor`); the firm offer's fee is the most the maker pays, and its check requires the fee between that floor
+   and that most. On a regtest node a trade of 3 inputs and 5 outputs paid 55 sats, against 112 at the old fixed estimate.
+4. **The cancel window:** 30 seconds (2026-12-02; 15 at first). The maker still takes an acceptance only within 10 seconds of the price's moment (`rules::MAX_TRADE_ACCEPT_AGE_MS`).
+5. **The abandonment record:** shown in the book only, beside the maker; neither the vetted list nor the page's choice of maker is changed by it (2026-12-02: no maker is skipped). The taker decides, with its favorites and the book's switches, as for swaps.
 6. **A bond:** none.
 7. **The signed trade's message:** the seed and signatures, not the transaction, which doesn't fit (section 3.1, step 4).
 8. **The price:** Bitfinex's book walked for the size, not the mid (2026-12-02, section 4).

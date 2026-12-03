@@ -292,3 +292,5 @@ body { padding-bottom: var(--wallet-wait, 0px); }
 .leg-refused dd { color: var(--dim); }
 .leg-refused .custodial { opacity: .75; }
 #trade-makers td.size { white-space: nowrap; }
+.abandoned-note { margin-left: 6px; font-size: 1.05rem; line-height: 1; color: var(--warn-text); cursor: help; }
+.balloon { position: fixed; z-index: 3000; max-width: min(320px, calc(100vw - 16px)); padding: 7px 10px; border-radius: 9px; background: var(--card); border: 1px solid rgb(255 255 255 / 18%); color: var(--text); font-size: .82rem; line-height: 1.35; box-shadow: 0 6px 18px rgb(0 0 0 / 45%); pointer-events: none; }

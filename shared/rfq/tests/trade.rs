@@ -220,3 +220,21 @@ fn a_confidential_taproot_address_of_testnet_is_a_plausible_address_both_ways() 
     assert_eq!(check_trade_signed(&TradeSigned { to: testnet.into(), ..signed(1, MID, NOW_MS) }), Ok(()), "the taker's, at the maker");
     assert!(check_trade_signed(&TradeSigned { to: "x".repeat(129), ..signed(1, MID, NOW_MS) }).is_err(), "still bounded");
 }
+
+#[test]
+fn a_trade_offer_offers_no_more_than_the_makers_coins_pay() {
+    const USD: u64 = 100_000_000;
+    let mid = 60_000 * USD;
+    // 59.37 L-USDt can pay a sale of about 0.000970 L-BTC at a 0.5% spread, with the 2% margin: not 0.002.
+    let sell = trade_capacity(TradeSide::Sell, 5_937_206_650, 225_463, mid, 50, 204);
+    assert!((96_000..98_000).contains(&sell), "{sell}");
+    let get = trade_get(TradeSide::Sell, sell, mid, 50).unwrap();
+    assert!(get + get / 50 <= 5_937_206_650, "what it pays, and the margin held, fit what it has");
+    // 225,463 sats can pay a buy of about 131 L-USDt.
+    let buy = trade_capacity(TradeSide::Buy, 0, 225_463, mid, 50, 204);
+    let got = trade_get(TradeSide::Buy, buy, mid, 50).unwrap();
+    assert!(got + got / 50 + 204 <= 225_463 && buy > 130 * USD, "{buy}");
+    // No L-BTC for the fee: nothing either way.
+    assert_eq!(trade_capacity(TradeSide::Sell, 5_937_206_650, 100, mid, 50, 204), 0);
+    assert_eq!(trade_capacity(TradeSide::Buy, 0, 0, mid, 50, 204), 0);
+}

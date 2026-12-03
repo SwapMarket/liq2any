@@ -389,6 +389,23 @@ pub fn trade_quote(side: TradeSide, give: u64, top: &crate::book::Top, spread_bp
 
 /// A Liquid address's shape only; that it is confidential and of this network is checked where it is parsed. The longest is a
 /// confidential taproot address: 121 characters on testnet (`tlq1`), 120 on mainnet (`lq1`), 119 on regtest (`el1`).
+/// The most a taker may give on this side, in its own base units, that the maker's free coins can pay at `price`: L-BTC for a buy
+/// (less the trade's `fee`, which is the maker's), L-USDt for a sell (with `lbtc` covering the fee). The maker holds 2% over what
+/// it pays (the firm offer's margin), so that comes off too. What the trade offer may say is available.
+pub fn trade_capacity(side: TradeSide, usdt: u64, lbtc: u64, price: u64, spread_bps: u32, fee: u64) -> u64 {
+    let (price, bps) = (u128::from(price), u128::from(spread_bps));
+    if price == 0 || bps >= 10_000 || lbtc < fee {
+        return 0;
+    }
+    let max = match side {
+        // Paying L-BTC: what it can pay, less the fee and the margin, priced at the ask with the spread.
+        TradeSide::Buy => u128::from(lbtc - fee) * 50 / 51 * price * (10_000 + bps) / (COIN * 10_000),
+        // Paying L-USDt: what it can pay, less the margin, as L-BTC at the bid less the spread.
+        TradeSide::Sell => u128::from(usdt) * 50 / 51 * COIN * 10_000 / (price * (10_000 - bps)),
+    };
+    u64::try_from(max).unwrap_or(u64::MAX)
+}
+
 fn plausible_address(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
