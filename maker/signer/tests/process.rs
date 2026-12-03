@@ -1455,6 +1455,17 @@ fn the_signer_trades_only_within_its_own_checks() {
     assert!(r.unconfirmed.is_empty(), "both trades confirmed, and the dead one freed: {r:?}");
     assert_eq!(r.per_trade, usd(300).min(Limits::from(&EngineConfig::default()).max_per_swap * 100));
     println!("    ok: the report: {} trades, edge {} and {} L-USDt units, nothing unconfirmed", r.days.len(), r.days[0].edge, r.days[1].edge);
+
+    // Trades signed before their terms were kept: the same side, L-BTC and fee, worked out from the offer and the transaction, and
+    // only the edge unknown.
+    let wiped = Command::new("sqlite3").arg(root.join("signer.db")).arg("DELETE FROM trade_terms").status().unwrap();
+    assert!(wiped.success());
+    let Reply::TradeReport(old) = client.call(&Call::TradeReport).unwrap() else { panic!("the report") };
+    for (now, before) in old.days.iter().zip(&r.days) {
+        assert_eq!((&now.side, now.trades, now.usdt, now.sats, now.fee_sats), (&before.side, before.trades, before.usdt, before.sats, before.fee_sats), "recovered as recorded");
+        assert_eq!((now.edge, now.edge_unknown), (0, 1), "only the edge is unknown");
+    }
+    println!("    ok: trades without their terms: side, L-BTC and fee recovered from the offer and the transaction");
 }
 
 fn now() -> u64 {

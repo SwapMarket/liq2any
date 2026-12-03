@@ -845,6 +845,15 @@ pub fn report(config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A line's edge in L-USDt: "unknown" if none of its trades recorded a hedge price, and marked `*` if only some did.
+fn edge_text(d: &TradeDay) -> String {
+    if d.edge_unknown == d.trades && d.trades > 0 {
+        "unknown".into()
+    } else {
+        format!("{:.8}{}", d.edge as f64 / 1e8, if d.edge_unknown > 0 { "*" } else { "" })
+    }
+}
+
 /// Trades on Liquid, from the signer, which keeps them: by day and side, then the limits, the coins offers hold, and any trade
 /// signed but not yet in a block.
 fn trade_report(cfg: &Config) {
@@ -865,8 +874,8 @@ fn trade_report(cfg: &Config) {
     println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", "day (UTC)", "side", "trades", "L-USDt", "L-BTC", "fee sats", "edge");
     let mut totals = TradeDay::default();
     for d in &r.days {
-        // The edge is what we kept over the hedge at signing, in L-USDt; `?` marks trades signed before it was recorded.
-        let edge = format!("{}{}", usdt(d.edge as i128), if d.edge_unknown > 0 { format!(" +{}?", d.edge_unknown) } else { String::new() });
+        // The edge is what we kept over the hedge at signing, in L-USDt: unknown for trades signed before it was recorded.
+        let edge = edge_text(d);
         println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", d.day, d.side, d.trades, usdt(d.usdt as i128), btc(d.sats), d.fee_sats, edge);
         totals.trades += d.trades;
         totals.usdt += d.usdt;
@@ -875,8 +884,16 @@ fn trade_report(cfg: &Config) {
         totals.edge += d.edge;
         totals.edge_unknown += d.edge_unknown;
     }
-    let edge = format!("{}{}", usdt(totals.edge as i128), if totals.edge_unknown > 0 { format!(" +{}?", totals.edge_unknown) } else { String::new() });
-    println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", "total", "", totals.trades, usdt(totals.usdt as i128), btc(totals.sats), totals.fee_sats, edge);
+    println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", "total", "", totals.trades, usdt(totals.usdt as i128), btc(totals.sats), totals.fee_sats, edge_text(&totals));
+    if totals.edge_unknown > 0 {
+        println!(
+            "* {} trade{} signed before 2026-12-03 {} no hedge price recorded, so the edge leaves {} out.",
+            totals.edge_unknown,
+            if totals.edge_unknown == 1 { "" } else { "s" },
+            if totals.edge_unknown == 1 { "has" } else { "have" },
+            if totals.edge_unknown == 1 { "it" } else { "them" }
+        );
+    }
     println!();
     println!(
         "Trades: up to {} L-USDt each; {} of {} used this hour; spreads {} bps buying, {} selling",

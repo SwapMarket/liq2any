@@ -35,6 +35,27 @@ async function scan(address) {
   }
 }
 
+// A transaction as Esplora lists it under an address, and the addresses it is listed under: every one it pays or spends from,
+// with each input's spent output and each output's script, in hex.
+async function esploraEntry(t) {
+  // Each spent output from those the scan has passed, which in block order come first; the node only for anything else.
+  const prevouts = await Promise.all(t.vin.map(async (i) => {
+    if (!i.txid) return null;
+    const known = outputsSeen.get(`${i.txid}:${i.vout}`);
+    if (known) return known;
+    // Some the node can't give, such as the genesis block's: that input's spent output is simply unknown.
+    const parent = await cli('getrawtransaction', i.txid, '1').then(JSON.parse, () => null);
+    return parent?.vout[i.vout]?.scriptPubKey ?? null;
+  }));
+  t.vout.forEach((o, n) => { if (o.scriptPubKey) outputsSeen.set(`${t.txid}:${n}`, o.scriptPubKey); });
+  const entry = {
+    txid: t.txid,
+    vin: prevouts.map((p) => ({ prevout: p && { scriptpubkey: p.hex, scriptpubkey_address: p.address ?? null } })),
+    vout: t.vout.map((o) => ({ scriptpubkey: o.scriptPubKey?.hex, scriptpubkey_address: o.scriptPubKey?.address ?? null })),
+  };
+  return { entry, addresses: new Set([...t.vout.map((o) => o.scriptPubKey?.address), ...prevouts.map((p) => p?.address)].filter(Boolean)) };
+}
+
 async function esplora(pathname, method, body) {
   const m = (re) => re.exec(pathname);
   let x;
@@ -60,13 +81,17 @@ async function esplora(pathname, method, body) {
     for (; scannedTo <= tip; scannedTo++) {
       const block = JSON.parse(await cli('getblock', await cli('getblockhash', String(scannedTo)), '2'));
       for (const t of block.tx) {
-        for (const o of t.vout) {
-          const a = o.scriptPubKey?.address;
-          if (a) txsByAddress.set(a, [...(txsByAddress.get(a) ?? []), { txid: t.txid }]);
-        }
+        const { entry, addresses } = await esploraEntry(t);
+        for (const a of addresses) txsByAddress.set(a, [...(txsByAddress.get(a) ?? []), entry]);
       }
     }
-    return JSON.stringify(txsByAddress.get(x[1]) ?? []);
+    // And, as Esplora lists them, those still in the mempool, first.
+    const pool = [];
+    for (const txid of JSON.parse(await cli('getrawmempool'))) {
+      const entry = await esploraEntry(JSON.parse(await cli('getrawtransaction', txid, '1')));
+      if (entry.addresses.has(x[1])) pool.push(entry.entry);
+    }
+    return JSON.stringify([...pool, ...(txsByAddress.get(x[1]) ?? [])]);
   }
   // As Esplora answers it: whether an output is spent, and by which transaction, from the blocks and the mempool.
   if ((x = m(/^\/tx\/([0-9a-f]{64})\/outspend\/(\d+)$/))) {
@@ -95,6 +120,8 @@ function serve(handler) {
 
 let loseBroadcastReply = false;
 const txsByAddress = new Map();
+// Every output the scan has passed, by "txid:vout": an input's spent output, without asking the node for its parent.
+const outputsSeen = new Map();
 let scannedTo = 0;
 const shim = await serve(async (req, res) => {
   let body = '';
@@ -1796,9 +1823,14 @@ async function trades() {
     await later.locator('.tab[data-tab="rescue"]').click();
     await later.locator('#rescue-file').setInputFiles(file);
     // The suite's stand-in for Esplora reads an address's history by scanning every block the first time: slow on a long chain.
-    await later.locator('#trade-spent', { hasText: 'already used' }).waitFor({ timeout: 120000 });
+    // Read from the chain: the transaction spending the address paid the taker's address, with the maker's coins, so a trade.
+    await later.locator('#trade-spent', { hasText: 'The trade went through' }).waitFor({ timeout: 120000 }).catch(async (e) => {
+      throw new Error(`${e.message.split('\n')[0]}; the card said: ${await later.locator('#trade').innerText().catch(() => 'nothing')}; stored: ${await later.evaluate((k) => localStorage.getItem(k), `liq2any.trade.${env.NETWORK_NAME}`)}`);
+    });
     if (await later.locator('.pay-address').count()) throw new Error('a used one-time address was shown to be paid again');
-    step(`${side}: restored after it went through, its used address isn't offered again`);
+    const link = await later.locator('#trade a').first().getAttribute('href');
+    if (!link.includes(`/tx/${t.signed.txid}`)) throw new Error(`the restored trade links ${link}, not its transaction`);
+    step(`${side}: restored after it went through, it reads as a trade that went through, from the chain, with its transaction`);
     await later.context().close();
   }
 

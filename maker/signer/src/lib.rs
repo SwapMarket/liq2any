@@ -988,6 +988,36 @@ impl Signer {
         Ok(Reply::SignedTrade(serialize_hex(&tx)))
     }
 
+    /// A trade signed before its terms were kept: its side from its offer, the fee from its last output, and the L-BTC it moved.
+    /// A sale's is what the taker gave; a buy's is what left our coins, read with our own blinding keys: our L-BTC in, less our
+    /// L-BTC change and the fee. `None` if its offer is gone or a coin can't be read.
+    fn trade_from_tx(&self, id: &str, raw: &[u8]) -> Option<(String, u64, u64)> {
+        let (body, _) = self.ledger.trade_offer(id).ok()??;
+        let (side, give, _, outpoints, _, _): (TradeSide, u64, u64, Vec<String>, String, String) = serde_json::from_str(&body).ok()?;
+        let tx: LiquidTx = deserialize(raw).ok()?;
+        let fee = tx.output.last()?.value.explicit()?;
+        let side_name = match side {
+            TradeSide::Buy => "buy",
+            TradeSide::Sell => "sell",
+        };
+        if side == TradeSide::Sell {
+            return Some((side_name.into(), give, fee));
+        }
+        let keys: Vec<SecretKey> = self.wallets().ok()?.iter().map(|w| w.blinding).collect();
+        let ours = |out: &simplicityhl::elements::TxOut| keys.iter().find_map(|k| liquid::read_output(out, k)).filter(|s| s.asset == liquid::lbtc()).map(|s| s.value);
+        let mut spent = 0u64;
+        for input in &tx.input {
+            let prev = input.previous_output;
+            if outpoints.contains(&format!("{}:{}", prev.txid, prev.vout)) {
+                let parent = self.chain.tx(&prev.txid).ok()?;
+                spent += ours(parent.output.get(prev.vout as usize)?).unwrap_or(0);
+            }
+        }
+        // Our change is blinded: an explicit output, the fee, reads with any key and isn't ours.
+        let change: u64 = tx.output.iter().filter(|o| !o.value.is_explicit()).filter_map(ours).sum();
+        Some((side_name.into(), spent.checked_sub(change)?.checked_sub(fee)?, fee))
+    }
+
     fn trade_report(&self) -> Outcome {
         let (t, _) = self.trading()?;
         let now = now_secs();
@@ -995,13 +1025,12 @@ impl Signer {
         let mut unconfirmed = vec![];
         for row in self.ledger.trade_rows().map_err(|e| e.to_string())? {
             let day = liq2any_maker_core::store::day_of(row.at_secs);
-            // Signed before their terms were kept: the side and the L-BTC from the offer, if it is still there.
             let terms = row.terms.clone();
-            let side = terms.as_ref().map_or("?".to_string(), |k| k.side.clone());
-            let (sats, fee) = match &terms {
-                Some(k) if k.side == "buy" => (k.got, k.fee),
-                Some(k) => (k.give, k.fee),
-                None => (0, 0),
+            let (side, sats, fee) = match &terms {
+                Some(k) if k.side == "buy" => (k.side.clone(), k.got, k.fee),
+                Some(k) => (k.side.clone(), k.give, k.fee),
+                // Signed before their terms were kept (2026-12-03): worked out from the offer and the transaction.
+                None => self.trade_from_tx(&row.id, &row.raw_tx).unwrap_or(("?".into(), 0, 0)),
             };
             // What we kept over the hedge at the moment of signing, in L-USDt base units.
             let edge = terms.as_ref().map(|k| {
@@ -2160,6 +2189,7 @@ mod tests {
             | Reply::Held(_)
             | Reply::Capacity { .. }
             | Reply::Balances { .. }
+            | Reply::TradeReport(_)
             | Reply::Nothing
             | Reply::ClaimTemplate { .. }
             | Reply::Nonce(_)

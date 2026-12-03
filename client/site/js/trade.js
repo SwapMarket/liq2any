@@ -24,6 +24,10 @@ let lastError = null;
 let working = null;
 // A Swap press being carried out: no new offer is asked for meanwhile, which would overwrite the trade it signs.
 let accepting = false;
+let lastSpentLook = 0;
+// The quote the review last drew, read when Accept is pressed. Not kept in the button's handler: a redraw keeps a button that looks
+// the same, handler and all, and Accept always looks the same, so its handler would hold the price it was first drawn with.
+let shownQuote = null;
 // How long the maker has to answer with its firm offer before the page offers the refund (the user's decision, 2026-12-02).
 const MAKER_ANSWER_MS = 60_000;
 // One firm offer, with 30 seconds to confirm it; then only a refund (the user's decision, 2026-12-02), so a taker can't keep a
@@ -58,7 +62,8 @@ function keepRecord(t) {
     id: t.id, side: t.side, give: t.give, get: t.signed?.get ?? null, state: t.state, maker: t.maker ?? null, byMaker: !!t.byMaker,
     created: t.created, ended: all[t.id]?.ended ?? Date.now(),
     // The transaction that ended it, and what shows the taker's own amounts on the explorer; for a spent address, the address.
-    txid: t.state === 'done' ? t.signed?.txid : t.state === 'cancelled' ? t.cancel : null,
+    txid: t.state === 'done' ? t.signed?.txid : t.state === 'cancelled' ? t.cancel : t.spentBy?.txid ?? null,
+    spentBy: t.spentBy?.kind ?? null,
     blinders: t.state === 'done' ? t.signed?.blinders ?? null : t.state === 'cancelled' ? t.cancelBlinders ?? null : null,
     address: ctx.W.plain_address(t.key.address),
   };
@@ -70,6 +75,8 @@ export function tradeHistoryItems(expanded) {
   const { h } = ctx;
   const fact = (name, value) => h('div', {}, h('dt', {}, name), h('dd', {}, value));
   const ended = { done: 'done', cancelled: 'refunded', spent: 'spent' };
+  // A spent address read from the chain shows as what it was.
+  const endedAs = (r) => (r.state === 'spent' && r.spentBy === 'trade' ? 'done' : r.state === 'spent' && r.spentBy === 'refund' ? 'refunded' : ended[r.state]);
   return Object.values(records()).map((r) => {
     const key = `trade:${r.id}`;
     const price = r.get && (r.side === 'buy' ? (BigInt(r.give) * 100_000_000n) / BigInt(r.get) : (BigInt(r.get) * 100_000_000n) / BigInt(r.give));
@@ -101,7 +108,7 @@ export function tradeHistoryItems(expanded) {
       },
     },
     h('span', { class: 'history-swap' }, h('span', { class: 'nowrap' }, fmt(r.side, r.give)), ' ', h('span', { class: 'nowrap' }, `→ ${gets(r.side)}`)),
-    h('span', { class: 'mono history-state' }, ended[r.state]),
+    h('span', { class: 'mono history-state' }, endedAs(r)),
     h('span', { class: 'history-date' }, new Date(r.created).toLocaleDateString(undefined, { dateStyle: 'short' })));
     return { at: Math.floor(r.created / 1000), el: h('div', { class: 'history-item trade-record' }, summary, details) };
   });
@@ -226,9 +233,9 @@ async function prepare(t) {
   save({ ...cur, state: 'ready', maker: best.maker, spread: best.spread_bps, n: { id: n.id, nostr }, ready: got.body.body, readyRumor: got.rumor_id, readyAt: Date.now() });
 }
 
-// The price on the Swap button is what gets signed (the user's decision, 2026-12-02): `shown` is that quote and when it was drawn.
-// Older than this, it is read again: the same amount is signed at the newer moment; a different one isn't signed, and the button
-// shows it instead.
+// The price on the review is what gets signed (the user's decision, 2026-12-02): `shown` is that quote and when it was drawn.
+// Older than this, the price now is signed instead, at once: it always moves, so asking to press again would only stall the trade
+// (the user's decision, 2026-12-03).
 const SHOWN_MAX_MS = 2_000;
 
 async function accept(t, shown) {
@@ -248,10 +255,6 @@ async function acceptNow(t, shown) {
   if (!price || Date.now() - shown.drawn > SHOWN_MAX_MS) {
     const fresh = priceFor(t.side, BigInt(t.give), t.spread);
     if (!fresh) throw new Error("The page's view of Bitfinex's book isn't live, so there's no price to accept. Nothing was sent.");
-    if (price && fresh.get !== price.get) {
-      ctx.render();
-      throw new Error(`The price moved: you'd now get ${fmtGet(t.side, fresh.get)}. Press again to swap at that. Nothing was sent.`);
-    }
     price = fresh;
   }
   if (ctx.now() > t.ready.valid_until) throw new Error("The maker's firm offer ran out. Ask again. Nothing was sent.");
@@ -309,8 +312,8 @@ async function cancel(t, abandonedByMaker) {
   if (!coins.length) {
     // Gone because the signed trade went through: done, not a failed refund.
     if (t.signed && (await onChain(t.signed.txid))) return save({ ...t, state: 'done' });
-    // Spent by something this page has no record of: said so, with the address to look up, and the trade can be dropped.
-    return save({ ...t, state: 'spent' });
+    // Spent by something this page has no record of: what it was, read from the chain.
+    return spent(t);
   }
   const built = JSON.parse(ctx.W.build_trade_cancel(JSON.stringify({ secret: t.key.secret, blinding: t.key.blinding, coins: coins.map((c) => ({ tx: c.hex, vout: c.vout })), to: t.to, genesis: ctx.NETWORK.genesis })));
   // Liquid's fees are paid in L-BTC, so sending L-USDt back needs some: asked for only now (the user's decision, 2026-12-02), the
@@ -405,8 +408,42 @@ async function lookUp(t) {
   // Some coins, but short: nothing more is asked of a used address, only a refund.
   if ((await coinsOf(t)).some((c) => c.is_usdt || c.is_lbtc)) return save({ ...t, state: 'no-offer', asks: MAX_ASKS, why: "Less than this trade's amount is at its one-time address." });
   const history = await ctx.esplora()[0].history(ctx.W.plain_address(t.key.address));
-  save({ ...t, state: history.length ? 'spent' : 'deposit' });
+  if (history.length) return spent(t);
+  save({ ...t, state: 'deposit' });
 }
+
+// What spent the one-time address's coins, from the chain, when this page has no record of it (signed in another tab or browser,
+// or before a reload lost the step): the transaction that spent from the address, and what it was. With coins of others too and a
+// payment to the taker's address, the trade; with only the address's coins and a payment there, a refund; otherwise something
+// else, such as the recovery file used elsewhere. `null` if the chain can't be read now.
+async function spentBy(t) {
+  try {
+    const es = ctx.esplora()[0];
+    const ours = ctx.W.address_script(t.key.address);
+    const to = ctx.W.address_script(t.to);
+    for (const tx of await es.history(ctx.W.plain_address(t.key.address))) {
+      const inputs = tx.vin.map((i) => i.prevout?.scriptpubkey ?? null);
+      if (!inputs.includes(ours)) continue;
+      const paysTo = tx.vout.some((o) => o.scriptpubkey === to);
+      const others = inputs.some((s) => s !== ours);
+      return { txid: tx.txid, kind: paysTo ? (others ? 'trade' : 'refund') : 'other' };
+    }
+    // The coins are gone, so something spent them: not listed yet, it is looked for again.
+    return null;
+  } catch (e) {
+    ctx.log?.('warn', `trade ${t.id}: what spent its address: ${e.message}`);
+    return null;
+  }
+}
+const spent = async (t) => {
+  const how = await spentBy(t);
+  // The lookup takes a while: if the trade moved on meanwhile (a refund this page just sent, say), that stands.
+  const cur = load();
+  if (cur?.id !== t.id || cur.state !== t.state) return;
+  // The very trade this page signed, gone through after the page stopped waiting for it: done, with what it signed for.
+  if (how?.txid && how.txid === t.signed?.txid) return save({ ...t, state: 'done' });
+  return save({ ...t, state: 'spent', spentBy: how ?? undefined });
+};
 
 // Waiting for the refund's fee: sent back once it arrives. A maker completing the trade meanwhile, which it still can, makes it done.
 async function refundWhenPaid(t) {
@@ -442,6 +479,11 @@ function keepWatching() {
             })
             .finally(() => { asking = false; });
         }
+      }
+      // Spent with no record of how, including trades saved so before the page could tell: read from the chain, every 10 s at most.
+      else if (t.state === 'spent' && !t.spentBy && Date.now() - lastSpentLook > 10_000) {
+        lastSpentLook = Date.now();
+        await spent(t);
       }
       else if (t.state === 'signed') {
         await follow(t);
@@ -638,25 +680,41 @@ export function tradeView() {
     const left = Math.max(0, Math.ceil(confirmLeft(t) / 1000));
     const p = priceFor(t.side, BigInt(t.give), t.spread);
     const drawn = Date.now();
+    shownQuote = p ? { id: t.id, price: p, drawn } : null;
     // Laid out as a swap's quote is reviewed: the facts and notes, then Accept or Cancel, last.
     title = 'Review the trade';
     return card(facts(p, t.maker, row('Offer holds for', p ? `${left} s` : 'Paused: no live price', { id: 'trade-left' })),
       extraNote,
       h('p', { class: 'note' }, "The price follows Bitfinex's book until you accept. Then it's fixed, and the trade can't be taken back."),
       status,
-      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: run(() => accept(t, { price: p, drawn })) }, p ? 'Accept' : 'No live price'),
-      h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Cancel and return my coins'));
+      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: (e) => {
+        // Taken at the click itself: `run` draws the card again (to say it's working) before it accepts, which would read a newer price.
+        const now = load();
+        const quote = shownQuote?.id === now?.id ? shownQuote : null;
+        return run(() => accept(now, quote))(e);
+      } }, p ? 'Accept' : 'No live price'),
+      // Read at the press too: this button is kept across redraws, and across a new offer.
+      h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(load() ?? t, false)) }, 'Cancel and return my coins'));
   }
   if (t.state === 'restoring') {
     return card(head, h('p', { class: 'status spin', id: 'trade-restoring' }, 'Restored from its recovery file. Looking up its one-time address on the chain…'));
   }
   if (t.state === 'spent') {
     const plain = ctx.W.plain_address(t.key.address);
-    return card(head, h('p', { class: 'warn', id: 'trade-spent' }, t.restored
-      ? "This trade's one-time address was already used, and nothing is at it now: the trade went through, or its coins came back to you. It isn't used again. The explorer shows where the coins went."
-      : "Nothing is at the one-time address any more: its coins were spent, and this page has no record of how. If you pressed Swap, the trade most likely went through: look for it at your address. The explorer shows where the coins went."),
-      h('p', { class: 'note' }, h('a', { href: `${ctx.NETWORK.explorer}/address/${plain}`, target: '_blank', rel: 'noopener noreferrer' }, 'The one-time address on the explorer')),
-      h('button', { class: 'btn', id: 'trade-drop', onclick: () => forget() }, 'Drop it'));
+    const how = t.spentBy;
+    const link = how?.txid
+      ? h('a', { href: `${ctx.NETWORK.explorer}/tx/${how.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'The transaction on the explorer')
+      : h('a', { href: `${ctx.NETWORK.explorer}/address/${plain}`, target: '_blank', rel: 'noopener noreferrer' }, 'The one-time address on the explorer');
+    // Read from the chain: what spent the address's coins. Only an unknown spend warns.
+    const said = how?.kind === 'trade'
+      ? h('p', { class: 'good', id: 'trade-spent' }, `The trade went through: the ${t.side === 'buy' ? 'L-BTC' : 'L-USDt'} was paid to your address. This page didn't follow it to the end, so its amount isn't shown here; your wallet and the explorer show it.`)
+      : how?.kind === 'refund'
+        ? h('p', { class: 'good', id: 'trade-spent' }, 'Your coins came back to your address.')
+        : how?.kind === 'other'
+          ? h('p', { class: 'warn', id: 'trade-spent' }, "The coins at the one-time address were sent somewhere other than your address. Only its key can do that: was its recovery file used in another browser? The explorer shows where they went.")
+          : h('p', { class: 'status spin', id: 'trade-spent' }, 'The one-time address was spent: looking up what spent it…');
+    return card(head, said, h('p', { class: 'note' }, link),
+      h('button', { class: 'btn', id: 'trade-drop', onclick: () => forget() }, how?.kind === 'trade' || how?.kind === 'refund' ? 'New trade' : 'Drop it'));
   }
   if (t.state === 'signed') {
     const left = Math.max(0, Math.ceil((t.signed.sent + CANCEL_AFTER_MS - Date.now()) / 1000));

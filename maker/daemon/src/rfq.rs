@@ -510,6 +510,17 @@ impl Handler {
         let (signer_id, coins, pay_to, change_to, fee, valid_until) = ready;
         let ready = TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to, pay_to };
         let (event, rumor) = self.reply(sender, id, Body::TradeReady(ready.clone()), now).ok()?;
+        println!(
+            "trade offer {} to {}: the taker {}…, {} of our coins held until {}",
+            signer_id,
+            &sender.to_hex()[..12],
+            match p.side {
+                TradeSide::Buy => format!("buys L-BTC for {:.8} L-USDt", p.give.0 as f64 / 1e8),
+                TradeSide::Sell => format!("sells {:.8} L-BTC", p.give.0 as f64 / 1e8),
+            },
+            ready.coins.len(),
+            ready.valid_until
+        );
         self.trades.retain(|_, h| h.ready.valid_until + 600 >= now);
         self.trades.insert(rumor, HeldTrade { asker: *sender, side: p.side, signer_id, ready });
         Some(event)
@@ -524,6 +535,7 @@ impl Handler {
         if held.asker != *sender {
             return self.decline(sender, id, "no firm offer of this maker matches", now);
         }
+        println!("trade offer {}: the taker signed, for {} at Bitfinex's {} ms", held.signer_id, t.get.0, t.at);
         if let Err(e) = rules::check_trade_signed(&t) {
             return self.decline(sender, id, &format!("declined: {e:?}"), now);
         }
@@ -558,6 +570,7 @@ impl Handler {
             }
         };
         self.trades.remove(&t.ready_event);
+        println!("trade {txid}: broadcast, the taker {} (offer {}, at Bitfinex's {} ms)", trade_text(side, give, t.get.0), held.signer_id, t.at);
         // Our coins changed: the trade offer's sizes, and the swaps', republished now, not at the next reading.
         self.refresh.store(true, Ordering::SeqCst);
         if let Some(cmd) = self.cfg.trade.as_ref().and_then(|c| c.hedge_command.clone()) {
@@ -566,12 +579,19 @@ impl Handler {
                 TradeSide::Sell => "sell",
             };
             match std::process::Command::new(&cmd).args([side, &give.to_string(), &t.get.0.to_string(), &txid.to_string()]).spawn() {
-                Ok(_) => println!("trade {txid}: {side} {give} for {}, hedging", t.get.0),
+                Ok(_) => println!("trade {txid}: hedging: {side} {give} {}", t.get.0),
                 Err(e) => eprintln!("rfq: trade {txid} is in the mempool but the hedge command failed to start: {e}"),
             }
         }
         let body = Body::TradeDone(TradeDone { ready_event: t.ready_event, txid: txid.to_string() });
-        self.reply(sender, id, body, now).ok().map(|(event, _)| event)
+        match self.reply(sender, id, body, now) {
+            Ok((event, _)) => Some(event),
+            Err(e) => {
+                // The trade stands either way: the taker's page also watches the chain for it.
+                eprintln!("rfq: trade {txid}: telling the taker it is done failed: {e:?}");
+                None
+            }
+        }
     }
 
     /// The transaction the taker signed, built again from its seed, its coins (read from the chain, which their secrets must open)
@@ -1029,6 +1049,14 @@ fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &At
         *b = read;
     }
     ok
+}
+
+/// A trade for the log, from the taker's side: what it gave and got.
+fn trade_text(side: TradeSide, give: u64, get: u64) -> String {
+    match side {
+        TradeSide::Buy => format!("bought {:.8} L-BTC for {:.8} L-USDt", get as f64 / 1e8, give as f64 / 1e8),
+        TradeSide::Sell => format!("sold {:.8} L-BTC for {:.8} L-USDt", give as f64 / 1e8, get as f64 / 1e8),
+    }
 }
 
 /// Start answering on every configured relay.
