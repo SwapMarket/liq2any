@@ -15,7 +15,7 @@ use simplicityhl::elements::{
     Address, AssetId, BlockHash, LockTime, OutPoint, Sequence, Transaction, TxOut, TxOutSecrets,
 };
 
-use crate::liquid::{input, lbtc, sign_keypath, SecretCoin};
+use crate::liquid::{input, lbtc, sign_keypath, verify_keypath, SecretCoin};
 
 type Res<T> = Result<T, String>;
 /// What a side gets back, per asset.
@@ -250,6 +250,20 @@ pub fn sign(
         if mine.contains(&tx.input[i].previous_output) {
             let key = key_for(&utxos[i].script_pubkey).ok_or("no key for a coin being spent")?;
             sign_keypath(tx, utxos, i, &key, genesis)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every input not in `mine` carries a valid signature for this exact transaction: the maker checks this before it signs, or a
+/// taker's garbage would get the maker's coins committed to a trade no node takes (audit C-1, 2026-12-03).
+pub fn check_signed(tx: &Transaction, utxos: &[TxOut], mine: &[OutPoint], genesis: BlockHash) -> Res<()> {
+    if utxos.len() != tx.input.len() {
+        return Err("a spent output is needed per input".into());
+    }
+    for (i, input) in tx.input.iter().enumerate() {
+        if !mine.contains(&input.previous_output) {
+            verify_keypath(tx, utxos, i, genesis)?;
         }
     }
     Ok(())

@@ -1928,6 +1928,7 @@ struct TradingMaker {
     daemon: Proc,
     _signer: Proc,
     hedges: PathBuf,
+    config: PathBuf,
 }
 
 fn start_trading_maker(w: &World) -> Res<TradingMaker> {
@@ -2009,7 +2010,7 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
         Ok(wrap::read_trade_offer(&e, NETWORK, now_secs()))
     })?;
     check(!swap_offer, "a maker that only trades publishes no swap offer")?;
-    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges })
+    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges, config })
 }
 
 /// Trades in the real page (client/test/drive.mjs, `trades`): a buy and a sell completed, coins returned before any offer, and a
@@ -2054,6 +2055,15 @@ fn browser_trades(w: &mut World) -> Res<()> {
     check(hedged.lines().count() == traded.len(), "nothing else was hedged")?;
     check(!hedged.contains(abandoned[0].trim()), "the abandoned trade was never hedged")?;
     println!("    ok: the maker hedged each trade at once, with what the page signed, and nothing else");
+    // The operator's report: a buy and a sale, each with its edge, the limits, and nothing left unconfirmed.
+    let printed = Command::new(env!("CARGO_BIN_EXE_liq2any-maker")).arg("report").arg(&maker.config).output().map_err(err)?;
+    let report = String::from_utf8_lossy(&printed.stdout).to_string();
+    println!("{report}");
+    check(printed.status.success(), "the report runs while the trading maker does")?;
+    let line = |side: &str| report.lines().any(|l| l.split_whitespace().nth(1) == Some(side) && l.split_whitespace().nth(2) == Some("1"));
+    check(line("buy") && line("sell"), "the report shows one buy and one sale")?;
+    check(report.contains("Trades: up to") && report.contains("On offer now:") && report.contains("Held by live offers:"), "with the limits and what offers hold")?;
+    check(report.contains("Every trade signed is confirmed."), "and nothing signed is left unconfirmed")?;
     Ok(())
 }
 

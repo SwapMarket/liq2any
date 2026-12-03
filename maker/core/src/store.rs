@@ -380,6 +380,27 @@ pub struct SignedCall {
     pub priority_fee: u128,
 }
 
+/// What a trade traded, as the signer signed it: `side` is the taker's, "buy" or "sell"; `give` and `got` what the taker gave and
+/// got, in base units of each asset; `fee` in sats, ours; `hedge` the price we could hedge at then, L-USDt base units per BTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeTerms {
+    pub side: String,
+    pub give: u64,
+    pub got: u64,
+    pub fee: u64,
+    pub hedge: u64,
+}
+
+/// A signed trade, for the report.
+#[derive(Debug, Clone)]
+pub struct TradeRow {
+    pub id: String,
+    pub at_secs: u64,
+    pub usdt: u64,
+    pub raw_tx: Vec<u8>,
+    pub terms: Option<TradeTerms>,
+}
+
 /// The signer's ledger, in its own file. It answers `policy::Ledger` and persists each record before signing.
 pub struct SignerLedger {
     conn: Connection,
@@ -401,6 +422,10 @@ impl SignerLedger {
              CREATE TABLE IF NOT EXISTS trade_offers (id TEXT PRIMARY KEY, body TEXT NOT NULL, until_secs INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS trade_holds (outpoint TEXT PRIMARY KEY, offer TEXT NOT NULL, until_secs INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, at_secs INTEGER NOT NULL, usdt INTEGER NOT NULL, raw_tx BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS trade_terms (
+                 id TEXT PRIMARY KEY, side TEXT NOT NULL, give INTEGER NOT NULL, got INTEGER NOT NULL, fee INTEGER NOT NULL,
+                 hedge INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS nonces (
                  nonce INTEGER PRIMARY KEY, call BLOB NOT NULL, swap BLOB, raw_tx BLOB NOT NULL,
                  max_fee TEXT NOT NULL, priority_fee TEXT NOT NULL
@@ -556,9 +581,13 @@ impl SignerLedger {
     }
 
     /// A trade signed: kept, its coins marked used so nothing else spends them, and its holds released, in one transaction before
-    /// the signature leaves. `usdt` is its size in L-USDt base units, for the hourly limit.
-    pub fn commit_trade(&self, id: &str, at_secs: u64, usdt: u64, raw_tx: &[u8], spends: &[String]) -> Result<()> {
+    /// the signature leaves. `usdt` is its size in L-USDt base units, for the hourly limit; `terms`, what it traded, for the report.
+    pub fn commit_trade(&self, id: &str, at_secs: u64, usdt: u64, raw_tx: &[u8], spends: &[String], terms: &TradeTerms) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO trade_terms (id, side, give, got, fee, hedge) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, terms.side, terms.give as i64, terms.got as i64, terms.fee as i64, terms.hedge as i64],
+        )?;
         for o in spends {
             tx.execute("INSERT OR IGNORE INTO used_coins (outpoint) VALUES (?1)", params![o])?;
         }
@@ -566,6 +595,57 @@ impl SignerLedger {
         tx.execute("INSERT INTO trades (id, at_secs, usdt, raw_tx) VALUES (?1, ?2, ?3, ?4)", params![id, at_secs as i64, usdt as i64, raw_tx])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// A signed trade that can never confirm, as the signer found from the chain: its coins free again, it no longer counts towards
+    /// the hourly limit, and its offer is gone so it can't be signed again. Whether there was one.
+    pub fn abort_trade(&self, id: &str, spends: &[String]) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let gone = tx.execute("DELETE FROM trades WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM trade_terms WHERE id = ?1", params![id])?;
+        if gone > 0 {
+            for o in spends {
+                tx.execute("DELETE FROM used_coins WHERE outpoint = ?1", params![o])?;
+            }
+        }
+        tx.execute("DELETE FROM trade_offers WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(gone > 0)
+    }
+
+    /// Every trade we signed, oldest first, for the report: with its terms, or `None` if signed before they were kept.
+    pub fn trade_rows(&self) -> Result<Vec<TradeRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.at_secs, t.usdt, t.raw_tx, d.side, d.give, d.got, d.fee, d.hedge FROM trades t
+             LEFT JOIN trade_terms d ON d.id = t.id ORDER BY t.at_secs",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let side: Option<String> = r.get(4)?;
+            Ok(TradeRow {
+                id: r.get(0)?,
+                at_secs: r.get::<_, i64>(1)? as u64,
+                usdt: r.get::<_, i64>(2)? as u64,
+                raw_tx: r.get(3)?,
+                terms: match side {
+                    Some(side) => Some(TradeTerms {
+                        side,
+                        give: r.get::<_, i64>(5)? as u64,
+                        got: r.get::<_, i64>(6)? as u64,
+                        fee: r.get::<_, i64>(7)? as u64,
+                        hedge: r.get::<_, i64>(8)? as u64,
+                    }),
+                    None => None,
+                },
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The coins live firm offers hold now.
+    pub fn held_trade_coins(&self, now_secs: u64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT outpoint FROM trade_holds WHERE until_secs >= ?1")?;
+        let rows = stmt.query_map(params![now_secs as i64], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The transactions of the trades we signed since `since_secs`: their change is ours to spend before it confirms.

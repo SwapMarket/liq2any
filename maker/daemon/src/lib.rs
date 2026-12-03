@@ -23,7 +23,7 @@ use liq2any_maker_core::engine::{self, Action, Direction, EscrowState, EscrowVie
 use liq2any_maker_core::store::Store;
 use liq2any_maker_core::LockPoint;
 use liq2any_rfq::messages::{Body, ClaimOffer};
-use liq2any_signer::{unhex, Call, Client, LiquidSource, Reply, SwapTerms};
+use liq2any_signer::{unhex, Call, Client, LiquidSource, Reply, SwapTerms, TradeDay};
 use liq2any_swapkey::polygon_address_of;
 use serde::{Deserialize, Serialize};
 use simplicityhl::elements::encode::deserialize;
@@ -829,7 +829,77 @@ pub fn report(config_path: &Path) -> Result<(), String> {
         }
         other => println!("Balances: can't ask the signer ({other:?})."),
     }
+    println!();
+    // Swaps: the caps from our config, and what open swaps hold now. USDT0 has 6 places.
+    let open = store.open_swaps().map_err(|e| e.to_string())?;
+    let holding = |d: engine::Direction| -> u64 { open.iter().filter(|(t, _)| t.direction == d).map(|(t, _)| t.polygon_amount).sum() };
+    println!(
+        "Swaps: up to {} each; open now hold {} L→P and {} P→L, of at most {} and {}",
+        money(cfg.engine.max_per_swap as i128),
+        money(holding(engine::Direction::L2P) as i128),
+        money(holding(engine::Direction::P2L) as i128),
+        money(cfg.engine.max_open_l2p as i128),
+        money(cfg.engine.max_open_p2l as i128),
+    );
+    trade_report(&cfg);
     Ok(())
+}
+
+/// Trades on Liquid, from the signer, which keeps them: by day and side, then the limits, the coins offers hold, and any trade
+/// signed but not yet in a block.
+fn trade_report(cfg: &Config) {
+    let usdt = |u: i128| format!("{:.8}", u as f64 / 1e8);
+    let btc = |sats: u64| format!("{:.8}", sats as f64 / 1e8);
+    let r = match Client::connect(&cfg.signer_socket).and_then(|mut c| c.call(&Call::TradeReport).map_err(|e| e.to_string())) {
+        Ok(Reply::TradeReport(r)) => r,
+        Ok(Reply::Refused(_)) => {
+            println!("Trades: off in the signer's config.");
+            return;
+        }
+        other => {
+            println!("Trades: can't ask the signer ({other:?}).");
+            return;
+        }
+    };
+    println!();
+    println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", "day (UTC)", "side", "trades", "L-USDt", "L-BTC", "fee sats", "edge");
+    let mut totals = TradeDay::default();
+    for d in &r.days {
+        // The edge is what we kept over the hedge at signing, in L-USDt; `?` marks trades signed before it was recorded.
+        let edge = format!("{}{}", usdt(d.edge as i128), if d.edge_unknown > 0 { format!(" +{}?", d.edge_unknown) } else { String::new() });
+        println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", d.day, d.side, d.trades, usdt(d.usdt as i128), btc(d.sats), d.fee_sats, edge);
+        totals.trades += d.trades;
+        totals.usdt += d.usdt;
+        totals.sats += d.sats;
+        totals.fee_sats += d.fee_sats;
+        totals.edge += d.edge;
+        totals.edge_unknown += d.edge_unknown;
+    }
+    let edge = format!("{}{}", usdt(totals.edge as i128), if totals.edge_unknown > 0 { format!(" +{}?", totals.edge_unknown) } else { String::new() });
+    println!("{:<12} {:<5} {:>6} {:>15} {:>12} {:>9} {:>12}", "total", "", totals.trades, usdt(totals.usdt as i128), btc(totals.sats), totals.fee_sats, edge);
+    println!();
+    println!(
+        "Trades: up to {} L-USDt each; {} of {} used this hour; spreads {} bps buying, {} selling",
+        usdt(r.per_trade as i128),
+        usdt(r.hour_used as i128),
+        usdt(r.per_hour as i128),
+        r.buy_spread_bps,
+        r.sell_spread_bps
+    );
+    if r.live {
+        println!("On offer now: buys up to {} L-USDt, sales up to {} L-BTC", usdt(r.buy_max as i128), btc(r.sell_max));
+    } else {
+        println!("On offer now: nothing, the signer's view of Bitfinex's book isn't live");
+    }
+    println!("Held by live offers: {} coins, {} L-USDt and {} L-BTC", r.held_coins, usdt(r.held_usdt as i128), btc(r.held_sats));
+    if r.unconfirmed.is_empty() {
+        println!("Every trade signed is confirmed.");
+    } else {
+        println!("Signed, not yet confirmed (their coins stay used until they confirm or a conflicting spend does):");
+        for line in &r.unconfirmed {
+            println!("  {line}");
+        }
+    }
 }
 
 /// `liq2any-maker withdraw <config> <liquid|polygon> <usdt|gas> <amount|all>`: the operator moves funds out, always to

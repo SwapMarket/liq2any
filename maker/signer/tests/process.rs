@@ -1363,6 +1363,18 @@ fn the_signer_trades_only_within_its_own_checks() {
     node.mine(1);
     println!("    ok: refused a trade spending a taker coin not yet confirmed");
 
+    // Refused, and nothing committed: the honest trade with the taker's signature replaced by garbage (audit C-1). A txid doesn't
+    // cover witnesses, so only verifying the signature catches it. The same offer still signs the real one below.
+    let mut forged: LiquidTx = deserialize(&from_hex(&honest).unwrap()).unwrap();
+    for i in 0..mine.len() {
+        forged.input[i].witness.script_witness = simplicityhl::elements::Witness::from_slice(&[vec![7u8; 65]]);
+    }
+    match sign_trade(&mut client, &id, &serialize_hex(&forged), get, at) {
+        Reply::Refused(Refusal::TradeMismatch(why)) => assert!(why.contains("signature"), "{why}"),
+        other => panic!("a forged taker signature: {other:?}"),
+    }
+    println!("    ok: refused a trade whose taker signature is garbage, committing nothing");
+
     let Reply::SignedTrade(raw) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("the honest trade") };
     let Reply::SignedTrade(again) = sign_trade(&mut client, &id, &honest, get, at) else { panic!("a retry") };
     assert_eq!(raw, again, "a retry gets the same bytes");
@@ -1375,6 +1387,13 @@ fn the_signer_trades_only_within_its_own_checks() {
 
     // Too big for the signer's limit per trade.
     assert!(matches!(client.call(&Call::TradeCoins { side: TradeSide::Buy, give: usd(301) }).unwrap(), Reply::Refused(Refusal::OverSwapLimit)));
+    // And the sizes it publishes never go past that limit, in either direction: a taker isn't led to deposit what we'd refuse.
+    let Reply::TradeTerms { buy_max, sell_max, .. } = client.call(&Call::TradeTerms).unwrap() else { panic!("terms") };
+    let limit = usd(300).min(Limits::from(&EngineConfig::default()).max_per_swap * 100);
+    assert!(buy_max <= limit, "a buy of {buy_max} offered past the limit of {limit}");
+    let mid = feed.live().unwrap().mid().unwrap();
+    assert!(u128::from(sell_max) * u128::from(mid) / 100_000_000 <= u128::from(limit), "a sale of {sell_max} sats offered past the limit");
+    println!("    ok: the published sizes stay within the limit per trade: buy {buy_max}, sell {sell_max} sats");
 
     // And the other way: the taker sells L-BTC for L-USDt.
     let give = 100_000;
@@ -1391,6 +1410,51 @@ fn the_signer_trades_only_within_its_own_checks() {
     chain.broadcast(&deserialize::<LiquidTx>(&from_hex(&raw).unwrap()).unwrap()).expect("the node takes the sell");
     node.mine(1);
     println!("    ok: a sell confirmed too: {give} sats for {get} L-USDt units at mid {mid}");
+
+    // A trade signed but never broadcast keeps our coins used while it could still confirm, and frees them once a conflicting spend
+    // of the taker's coin confirms (audit C-1, M-1).
+    node.fund(&taker.address().to_string(), 50_000, "bitcoin");
+    node.mine(1);
+    let give = 20_000;
+    let (id, coins, (pay_to, change_to), fee, _) = ready(&mut client, TradeSide::Sell, give);
+    let ours: Vec<String> = coins.iter().map(|c| format!("{}:{}", c.txid, c.vout)).collect();
+    let maker = Side { coins: coins_of(&coins), pay_to, change_to };
+    let at = feed.bitfinex_now().unwrap();
+    let mid = feed.at(at).unwrap().mid().unwrap();
+    let get = trade_get(TradeSide::Sell, give, mid, 25).unwrap();
+    let taker_side = Side { coins: chain.secret_coins(&taker.address(), &taker.blinding).unwrap().into_iter().filter(|c| c.secrets.asset == lbtc()).collect(), pay_to: taker.address(), change_to: taker.address() };
+    let mine: Vec<OutPoint> = taker_side.coins.iter().map(|c| c.coin.outpoint).collect();
+    let (mut tx, utxos) = build(&Terms { give_asset: lbtc(), give, get_asset: usdt(), get, fee }, &taker_side, &maker).unwrap();
+    sign(&mut tx, &utxos, &mine, |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
+    let Reply::SignedTrade(_) = client.call(&Call::SignTrade { id: id.clone(), tx: serialize_hex(&tx), get, price: mid, at }).unwrap() else { panic!("the third trade") };
+    assert_eq!(client.call(&Call::AbortTrade { id: id.clone() }).unwrap(), Reply::Held(true), "it could still confirm, so it isn't freed");
+    let used = |client: &mut Client| -> bool {
+        // Our coins are offered again only once freed: ask for every one of them.
+        match client.call(&Call::TradeCoins { side: TradeSide::Sell, give }).unwrap() {
+            Reply::TradeReady { id, coins, .. } => {
+                client.call(&Call::ReleaseTrade { id }).unwrap();
+                !coins.iter().any(|c| ours.contains(&format!("{}:{}", c.txid, c.vout)))
+            }
+            _ => true,
+        }
+    };
+    assert!(used(&mut client), "a signed trade's coins aren't offered again");
+    let cancel = liq2any_chain::liquid::sweep_lbtc_with(&taker_side.coins, &taker.address(), |s| (*s == taker.address().script_pubkey()).then_some(taker.key), genesis).unwrap();
+    chain.broadcast(&cancel).expect("the taker's cancel goes first");
+    assert_eq!(client.call(&Call::AbortTrade { id: id.clone() }).unwrap(), Reply::Held(true), "a conflict only in the mempool isn't final");
+    node.mine(1);
+    assert_eq!(client.call(&Call::AbortTrade { id: id.clone() }).unwrap(), Reply::Held(false), "a confirmed conflict frees it");
+    assert!(!used(&mut client), "its coins are offered again");
+    println!("    ok: a trade that failed to go out holds our coins until a conflicting spend confirms, then frees them");
+
+    // The operator's report: the two trades that confirmed, each side once, with what we kept over the hedge; the freed one gone.
+    let Reply::TradeReport(r) = client.call(&Call::TradeReport).unwrap() else { panic!("the report") };
+    let sides: Vec<(&str, u64)> = r.days.iter().map(|d| (d.side.as_str(), d.trades)).collect();
+    assert_eq!(sides, vec![("buy", 1), ("sell", 1)], "{r:?}");
+    assert!(r.days.iter().all(|d| d.edge_unknown == 0 && d.edge > 0 && d.fee_sats > 0), "a spread kept over the hedge, and our fee: {r:?}");
+    assert!(r.unconfirmed.is_empty(), "both trades confirmed, and the dead one freed: {r:?}");
+    assert_eq!(r.per_trade, usd(300).min(Limits::from(&EngineConfig::default()).max_per_swap * 100));
+    println!("    ok: the report: {} trades, edge {} and {} L-USDt units, nothing unconfirmed", r.days.len(), r.days[0].edge, r.days[1].edge);
 }
 
 fn now() -> u64 {

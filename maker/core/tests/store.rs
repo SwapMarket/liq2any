@@ -2,7 +2,7 @@
 
 use liq2any_maker_core::engine::*;
 use liq2any_maker_core::policy::SwapRecord;
-use liq2any_maker_core::store::{SignerLedger, Store};
+use liq2any_maker_core::store::{SignerLedger, Store, TradeTerms};
 use liq2any_maker_core::LockPoint;
 
 fn point(n: u8) -> [u8; 33] {
@@ -197,7 +197,7 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert_eq!(ledger.trade_offer("nope").unwrap(), None);
 
     assert_eq!(ledger.signed_trade("three").unwrap(), None);
-    ledger.commit_trade("three", 1_100, 1_000_00000000, b"raw", &[b.clone(), c.clone()]).unwrap();
+    ledger.commit_trade("three", 1_100, 1_000_00000000, b"raw", &[b.clone(), c.clone()], &TradeTerms { side: "buy".into(), give: 1_000_00000000, got: 1_900_000, fee: 40, hedge: 52_000_00000000 }).unwrap();
     assert_eq!(ledger.signed_trade("three").unwrap(), Some(b"raw".to_vec()), "a retry gets the same bytes");
     assert!(ledger.is_used(&b).unwrap() && ledger.is_used(&c).unwrap(), "its coins are spent for good");
     assert!(!ledger.is_trade_held(&b, 1_110).unwrap(), "and no longer held");
@@ -205,6 +205,10 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert_eq!(ledger.traded_since(1_101).unwrap(), 0);
     assert_eq!(ledger.trades_since(1_000).unwrap(), vec![b"raw".to_vec()], "the trades we signed, for their change");
     assert!(ledger.trades_since(1_101).unwrap().is_empty());
+    let rows = ledger.trade_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].terms.as_ref().map(|k| (k.side.as_str(), k.got, k.hedge)), Some(("buy", 1_900_000, 52_000_00000000)), "its terms, for the report");
+    assert!(!ledger.held_trade_coins(1_110).unwrap().contains(&b), "a signed trade's coins aren't held by an offer");
 
     // An offer its taker replaced: its coins free at once, the offer gone; a signed trade can't be released.
     let d = "dd:3".to_string();
@@ -213,10 +217,22 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert!(!ledger.is_trade_held(&d, 1_201).unwrap(), "free again before its time");
     assert_eq!(ledger.trade_offer("four").unwrap(), None, "and nothing can be signed against it");
     assert!(ledger.hold_trade_coins("five", "{}", &[d.clone()], 1_201, 1_221).unwrap(), "so the next offer may take it");
+    assert_eq!(ledger.held_trade_coins(1_205).unwrap(), vec![d.clone()], "what live offers hold, for the report");
+    assert!(ledger.held_trade_coins(1_222).unwrap().is_empty(), "and not once they end");
     assert!(!ledger.release_trade("three").unwrap(), "a trade already signed stays");
     assert_eq!(ledger.signed_trade("three").unwrap(), Some(b"raw".to_vec()));
     assert!(!ledger.release_trade("nope").unwrap());
     drop(ledger);
     let again = SignerLedger::open(&p).unwrap();
     assert_eq!(again.signed_trade("three").unwrap(), Some(b"raw".to_vec()), "kept across a restart");
+
+    // A signed trade that can never confirm: its coins free, out of the hourly total and the trades with change, its offer gone.
+    assert!(again.abort_trade("three", &[b.clone(), c.clone()]).unwrap());
+    assert!(!again.is_used(&b).unwrap() && !again.is_used(&c).unwrap(), "its coins are free again");
+    assert_eq!(again.traded_since(1_000).unwrap(), 0, "it no longer counts towards the hourly limit");
+    assert!(again.trades_since(1_000).unwrap().is_empty());
+    assert!(again.trade_rows().unwrap().is_empty(), "nor in the report");
+    assert_eq!(again.trade_offer("three").unwrap(), None, "and it can't be signed again");
+    assert!(!again.abort_trade("three", std::slice::from_ref(&b)).unwrap(), "only once");
+    assert!(!again.abort_trade("five", std::slice::from_ref(&d)).unwrap(), "an offer never signed isn't a trade to abort");
 }

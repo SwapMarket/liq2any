@@ -285,15 +285,54 @@ pub enum Call {
     TradeCoins { side: TradeSide, give: u64 },
     /// A firm offer its taker replaced with a new one: its coins freed at once. Not a signed one.
     ReleaseTrade { id: String },
+    /// A signed trade the daemon couldn't broadcast: freed only if the chain shows it can never confirm, one of its coins spent in a
+    /// confirmed transaction of another. The daemon's word isn't enough: a trade it held back could still go out later.
+    AbortTrade { id: String },
     /// Trades: check the taker-signed trade against the offer and against our own book at its moment, then sign our inputs.
     SignTrade { id: String, tx: String, get: u64, price: u64, at: u64 },
+    /// Trades for the operator's report: by day and side, what is held or not yet confirmed, and the limits. Nothing is signed.
+    TradeReport,
     /// Every Polygon transaction signed and not yet mined, lowest nonce first, re-signed at a higher fee where the network's has
     /// risen past it. A stuck nonce would hold up everything after it, a claim included, so the daemon sends these each tick.
     PendingPolygon,
 }
 
+/// One day and side of trades, for the report. Amounts in base units: L-USDt (8 places) and sats. `edge` is what we kept over the
+/// hedge at signing, in L-USDt units, over the trades whose terms we have; `edge_unknown` counts those signed before they were kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeDay {
+    pub day: String,
+    pub side: String,
+    pub trades: u64,
+    pub usdt: u64,
+    pub sats: u64,
+    pub fee_sats: u64,
+    pub edge: i64,
+    pub edge_unknown: u64,
+}
+
+/// Trading, for the operator: every day's trades, trades not yet confirmed, coins live offers hold, and the limits with what they
+/// leave now. L-USDt amounts in base units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeReport {
+    pub days: Vec<TradeDay>,
+    pub unconfirmed: Vec<String>,
+    pub held_coins: u64,
+    pub held_usdt: u64,
+    pub held_sats: u64,
+    pub per_trade: u64,
+    pub per_hour: u64,
+    pub hour_used: u64,
+    pub live: bool,
+    pub buy_max: u64,
+    pub sell_max: u64,
+    pub buy_spread_bps: u32,
+    pub sell_spread_bps: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
+    TradeReport(TradeReport),
     Identity { liquid_address: String, polygon: String, fee_coin_sats: u64 },
     SwapKey { key: CompressedKey },
     Held(bool),
@@ -743,6 +782,15 @@ impl Signer {
             ),
             None => (0, 0),
         };
+        // No more than a firm offer would allow: the limit per trade and what is left of the hour's, both in L-USDt. A sale's
+        // size moves with the price while the taker deposits, so its cap in sats keeps 2% in hand.
+        let hour = self.ledger.traded_since(now.saturating_sub(3_600)).map_err(|e| e.to_string())?;
+        let limit = t.max_per_trade.min(self.limits.max_per_swap.saturating_mul(100)).min(t.max_per_hour.saturating_sub(hour));
+        let buy_max = buy_max.min(limit);
+        let sell_max = match top.as_ref().and_then(|top| top.mid()) {
+            Some(mid) if mid > 0 => sell_max.min(u64::try_from(u128::from(limit) * 100_000_000 * 98 / 100 / u128::from(mid)).unwrap_or(u64::MAX)),
+            _ => 0,
+        };
         Ok(Reply::TradeTerms { buy_spread_bps: t.buy_spread_bps, sell_spread_bps: t.sell_spread_bps, max_per_trade: t.max_per_trade, live: top.is_some(), buy_max, sell_max })
     }
 
@@ -780,11 +828,16 @@ impl Signer {
             TradeSide::Sell => (usdt(), get + get / 50),
         };
         let fee = trade::trade_fee(8, 6);
-        let mut free = vec![];
+        let (mut free, mut held) = (vec![], 0u64);
         let usable = self.trade_usable()?;
         for c in self.payable_coins()? {
-            if usable(&c) && !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
+            if !usable(&c) {
+                continue;
+            }
+            if !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
                 free.push(c);
+            } else if c.secrets.asset == asset {
+                held = held.saturating_add(c.secrets.value);
             }
         }
         // The smallest coins first, combined until they cover it with the margin (the user's decision, 2026-12-02): each trade
@@ -818,6 +871,13 @@ impl Signer {
             _ => pick_from(&free, true, &wants).ok_or(Stop::Refused(Refusal::TradeNoFreeCoins))?,
         };
         if chosen.len() > liq2any_rfq::rules::MAX_TRADE_COINS {
+            return Err(Stop::Refused(Refusal::TradeNoFreeCoins));
+        }
+        // Firm offers cost a taker nothing, so with others already out, no more than half our coins of this asset are held at
+        // once: many keys asking together can't hold them all and take our offer down (audit H-1, 2026-12-03).
+        let total = free.iter().filter(|c| c.secrets.asset == asset).map(|c| c.secrets.value).fold(held, u64::saturating_add);
+        let taking: u64 = chosen.iter().filter(|c| c.secrets.asset == asset).map(|c| c.secrets.value).sum();
+        if held > 0 && held.saturating_add(taking) > total / 2 {
             return Err(Stop::Refused(Refusal::TradeNoFreeCoins));
         }
         let id = hex(&liquid::random32()?);
@@ -906,13 +966,123 @@ impl Signer {
         }
         let wallets = self.wallets()?;
         let ours: Vec<_> = mine.iter().map(|c| c.coin.outpoint).collect();
+        // The taker's signatures, verified: nothing is committed for a trade no node would take.
+        trade::check_signed(&tx, &utxos, &ours, self.genesis).map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
         // Sign a copy first: the record is committed before any signature can leave.
         let mut signed_tx = tx.clone();
         trade::sign(&mut signed_tx, &utxos, &ours, |s| Self::key_for(&wallets, s), self.genesis)?;
         let raw = serialize(&signed_tx);
-        self.ledger.commit_trade(id, now_secs(), Self::trade_size(side, give, get), &raw, &outpoints).map_err(|e| e.to_string())?;
+        let kept = liq2any_maker_core::store::TradeTerms {
+            side: match side {
+                TradeSide::Buy => "buy".into(),
+                TradeSide::Sell => "sell".into(),
+            },
+            give,
+            got: get,
+            // What the transaction pays, its last output: the offer's fee is only the most it may.
+            fee: signed_tx.output.last().and_then(|o| o.value.explicit()).unwrap_or(fee),
+            hedge,
+        };
+        self.ledger.commit_trade(id, now_secs(), Self::trade_size(side, give, get), &raw, &outpoints, &kept).map_err(|e| e.to_string())?;
         tx = signed_tx;
         Ok(Reply::SignedTrade(serialize_hex(&tx)))
+    }
+
+    fn trade_report(&self) -> Outcome {
+        let (t, _) = self.trading()?;
+        let now = now_secs();
+        let mut days: Vec<TradeDay> = vec![];
+        let mut unconfirmed = vec![];
+        for row in self.ledger.trade_rows().map_err(|e| e.to_string())? {
+            let day = liq2any_maker_core::store::day_of(row.at_secs);
+            // Signed before their terms were kept: the side and the L-BTC from the offer, if it is still there.
+            let terms = row.terms.clone();
+            let side = terms.as_ref().map_or("?".to_string(), |k| k.side.clone());
+            let (sats, fee) = match &terms {
+                Some(k) if k.side == "buy" => (k.got, k.fee),
+                Some(k) => (k.give, k.fee),
+                None => (0, 0),
+            };
+            // What we kept over the hedge at the moment of signing, in L-USDt base units.
+            let edge = terms.as_ref().map(|k| {
+                let worth = |sats: u64| (u128::from(sats) * u128::from(k.hedge) / 100_000_000) as i64;
+                if k.side == "buy" { k.give as i64 - worth(k.got) } else { worth(k.give) - k.got as i64 }
+            });
+            let line = match days.iter_mut().find(|d| d.day == day && d.side == side) {
+                Some(d) => d,
+                None => {
+                    days.push(TradeDay { day: day.clone(), side: side.clone(), ..Default::default() });
+                    days.last_mut().expect("just pushed")
+                }
+            };
+            line.trades += 1;
+            line.usdt += row.usdt;
+            line.sats += sats;
+            line.fee_sats += fee;
+            if let Some(e) = edge {
+                line.edge += e;
+            } else {
+                line.edge_unknown += 1;
+            }
+            // Signed in the last two days and not yet in a block: a trade still in flight, or one that failed to go out.
+            if row.at_secs + 2 * 86_400 >= now {
+                if let Ok(tx) = deserialize::<LiquidTx>(&row.raw_tx) {
+                    if !self.chain.is_confirmed(&tx.txid()).unwrap_or(false) {
+                        unconfirmed.push(format!("{} signed {}", tx.txid(), liq2any_maker_core::store::day_of(row.at_secs)));
+                    }
+                }
+            }
+        }
+        let held = self.ledger.held_trade_coins(now).map_err(|e| e.to_string())?;
+        let (mut held_usdt, mut held_sats) = (0u64, 0u64);
+        for c in self.payable_coins()? {
+            if held.contains(&outpoint_text(&c)) {
+                if c.secrets.asset == usdt() {
+                    held_usdt += c.secrets.value;
+                } else if c.secrets.asset == liquid::lbtc() {
+                    held_sats += c.secrets.value;
+                }
+            }
+        }
+        let Reply::TradeTerms { buy_max, sell_max, live, .. } = self.trade_terms()? else { return Err("trade terms".to_string().into()) };
+        Ok(Reply::TradeReport(TradeReport {
+            days,
+            unconfirmed,
+            held_coins: held.len() as u64,
+            held_usdt,
+            held_sats,
+            per_trade: t.max_per_trade.min(self.limits.max_per_swap.saturating_mul(100)),
+            per_hour: t.max_per_hour,
+            hour_used: self.ledger.traded_since(now.saturating_sub(3_600)).map_err(|e| e.to_string())?,
+            live,
+            buy_max,
+            sell_max,
+            buy_spread_bps: t.buy_spread_bps,
+            sell_spread_bps: t.sell_spread_bps,
+        }))
+    }
+
+    /// `Held(false)`: freed, or nothing to free. `Held(true)`: the trade may still confirm, so its coins stay used.
+    fn abort_trade(&self, id: &str) -> Outcome {
+        let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? else { return Ok(Reply::Held(false)) };
+        let tx: LiquidTx = deserialize(&raw).map_err(|e| e.to_string())?;
+        let txid = tx.txid();
+        let mut dead = false;
+        for input in &tx.input {
+            if let Some(other) = self.chain.spender(&input.previous_output)? {
+                if other.txid() != txid && self.chain.is_confirmed(&other.txid())? {
+                    dead = true;
+                    break;
+                }
+            }
+        }
+        if !dead {
+            return Ok(Reply::Held(true));
+        }
+        let spends: Vec<String> = tx.input.iter().map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout)).collect();
+        self.ledger.abort_trade(id, &spends).map_err(|e| e.to_string())?;
+        eprintln!("trade {id} ({txid}) can never confirm: its coins are free again");
+        Ok(Reply::Held(false))
     }
 
     /// What we can lock now: the USDT0 held, and with a vault, no more than its window still allows.
@@ -1591,6 +1761,8 @@ impl Signer {
             Call::TradeCoins { side, give } => self.trade_coins(*side, *give),
             Call::ReleaseTrade { id } => self.ledger.release_trade(id).map(|_| Reply::Nothing).map_err(|e| Stop::Failed(e.to_string())),
             Call::SignTrade { id, tx, get, price, at } => self.sign_trade(id, tx, *get, *price, *at),
+            Call::AbortTrade { id } => self.abort_trade(id),
+            Call::TradeReport => self.trade_report(),
             Call::Balances => self.balances(),
             Call::PrepareClaim { terms } => self.prepare_claim(terms),
             Call::StoreAdaptor { terms, taker_nonce, taker_share } => self.store_adaptor(terms, taker_nonce, taker_share),

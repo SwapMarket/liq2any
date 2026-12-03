@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use liq2any_chain::esplora::*;
 use liq2any_chain::liquid::*;
-use liq2any_chain::trade::{build, maker_check, secrets_open, sign, trade_fee, Side, Terms};
+use liq2any_chain::trade::{build, check_signed, maker_check, secrets_open, sign, trade_fee, Side, Terms};
 use serde_json::Value as Json;
 use simplicityhl::elements::encode::serialize_hex;
 use simplicityhl::elements::secp256k1_zkp::SecretKey;
@@ -204,6 +204,29 @@ fn a_trade_confirms_whole_and_a_cancel_or_the_trade_wins_the_race() {
         genesis,
     )
     .unwrap();
+    // The maker verifies the taker's signatures before it signs (audit C-1): a real one passes, anything else doesn't.
+    check_signed(&tx, &utxos, &maker_outpoints, genesis).expect("the taker's real signatures verify");
+    let with_witness = |change: &dyn Fn(&mut Vec<Vec<u8>>)| {
+        let mut bad = tx.clone();
+        let mut items: Vec<Vec<u8>> = bad.input[0].witness.script_witness.iter().map(|i| i.to_vec()).collect();
+        change(&mut items);
+        bad.input[0].witness.script_witness = simplicityhl::elements::Witness::from_slice(&items);
+        bad
+    };
+    for (what, bad) in [
+        ("garbage", with_witness(&|w| w[0] = vec![7; 65])),
+        ("one bit flipped", with_witness(&|w| w[0][10] ^= 1)),
+        ("SIGHASH_ALL dropped, so another sighash", with_witness(&|w| { w[0].pop(); })),
+        ("ANYONECANPAY", with_witness(&|w| w[0][64] = 0x81)),
+        ("an annex added", with_witness(&|w| w.push(vec![0x50]))),
+        ("none", with_witness(&|w| w.clear())),
+    ] {
+        assert!(check_signed(&bad, &utxos, &maker_outpoints, genesis).is_err(), "{what} passed as the taker's signature");
+    }
+    let mut other_terms = tx.clone();
+    other_terms.output[0].nonce = other_terms.output[1].nonce;
+    assert!(check_signed(&other_terms, &utxos, &maker_outpoints, genesis).is_err(), "a signature for another transaction passed");
+    assert!(check_signed(&tx, &utxos, &[], genesis).is_err(), "the maker's unsigned inputs passed as signed");
     let half = accepts(&tx);
     assert!(
         !half[0]["allowed"].as_bool().unwrap(),

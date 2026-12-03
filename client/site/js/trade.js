@@ -539,8 +539,9 @@ export function tradeView() {
   keepWatching();
   const { h } = ctx;
   const t = load();
+  let title = t.side === 'buy' ? 'L-USDt → L-BTC' : 'L-BTC → L-USDt';
   const card = (...children) => {
-    const el = h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, t.side === 'buy' ? 'L-USDt → L-BTC' : 'L-BTC → L-USDt'), ...children,
+    const el = h('div', { class: 'card trade', id: 'trade' }, h('h2', {}, title), ...children,
       working === t.id && h('p', { class: 'status spin', id: 'trade-working' }, 'Working on it…'));
     if (working === t.id) for (const b of el.querySelectorAll('button')) b.disabled = true;
     return el;
@@ -567,7 +568,6 @@ export function tradeView() {
     }
   };
   const extraNote = t.extra && h('p', { class: 'note', id: 'trade-extra' }, `${fmt(t.side, t.extra)} more than the trade's amount arrived: it comes back to your address with the trade.`);
-  const giveBack = t.state === 'ready' && h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address');
 
   const head = h('p', { class: 'note' }, `${t.side === 'buy' ? 'Buying L-BTC' : 'Selling L-BTC'}: ${fmt(t.side, t.give)} → your address ${t.to.slice(0, 10)}…${t.to.slice(-6)}`);
   // The one-time address, to copy or scan, as a swap's pay address is shown.
@@ -577,18 +577,29 @@ export function tradeView() {
     return card(head, ctx.tradeRecovery(t, () => save({ ...load(), recoverySaved: true })),
       h('button', { class: 'btn quiet', onclick: () => forget() }, 'Cancel. Nothing was sent'), status);
   }
-  // Coins seen in the mempool: the next step already, priced live from the best maker's spread, its Swap off until they confirm.
+  // What both review cards show: the trade's facts, with `last` as the final row. The buttons go after everything else.
+  const row = (label, value, attrs = {}) => h('div', {}, h('dt', {}, label), h('dd', attrs, value));
+  const facts = (p, maker, last) => h('dl', { class: 'facts' },
+    row('You send', fmt(t.side, t.give)),
+    row('You receive', p ? `${maker ? '' : '≈ '}${fmtGet(t.side, p.get)}` : 'No live price', { id: 'trade-get' }),
+    p && row('Price', `${usd(p.rate)} L-USDt per L-BTC`, { id: 'trade-rate' }),
+    maker && row('Maker', `${maker.slice(0, 8)}…${maker.slice(-6)}`, { class: 'mono' }),
+    row('Paid to', `${t.to.slice(0, 10)}…${t.to.slice(-6)}`, { class: 'mono' }),
+    row('Network fee', 'Paid by the maker'),
+    row('If the maker never completes it', 'The page cancels it after 30 s and returns your coins'),
+    last);
+  // Coins seen in the mempool: the review already, priced live from the best maker's spread, Accept off until they confirm.
   if (t.state === 'deposit' && t.seen && !t.arrived) {
+    title = 'Review the trade';
     const best = bestMaker(t.side, BigInt(t.give));
     const p = best && priceFor(t.side, BigInt(t.give), best.spread_bps);
-    return card(head, book,
-      h('p', { class: 'big', id: 'trade-price' }, p ? `You get ≈ ${fmtGet(t.side, p.get)}` : 'Waiting for a live price…'),
-      h('button', { class: 'btn', id: 'trade-accept', disabled: true }, 'Swap: waiting for 1 confirmation'),
-      h('p', { class: 'status spin', id: 'trade-seen' }, nextBlock.trade !== t.id || !nextBlock.at
-        ? 'Your coins are in the mempool: waiting for 1 confirmation.'
-        : nextBlock.at > Date.now()
-          ? `Your coins are in the mempool: waiting for 1 confirmation, in about ${Math.ceil((nextBlock.at - Date.now()) / 1000)} s, with the next block.`
-          : 'Your coins are in the mempool: waiting for 1 confirmation. The next block is due now.'), status);
+    const due = nextBlock.trade !== t.id || !nextBlock.at ? 'waiting for 1 confirmation'
+      : nextBlock.at > Date.now() ? `waiting for 1 confirmation, in about ${Math.ceil((nextBlock.at - Date.now()) / 1000)} s`
+        : 'waiting for 1 confirmation, due now';
+    return card(facts(p, null, row('Your coins', h('span', { id: 'trade-seen' }, `In the mempool, ${due}`))),
+      h('p', { class: 'note' }, "Once they confirm, the maker makes a firm offer, and the price follows Bitfinex's book until you accept."),
+      status,
+      h('button', { class: 'btn', id: 'trade-accept', disabled: true }, 'Accept: waiting for 1 confirmation'));
   }
   if (t.state === 'deposit') {
     const amount = (t.side === 'buy' ? show(t.give, 8) : btc(t.give)).replaceAll(',', '');
@@ -619,7 +630,7 @@ export function tradeView() {
   }
   if (t.state === 'no-offer') {
     const again = (t.asks ?? 0) < MAX_ASKS;
-    return card(head, h('p', { class: 'warn', id: 'trade-no-offer' }, `${t.why ?? 'The maker gave no firm offer.'} Your coins are at the one-time address: ${again ? 'take them back, or ask again' : 'take them back'}.`),
+    return card(head, h('p', { class: 'warn', id: 'trade-no-offer' }, `${(t.why ?? 'The maker gave no firm offer.').replace(/([^.!?])$/, '$1.')} Your coins are at the one-time address: ${again ? 'take them back, or ask again' : 'take them back'}.`),
       h('button', { class: 'btn', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Return my coins to my address'),
       again && h('button', { class: 'btn quiet', id: 'trade-again', onclick: run(() => save({ ...t, state: 'funded' })) }, 'Ask again'), status);
   }
@@ -627,11 +638,14 @@ export function tradeView() {
     const left = Math.max(0, Math.ceil(confirmLeft(t) / 1000));
     const p = priceFor(t.side, BigInt(t.give), t.spread);
     const drawn = Date.now();
-    return card(head, book,
-      h('p', { class: 'big', id: 'trade-price' }, p ? `You get ${fmtGet(t.side, p.get)}` : 'No live price: swapping is off until the book is back.'), extraNote,
-      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: run(() => accept(t, { price: p, drawn })) }, p ? `Swap: ${fmt(t.side, t.give)} for ${fmtGet(t.side, p.get)} (${left})` : 'No live price'),
-      h('p', { class: 'note' }, "The price follows Bitfinex's book until you press, and is then fixed: the swap can't be taken back. The maker completes it within 30 seconds, or the page cancels it."),
-      giveBack, status);
+    // Laid out as a swap's quote is reviewed: the facts and notes, then Accept or Cancel, last.
+    title = 'Review the trade';
+    return card(facts(p, t.maker, row('Offer holds for', p ? `${left} s` : 'Paused: no live price', { id: 'trade-left' })),
+      extraNote,
+      h('p', { class: 'note' }, "The price follows Bitfinex's book until you accept. Then it's fixed, and the trade can't be taken back."),
+      status,
+      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: run(() => accept(t, { price: p, drawn })) }, p ? 'Accept' : 'No live price'),
+      h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(t, false)) }, 'Cancel and return my coins'));
   }
   if (t.state === 'restoring') {
     return card(head, h('p', { class: 'status spin', id: 'trade-restoring' }, 'Restored from its recovery file. Looking up its one-time address on the chain…'));

@@ -1707,7 +1707,7 @@ async function tradeFunded(side, typed, beforeConfirm = async () => {}, extra = 
   await Promise.race([seen.waitFor({ timeout: 30000 }), page.waitForFunction((key) => JSON.parse(localStorage.getItem(key))?.state !== 'deposit', `liq2any.trade.${env.NETWORK_NAME}`, { timeout: 30000 })]);
   if (await seen.isVisible()) {
     // The button, read at once with the message: off. The suite's miner may confirm the coins any moment after, which is fine.
-    if (!(await page.locator('#trade-accept', { hasText: 'waiting for 1 confirmation' }).isDisabled())) throw new Error('Swap could be pressed with the coins unconfirmed');
+    if (!(await page.locator('#trade-accept', { hasText: 'waiting for 1 confirmation' }).isDisabled())) throw new Error('Accept could be pressed with the coins unconfirmed');
     seenOnce = true;
   }
   await beforeConfirm();
@@ -1761,8 +1761,8 @@ async function trades() {
     const { page, to, give, file } = await tradeFunded(side, typed, async () => {}, extra);
     if (extra) await page.locator('#trade-extra', { hasText: 'comes back to your address with the trade' }).waitFor({ timeout: 30000 });
     await tradeOffered(page, side);
-    // Read and pressed at once, in the page: the button is drawn again each second, with the price then.
-    const label = await page.locator('#trade-accept').evaluate((b) => { const text = b.innerText; b.click(); return text; });
+    // Read and pressed at once, in the page: the card is drawn again each second, with the price then.
+    const label = await page.locator('#trade-accept').evaluate((b) => { const text = document.getElementById('trade-get').innerText; b.click(); return text; });
     await page.locator('#trade-done').waitFor({ timeout: 30000 });
     await page.screenshot({ path: path.join(shots, `trade-${side}-done.png`) });
     const t = await tradeOf(page);
@@ -1774,8 +1774,8 @@ async function trades() {
     // What was signed is what the button said when pressed: L-BTC to 8 places, L-USDt to cents, rounded down.
     const got = BigInt(t.signed.get);
     const shown = side === 'buy' ? `${got / 100000000n}.${(got % 100000000n).toString().padStart(8, '0')}` : `${got / 100000000n}.${((got % 100000000n) / 1000000n).toString().padStart(2, '0')}`;
-    if (!label.toUpperCase().includes(shown)) throw new Error(`signed ${shown}, but the button said "${label}"`);
-    step(`${side}: signed exactly the amount on the button`);
+    if (!label.toUpperCase().includes(shown)) throw new Error(`signed ${shown}, but the review said "${label}"`);
+    step(`${side}: signed exactly the amount the review showed`);
     // The explorer's link shows the taker's outputs in the clear: the amount it got among them.
     const href = await page.locator('.explorer-trade').getAttribute('href');
     if (!href.includes(`/tx/${t.signed.txid}#blinded=${t.signed.get},`) && !href.includes(`,${t.signed.get},`)) throw new Error(`the explorer link doesn't unblind ${t.signed.get}: ${href}`);
@@ -1865,12 +1865,12 @@ async function trades() {
   }
 
   if (!seenOnce) throw new Error('no deposit was ever seen in the mempool before it confirmed');
-  step('a deposit in the mempool showed the price screen, its Swap off until it confirmed');
+  step('a deposit in the mempool showed the review, its Accept off until it confirmed');
 
-  // A taker who never presses Swap: one offer, 30 seconds counted down on the button, then only the refund.
+  // A taker who never accepts: one offer, 30 seconds counted down on the review, then only the refund.
   {
     const { page, to, give } = await tradeFunded('sell', '0.0002');
-    await page.locator('#trade-accept', { hasText: /\(\d+\)$/ }).waitFor({ timeout: 30000 });
+    await page.locator('#trade-left', { hasText: /^\d+ s$/ }).waitFor({ timeout: 30000 });
     await page.locator('#trade-no-offer', { hasText: "wasn't confirmed in time" }).waitFor({ timeout: 120000 });
     const t = await tradeOf(page);
     if (t.asks !== 1) throw new Error(`${t.asks} offers asked for`);

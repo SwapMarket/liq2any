@@ -184,6 +184,9 @@ pub struct Handler {
     /// Set when a swap is accepted or a trade goes out: balances are read again at once, and the offers republished with them,
     /// rather than at the next reading (the user's decision, 2026-12-02).
     refresh: Arc<AtomicBool>,
+    /// Signed trades whose broadcast failed, by the signer's id: when first failed and when last tried. The signer frees one once
+    /// the chain shows it can never confirm (audit C-1, 2026-12-03).
+    dead_trades: Vec<(String, u64, u64)>,
 }
 
 /// A firm trade offer we sent: who asked, which way, the signer's id for it, and the offer, which the trade is rebuilt from.
@@ -254,6 +257,7 @@ impl Handler {
             fees: None,
             trades: HashMap::new(),
             refresh: Arc::new(AtomicBool::new(false)),
+            dead_trades: vec![],
         })
     }
 
@@ -417,6 +421,7 @@ impl Handler {
     /// The trade offer, published beside the swap offer only while the signer trades and its book is live.
     pub fn trade_offer(&mut self, now: u64) -> Option<Event> {
         let t = self.cfg.trade.clone()?;
+        self.retry_dead_trades(now);
         let Ok(Reply::TradeTerms { buy_spread_bps, sell_spread_bps, live: true, buy_max, sell_max, .. }) = self.signer.call(&Call::TradeTerms) else {
             return None;
         };
@@ -439,6 +444,27 @@ impl Handler {
             relays: self.cfg.relays.clone(),
         };
         wrap::trade_offer_event(&self.keys, &offer, now, self.cfg.offer_ttl_secs).ok()
+    }
+
+    /// Each failed trade, once a minute: the signer frees it once a conflicting spend of one of its coins has confirmed. One that
+    /// stays neither confirmed nor freed for a day is left for the operator, loudly.
+    fn retry_dead_trades(&mut self, now: u64) {
+        let mut keep = vec![];
+        for (id, since, tried) in std::mem::take(&mut self.dead_trades) {
+            if now < tried + 60 {
+                keep.push((id, since, tried));
+                continue;
+            }
+            match self.signer.call(&Call::AbortTrade { id: id.clone() }) {
+                Ok(Reply::Held(false)) => {
+                    println!("trade {id}: it can never confirm, so its coins are free again");
+                    self.refresh.store(true, Ordering::SeqCst);
+                }
+                _ if now > since + 86_400 => eprintln!("rfq: ATTENTION trade {id} was signed, failed to broadcast and still holds our coins after a day: check it by hand"),
+                _ => keep.push((id, since, now)),
+            }
+        }
+        self.dead_trades = keep;
     }
 
     /// A signed trade declined: said to the taker, and in our log, since the taker's page then waits for nothing.
@@ -464,11 +490,13 @@ impl Handler {
         if self.store.paused().unwrap_or(false) {
             return self.reject(sender, id, "this maker is paused and takes no new trades for now", now);
         }
-        // Asking again for an offer it didn't confirm: that offer's coins are freed first. Only the taker it was made to can.
-        if let Some(old) = p.replaces.as_ref().and_then(|r| self.trades.get(r).filter(|h| h.asker == *sender).map(|h| (r.clone(), h.signer_id.clone()))) {
-            if matches!(self.signer.call(&Call::ReleaseTrade { id: old.1 }), Ok(Reply::Nothing)) {
-                self.trades.remove(&old.0);
-                println!("trade offer {} replaced by its taker: its coins are free again", old.0);
+        // One firm offer per taker at a time (audit H-1, 2026-12-03): asking again frees its earlier offers' coins first, named in
+        // `replaces` or not, so one key can't hold batch after batch of our coins. Only the taker they were made to can.
+        let old: Vec<(String, String)> = self.trades.iter().filter(|(_, h)| h.asker == *sender).map(|(r, h)| (r.clone(), h.signer_id.clone())).collect();
+        for (rumor, signer_id) in old {
+            if matches!(self.signer.call(&Call::ReleaseTrade { id: signer_id }), Ok(Reply::Nothing)) {
+                self.trades.remove(&rumor);
+                println!("trade offer {rumor} replaced by its taker: its coins are free again");
             }
         }
         let ready = match self.signer.call(&Call::TradeCoins { side: p.side, give: p.give.0 }) {
@@ -505,13 +533,14 @@ impl Handler {
             Ok(tx) => tx,
             Err(e) => return self.decline(sender, id, &format!("declined: {e}"), now),
         };
-        let call = Call::SignTrade { id: held.signer_id, tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, price: t.price.0, at: t.at };
+        let call = Call::SignTrade { id: held.signer_id.clone(), tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, price: t.price.0, at: t.at };
         let raw = match self.signer.call(&call) {
             Ok(Reply::SignedTrade(raw)) => raw,
             Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.decline(sender, id, "this maker's record of the book has a gap at that moment; not traded", now),
             other => {
+                // The detail stays in our log: it would tell a prober about our signer and our book (audit L-2).
                 eprintln!("rfq: trade refused by the signer: {other:?}");
-                return self.decline(sender, id, &format!("declined: {other:?}"), now);
+                return self.decline(sender, id, "this maker's signer refused the trade", now);
             }
         };
         let tx: simplicityhl::elements::Transaction = match from_hex(&raw).ok().and_then(|b| simplicityhl::elements::encode::deserialize(&b).ok()) {
@@ -521,7 +550,10 @@ impl Handler {
         let txid = match self.chain.broadcast(&tx) {
             Ok(txid) => txid,
             Err(e) => {
-                eprintln!("rfq: trade broadcast refused: {e}");
+                // Signed and committed, so our coins stay used until the signer sees from the chain that it can never confirm.
+                eprintln!("rfq: ATTENTION trade {} signed but its broadcast was refused ({e}); its coins stay used until a conflicting spend confirms", held.signer_id);
+                self.dead_trades.push((held.signer_id.clone(), now, now));
+                self.trades.remove(&t.ready_event);
                 return self.decline(sender, id, "the trade couldn't be broadcast: the taker's coins were spent first, or it expired", now);
             }
         };
