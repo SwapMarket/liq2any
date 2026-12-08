@@ -4,7 +4,7 @@
  "ledger": "signer.db",
  "keys_dir": "keys",
  "liquid": {
-  "Esplora": "https://blockstream.info/liquid/api"
+  "Esplora": ["https://blockstream.info/liquid/api", "https://liquid.network/api", "https://liquid.bullbitcoin.com/api"]
  },
  "polygon": {
   "rpc": "https://polygon-bor-rpc.publicnode.com",

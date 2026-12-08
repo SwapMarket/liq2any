@@ -79,8 +79,32 @@ const POL_KEPT_PER_P2L_LOCK: u128 = 500_000_000_000_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LiquidSource {
-    Esplora(String),
+    /// One Esplora API, or several serving the same chain, tried in turn (`esplora::Hosts`).
+    Esplora(Urls),
     Node { cli: String, args: Vec<String> },
+}
+
+/// A URL, or a list of them: a config written for one still reads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Urls {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Urls {
+    pub fn list(&self) -> Vec<String> {
+        match self {
+            Urls::One(u) => vec![u.clone()],
+            Urls::Many(list) => list.clone(),
+        }
+    }
+}
+
+impl From<&str> for Urls {
+    fn from(u: &str) -> Self {
+        Urls::One(u.to_string())
+    }
 }
 
 /// Polygon settings. On a test network the escrow and token come from here; on mainnet they are pinned in the code, and
@@ -515,7 +539,7 @@ impl Signer {
             );
         }
         let chain = match &cfg.liquid {
-            LiquidSource::Esplora(url) => Esplora::Http(url.clone()),
+            LiquidSource::Esplora(urls) => Esplora::http(urls.list()),
             LiquidSource::Node { cli, args } => Esplora::Node(Rpc { cli: cli.clone(), args: args.clone() }),
         };
         let polygon = PolygonRpc::new(&cfg.polygon.rpc);

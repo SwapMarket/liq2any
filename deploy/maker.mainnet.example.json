@@ -29,10 +29,10 @@
   "urgent_blocks": 60
  },
  "liquid": {
-  "Esplora": "https://blockstream.info/liquid/api"
+  "Esplora": ["https://blockstream.info/liquid/api", "https://liquid.bullbitcoin.com/api", "https://liquid.network/api"]
  },
  "second_liquid": {
-  "Esplora": "https://liquid.network/api"
+  "Esplora": ["https://liquid.network/api", "https://liquid.bullbitcoin.com/api", "https://blockstream.info/liquid/api"]
  },
  "polygon": {
   "rpc": "https://polygon-bor-rpc.publicnode.com",

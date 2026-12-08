@@ -37,7 +37,7 @@ pub fn backoff(retry_after: Option<&str>, in_a_row: u32) -> std::time::Duration 
     std::time::Duration::from_secs(asked.unwrap_or(doubling).clamp(1, 300))
 }
 
-fn get(url: &str) -> Res<String> {
+fn get_tries(url: &str, tries: u32) -> Res<String> {
     let host = host_of(url);
     let mut last = String::new();
     // A host that asked us to slow down is left alone until its pause ends: every request to it fails at once meanwhile, rather
@@ -49,8 +49,8 @@ fn get(url: &str) -> Res<String> {
             return Err(format!("GET {url}: rate limited, pausing {}s more", (until - now).as_secs()));
         }
     }
-    // Three tries, a second apart: a host that keeps failing costs a minute at most, not two.
-    for _ in 0..3 {
+    // A few tries, a second apart: a host that keeps failing costs a minute at most, not two. With other hosts to turn to, one.
+    for _ in 0..tries.max(1) {
         match ureq::get(url).timeout(std::time::Duration::from_secs(20)).call() {
             Ok(r) => {
                 if let Ok(mut c) = cooldowns().lock() {
@@ -109,17 +109,69 @@ impl Rpc {
     }
 }
 
-/// Where chain data comes from: a public Esplora API, or a local node.
+/// One or more Esplora APIs serving the same chain, tried in turn: the last one that answered first, then the others. One that
+/// fails, or is in its 429 pause, is passed over for the next, and whichever answers is kept for the next request (the user's
+/// decision, 2026-12-08: liquid.network reset connections from a maker's machine and a taker's for hours).
+#[derive(Clone)]
+pub struct Hosts {
+    list: Vec<String>,
+    preferred: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Hosts {
+    pub fn new(list: Vec<String>) -> Self {
+        let list = list.into_iter().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).collect();
+        Self { list, preferred: Default::default() }
+    }
+
+    pub fn urls(&self) -> &[String] {
+        &self.list
+    }
+
+    /// Each in turn from the preferred one, until one answers. With several, one try each, so a failing host costs one request;
+    /// with one, its usual tries.
+    fn try_each<T>(&self, mut once: impl FnMut(&str, u32) -> Res<T>) -> Res<T> {
+        use std::sync::atomic::Ordering;
+        let n = self.list.len();
+        if n == 0 {
+            return Err("no Esplora API configured".into());
+        }
+        let start = self.preferred.load(Ordering::Relaxed) % n;
+        let mut failed = vec![];
+        for i in 0..n {
+            let k = (start + i) % n;
+            match once(&self.list[k], if n == 1 { 3 } else { 1 }) {
+                Ok(v) => {
+                    self.preferred.store(k, Ordering::Relaxed);
+                    return Ok(v);
+                }
+                Err(e) => failed.push(e),
+            }
+        }
+        Err(failed.join("; "))
+    }
+
+    fn get(&self, path: &str) -> Res<String> {
+        self.try_each(|base, tries| get_tries(&format!("{base}{path}"), tries))
+    }
+}
+
+/// Where chain data comes from: one or more public Esplora APIs, or a local node.
 #[derive(Clone)]
 pub enum Esplora {
-    Http(String),
+    Http(Hosts),
     Node(Rpc),
 }
 
 impl Esplora {
+    /// Esplora APIs, tried in turn.
+    pub fn http(urls: Vec<String>) -> Self {
+        Esplora::Http(Hosts::new(urls))
+    }
+
     pub fn tip(&self) -> Res<u32> {
         match self {
-            Esplora::Http(u) => get(&format!("{u}/blocks/tip/height"))?.trim().parse().map_err(|e| format!("tip: {e}")),
+            Esplora::Http(u) => u.get("/blocks/tip/height")?.trim().parse().map_err(|e| format!("tip: {e}")),
             Esplora::Node(n) => n.call(&["getblockcount"])?.parse().map_err(|e| format!("tip: {e}")),
         }
     }
@@ -128,9 +180,9 @@ impl Esplora {
     pub fn tip_time(&self) -> Res<u64> {
         match self {
             Esplora::Http(u) => {
-                let hash = get(&format!("{u}/blocks/tip/hash"))?;
+                let hash = u.get("/blocks/tip/hash")?;
                 let block: Json =
-                    serde_json::from_str(&get(&format!("{u}/block/{}", hash.trim()))?).map_err(|e| e.to_string())?;
+                    serde_json::from_str(&u.get(&format!("/block/{}", hash.trim()))?).map_err(|e| e.to_string())?;
                 block["timestamp"].as_u64().ok_or_else(|| "block timestamp".to_string())
             }
             Esplora::Node(n) => {
@@ -143,7 +195,7 @@ impl Esplora {
     /// The block hash at a height, to notice the chain changing underneath us.
     pub fn block_hash(&self, height: u32) -> Res<String> {
         match self {
-            Esplora::Http(u) => Ok(get(&format!("{u}/block-height/{height}"))?.trim().to_string()),
+            Esplora::Http(u) => Ok(u.get(&format!("/block-height/{height}"))?.trim().to_string()),
             Esplora::Node(n) => n.call(&["getblockhash", &height.to_string()]),
         }
     }
@@ -153,7 +205,7 @@ impl Esplora {
         match self {
             Esplora::Http(u) => {
                 let status: Json =
-                    serde_json::from_str(&get(&format!("{u}/tx/{txid}/status"))?).map_err(|e| e.to_string())?;
+                    serde_json::from_str(&u.get(&format!("/tx/{txid}/status"))?).map_err(|e| e.to_string())?;
                 Ok(status["confirmed"].as_bool() == Some(true))
             }
             Esplora::Node(n) => {
@@ -165,7 +217,7 @@ impl Esplora {
 
     pub fn genesis(&self) -> Res<String> {
         match self {
-            Esplora::Http(u) => Ok(get(&format!("{u}/block-height/0"))?.trim().to_string()),
+            Esplora::Http(u) => Ok(u.get("/block-height/0")?.trim().to_string()),
             Esplora::Node(n) => n.call(&["getblockhash", "0"]),
         }
     }
@@ -195,7 +247,7 @@ impl Esplora {
 
     fn fetch_tx(&self, txid: &Txid) -> Res<Transaction> {
         let hex = match self {
-            Esplora::Http(u) => get(&format!("{u}/tx/{txid}/hex"))?,
+            Esplora::Http(u) => u.get(&format!("/tx/{txid}/hex"))?,
             Esplora::Node(n) => n.call(&["getrawtransaction", &txid.to_string()])?,
         };
         deserialize(&unhex(hex.trim())?).map_err(|e| format!("decode tx: {e}"))
@@ -203,18 +255,19 @@ impl Esplora {
 
     pub fn broadcast(&self, tx: &Transaction) -> Res<Txid> {
         match self {
-            Esplora::Http(u) => {
-                let url = format!("{u}/tx");
+            // To each in turn until one takes it: one that refuses may not have seen a parent yet, or be unreachable.
+            Esplora::Http(u) => u.try_each(|base, _| {
+                let url = format!("{base}/tx");
                 match ureq::post(&url).timeout(std::time::Duration::from_secs(30)).send_string(&serialize_hex(tx)) {
                     Ok(r) => {
                         Txid::from_str(r.into_string().map_err(|e| e.to_string())?.trim()).map_err(|e| e.to_string())
                     }
                     Err(ureq::Error::Status(code, r)) => {
-                        Err(format!("broadcast {code}: {}", r.into_string().unwrap_or_default()))
+                        Err(format!("broadcast to {base}: {code}: {}", r.into_string().unwrap_or_default()))
                     }
-                    Err(e) => Err(format!("broadcast: {e}")),
+                    Err(e) => Err(format!("broadcast to {base}: {e}")),
                 }
-            }
+            }),
             Esplora::Node(n) => {
                 Txid::from_str(&n.call(&["sendrawtransaction", &serialize_hex(tx)])?).map_err(|e| e.to_string())
             }
@@ -229,7 +282,7 @@ impl Esplora {
             Esplora::Http(u) => {
                 let mut all = vec![];
                 for address in addresses {
-                    let body = get(&format!("{u}/address/{address}/utxo"))?;
+                    let body = u.get(&format!("/address/{address}/utxo"))?;
                     let list: Vec<Json> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
                     for c in &list {
                         let height = c["status"]["block_height"].as_u64().map(|h| h as u32);
@@ -269,7 +322,7 @@ impl Esplora {
     pub fn spender(&self, outpoint: &OutPoint) -> Res<Option<Transaction>> {
         match self {
             Esplora::Http(u) => {
-                let body = get(&format!("{u}/tx/{}/outspend/{}", outpoint.txid, outpoint.vout))?;
+                let body = u.get(&format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout))?;
                 let status: Json = serde_json::from_str(&body).map_err(|e| e.to_string())?;
                 match status["txid"].as_str().filter(|_| status["spent"].as_bool() == Some(true)) {
                     Some(txid) => Ok(Some(self.tx(&Txid::from_str(txid).map_err(|e| e.to_string())?)?)),

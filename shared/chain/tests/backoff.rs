@@ -36,7 +36,7 @@ fn server(limited: usize) -> (String, Arc<AtomicUsize>) {
 #[test]
 fn a_429_is_asked_once_and_then_left_alone_until_its_pause_ends() {
     let (url, count) = server(1);
-    let api = Esplora::Http(url);
+    let api = Esplora::http(vec![url]);
     let err = api.tip().unwrap_err();
     assert!(err.contains("429"), "{err}");
     assert_eq!(count.load(Ordering::SeqCst), 1, "no quick retries into a rate limit");
@@ -62,4 +62,41 @@ fn the_pause_follows_retry_after_or_doubles_within_bounds() {
     assert_eq!(backoff(None, 1), Duration::from_secs(30));
     assert_eq!(backoff(None, 4), Duration::from_secs(240));
     assert_eq!(backoff(None, 9), Duration::from_secs(300));
+}
+
+/// A port with nothing listening: every request to it fails at once.
+fn dead() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    url
+}
+
+#[test]
+fn several_hosts_are_tried_in_turn_and_the_one_that_answers_is_kept() {
+    let (up, count) = server(0);
+    let api = Esplora::http(vec![dead(), up]);
+    assert_eq!(api.tip(), Ok(100), "the second answers for the first");
+    let start = Instant::now();
+    assert_eq!(api.tip(), Ok(100));
+    assert!(start.elapsed() < Duration::from_millis(500), "and is asked first next time, without trying the dead one again");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_host_in_its_429_pause_is_passed_over_for_the_next() {
+    let (limited, first) = server(usize::MAX);
+    let (up, second) = server(0);
+    let api = Esplora::http(vec![limited, up]);
+    assert_eq!(api.tip(), Ok(100), "the 429 sends it to the next host");
+    assert_eq!(api.tip(), Ok(100));
+    assert_eq!(first.load(Ordering::SeqCst), 1, "the limited host was asked once, then left alone");
+    assert_eq!(second.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn every_host_failing_says_why_for_each() {
+    let api = Esplora::http(vec![dead(), dead()]);
+    let err = api.tip().unwrap_err();
+    assert_eq!(err.matches("GET http://127.0.0.1").count(), 2, "{err}");
 }

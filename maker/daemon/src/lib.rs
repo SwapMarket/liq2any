@@ -149,7 +149,7 @@ const TOP_UP_EVERY: Duration = Duration::from_secs(60);
 
 fn source(s: &LiquidSource) -> Esplora {
     match s {
-        LiquidSource::Esplora(url) => Esplora::Http(url.clone()),
+        LiquidSource::Esplora(urls) => Esplora::http(urls.list()),
         LiquidSource::Node { cli, args } => Esplora::Node(Rpc { cli: cli.clone(), args: args.clone() }),
     }
 }

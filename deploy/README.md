@@ -43,6 +43,12 @@ Leave out `--datadir` for `/var/lib/elements`. A first sync takes hours, or days
 with `--no-start`, and start it once the node has caught up: a node still syncing answers with an old chain. The script never
 replaces a node already set up. A node you set up yourself needs `txindex=1`, and `validatepegin=0` unless it has a bitcoind.
 
+Without a node, a maker reads Liquid from public Esplora APIs. `"liquid": { "Esplora": … }` takes one URL or a list of them,
+in the signer's config and the maker's. A list is tried in turn: the last one that answered first, and any that fails or asks us to
+slow down is passed over for the next. The maker's `second_liquid`, which every lock is checked against, is best listed in
+another order, so the two read from different APIs while all of them work. The example configs do both. On Liquid testnet only
+Blockstream and liquid.network serve the API; on mainnet, liquid.bullbitcoin.com does too.
+
 ## Install by hand
 
 ```sh
