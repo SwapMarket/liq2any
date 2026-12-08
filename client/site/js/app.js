@@ -4230,7 +4230,7 @@ function setTrustClaim(custodial) {
   el.classList.toggle('custodial', !!custodial);
 }
 
-const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.noLiquid }, h('h1', {}, 'Liquid USDt Bridge'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
+const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.noLiquid }, h('h1', {}, 'Liquid Atomic Swaps'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
 
 // The trade view's share of the page (client/site/js/trade.js).
 initTrade({
