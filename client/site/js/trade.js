@@ -281,6 +281,17 @@ async function acceptNow(t, shown) {
     ready_event: t.readyRumor, seed: built.seed, coins: built.coins, to: t.to, signatures: built.signatures, txid: built.txid,
     get: signed.get, price: signed.price, at: signed.at,
   });
+  // The maker's answer, if it comes before a reload: done, with the trade's id, or declined, with why. Neither is taken on its word
+  // alone. Done gives the trade another minute to show on the chain before any cancel; declined cancels at once, and says why.
+  ctx.waitFor(n, (g) => g.body.type === 'trade-done', CANCEL_AFTER_MS + 60_000, 'the trade')
+    .then((got) => {
+      const cur = load();
+      if (cur?.id === t.id && cur.state === 'signed' && got.body.body.txid === signed.txid) save({ ...cur, makerSaysDone: true });
+    })
+    .catch((e) => {
+      const cur = load();
+      if (cur?.id === t.id && cur.state === 'signed' && e.message.startsWith('The maker declined')) save({ ...cur, declined: e.message.replace(/^The maker declined: /, '').replace(/\.$/, '') });
+    });
 }
 
 // Whether a transaction is in a mempool or a block: fetched whole. Esplora's status of a transaction it has never seen is
@@ -292,17 +303,24 @@ const onChain = (txid) => Promise.any(ctx.esplora().map((es) => es.txHex(txid)))
 const confirmedOn = (txid) => Promise.any(ctx.esplora().map((es) => es.status(txid).then((st) => (st.confirmed ? true : Promise.reject())))).then(() => true, () => false);
 
 // After signing: in the mempool or confirmed is done; not there 30 seconds after sending, cancelled.
+// One cancel at a time: the watch ticks every second, and a second broadcast of the same cancel is only refused.
+let cancelling = false;
 async function follow(t) {
-  const es = ctx.esplora()[0];
   const seen = await onChain(t.signed.txid);
   if (seen) return save({ ...t, state: 'done' });
-  if (Date.now() - t.signed.sent < CANCEL_AFTER_MS) return;
+  // Declined: no reason to wait. Said done by the maker: a minute more for the trade to reach a source this page reads.
+  const wait = t.makerSaysDone ? CANCEL_AFTER_MS + 60_000 : CANCEL_AFTER_MS;
+  if (!t.declined && Date.now() - t.signed.sent < wait) return;
+  if (cancelling) return;
+  cancelling = true;
   try {
     await cancel(t, true);
   } catch (e) {
     // The trade may have just won the race: look once more before saying so.
     if (await onChain(t.signed.txid)) return save({ ...t, state: 'done' });
     throw e;
+  } finally {
+    cancelling = false;
   }
 }
 
@@ -452,7 +470,7 @@ const spent = async (t) => {
 // another source: whichever confirms is what happened. The trade: done, and nothing noted against the maker. The cancel: final,
 // and then noted (2026-12-08: a trade the maker sent at 26 s reached the page's source after its cancel, and won).
 async function settleCancel(t) {
-  if (await onChain(t.signed.txid)) {
+  if (await confirmedOn(t.signed.txid)) {
     // A mark the page made for this very trade before it checked (as it once did) comes off: the maker completed it.
     const all = abandoned();
     if (t.maker && all[t.maker]?.trade === t.signed.txid) {
@@ -517,8 +535,9 @@ function keepWatching() {
         if (load()?.state === 'signed') ctx.render();
       }
       else if (t.state === 'restoring') await restored(t);
-      // A cancel racing a signed trade, every 5 s until one of them confirms.
-      else if (t.state === 'cancelled' && t.signed && !t.settled && Date.now() - lastSettleLook > 5_000) {
+      // A cancel racing a signed trade, every 10 s until one of them confirms: by each one's status, which a source answers
+      // without an error for one it hasn't seen.
+      else if (t.state === 'cancelled' && t.signed && !t.settled && Date.now() - lastSettleLook > 10_000) {
         lastSettleLook = Date.now();
         await settleCancel(t);
       }
@@ -762,12 +781,16 @@ export function tradeView() {
       onExplorer(t.signed.txid, t.signed.blinders),
       h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));
   }
-  // Sent, not yet settled: the maker's trade may still confirm instead.
-  const racing = t.signed && !t.settled;
-  return card(head, h('p', { class: racing ? 'status spin' : t.byMaker ? 'warn' : 'note', id: 'trade-cancelled' },
-    racing ? "The maker hadn't completed it in 30 seconds, so the page is sending your coins back. If the maker's trade gets there first, it completes instead. Waiting for one of them to confirm…"
-      : t.byMaker ? `The maker didn't complete it in time, so the page cancelled it: your coins went back to your address. The makers' book notes it beside this maker.`
-        : 'Your coins went back to your address.'),
+  // Sent, not yet confirmed: said plainly, with no way on until it settles. Should the maker's trade confirm instead, the card
+  // becomes the done one.
+  const why = t.declined ? `The maker declined: ${t.declined}.` : "The maker didn't complete the trade within 30 seconds.";
+  if (t.signed && !t.settled) {
+    return card(head, h('p', { class: 'warn', id: 'trade-why' }, why),
+      h('p', { class: 'status spin', id: 'trade-cancelled' }, 'Your coins are on their way back to your address: waiting for 1 confirmation.'),
+      onExplorer(t.cancel, t.cancelBlinders));
+  }
+  return card(head, h('p', { class: t.byMaker ? 'warn' : 'note', id: 'trade-cancelled' },
+    t.byMaker ? `${why} Your coins went back to your address. The makers' book notes it beside this maker.` : 'Your coins went back to your address.'),
   onExplorer(t.cancel, t.cancelBlinders),
   h('button', { class: 'btn', onclick: () => forget() }, 'New trade'));
 }

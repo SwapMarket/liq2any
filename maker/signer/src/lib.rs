@@ -333,7 +333,9 @@ pub struct TradeReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     TradeReport(TradeReport),
-    Identity { liquid_address: String, polygon: String, fee_coin_sats: u64 },
+    /// `polygon` holds USDT0 in swaps: the vault's address when there is one. `polygon_key` is our key's, which pays gas, so POL
+    /// goes there; the same address without a vault.
+    Identity { liquid_address: String, polygon: String, polygon_key: String, fee_coin_sats: u64 },
     SwapKey { key: CompressedKey },
     Held(bool),
     /// In base units of each chain's token.
@@ -1779,6 +1781,7 @@ impl Signer {
             Call::Identity => Ok(Reply::Identity {
                 liquid_address: self.wallet.address().to_string(),
                 polygon: self.holder().to_string(),
+                polygon_key: self.me.to_string(),
                 fee_coin_sats: self.fee_coin_sats,
             }),
             Call::SwapKey { swap_id } => self.maker_key(swap_id).map(|key| Reply::SwapKey { key }).map_err(Stop::Failed),

@@ -1987,7 +1987,9 @@ async function trades() {
       await pay(t.key.address, Number(t.need), 'bitcoin');
       await mineOne();
       // Sent, the cancel races the maker's trade until one confirms: only then is it final, and only then is the maker noted.
-      await page.locator('#trade-cancelled', { hasText: 'If the maker\'s trade gets there first' }).waitFor({ timeout: 40000 });
+      await page.locator('#trade-cancelled', { hasText: 'on their way back to your address' }).waitFor({ timeout: 40000 });
+      if (!(await page.locator('#trade-why', { hasText: "didn't complete the trade within 30 seconds" }).count())) throw new Error('the card doesn\'t say why the coins are coming back');
+      if (await page.getByRole('button', { name: 'New trade' }).count()) throw new Error('a new trade was offered before the cancel confirmed');
       if (await page.evaluate((k) => Object.keys(JSON.parse(localStorage.getItem(k) ?? '{}')).length, `liq2any.trade-abandoned.${env.NETWORK_NAME}`)) throw new Error('the maker was noted before the cancel confirmed');
       step('the cancel, sent, waits to confirm before the maker is noted: its trade could still get there first');
       await mineOne();

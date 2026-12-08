@@ -826,6 +826,20 @@ pub fn report(config_path: &Path) -> Result<(), String> {
                 format!("{:.8}", liquid_usdt as f64 / 1e8)
             );
             println!("Polygon {:>14} USDT0  {:>12.6} POL", money(polygon_usdt as i128), pol_wei as f64 / 1e18);
+            // Where to send funds: as the signer says when it starts. With fresh addresses on, trades and swaps pay us at others,
+            // and this one still takes deposits.
+            if let Ok(Reply::Identity { liquid_address, polygon, polygon_key, .. }) = report_client(&cfg).and_then(|mut c| c.call(&Call::Identity).map_err(|e| e.to_string())) {
+                println!();
+                println!("Deposit to:");
+                println!("  Liquid  (L-USDt, L-BTC)  {liquid_address}");
+                // With a vault, USDT0 goes to the vault and POL to our key, which pays the gas.
+                if polygon.eq_ignore_ascii_case(&polygon_key) {
+                    println!("  Polygon (USDT0, POL)     {polygon}");
+                } else {
+                    println!("  Polygon (USDT0, vault)   {polygon}");
+                    println!("  Polygon (POL, for gas)   {polygon_key}");
+                }
+            }
         }
         Err(e) => println!("Balances: {}", signer_problem(&e)),
         other => println!("Balances: can't ask the signer ({other:?})."),

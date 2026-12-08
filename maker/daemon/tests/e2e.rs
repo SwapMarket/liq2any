@@ -1804,6 +1804,10 @@ fn rfq_p2l_swap(w: &mut World) -> Res<()> {
     };
     check(liquid_usdt > 0 && pol_wei > 0 && polygon_usdt > 0, "the signer reads its balances")?;
     check(text.contains(&format!("{:.8} USDt", liquid_usdt as f64 / 1e8)), "and the report ends with them")?;
+    let Reply::Identity { liquid_address, polygon_key, .. } = w.client.call(&Call::Identity)? else {
+        return Err("the signer gave no identity".into());
+    };
+    check(text.contains("Deposit to:") && text.contains(&liquid_address) && text.contains(&polygon_key), "with where to deposit")?;
     Ok(())
 }
 
