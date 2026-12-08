@@ -388,6 +388,27 @@ fn the_taker_refuses_bad_quotes() {
         "over the spread limit"
     );
     assert!(check_quote(&r, &request(), &q(100_000_000, 99_000_000), NOW).is_ok(), "exactly at the limit");
+
+    // Against the maker's own offer: 30 bps up to 1 USDT0 here, 50 above. Its price, or better, passes; a unit worse doesn't, even
+    // within the taker's limit.
+    let prices = [PriceTier { up_to: Units(100_000_000), bps: 30 }, PriceTier { up_to: Units(1_000_000_000), bps: 50 }];
+    assert_eq!(check_quote_offered(&prices, &request(), &q(100_000_000, 99_700_000)), Ok(()), "as offered");
+    assert_eq!(check_quote_offered(&prices, &request(), &q(100_000_000, 99_800_000)), Ok(()), "better than offered");
+    assert_eq!(check_quote_offered(&prices, &request(), &q(100_000_000, 99_699_999)), Err(Refused::WorseThanOffered), "a unit worse");
+    assert_eq!(check_quote_offered(&prices, &request(), &q(100_000_000, 99_500_000)), Err(Refused::WorseThanOffered), "the next step's price");
+    assert_eq!(check_quote_offered(&prices[..0], &request(), &quote()), Err(Refused::WorseThanOffered), "no price offered for it");
+    // What the maker's own quoting gives, at any size, passes against its own prices.
+    let mut checked = 0;
+    for amount in [1, 99_999_999, 100_000_000, 100_000_001, 777_777_777, 1_000_000_000] {
+        let asked = Request { amount: Units(amount), ..request() };
+        let mut m = maker_rules();
+        m.pairs.iter_mut().for_each(|p| p.prices = prices.to_vec());
+        if let Ok(made) = make_quote(&m, &asked, NOW) {
+            assert_eq!(check_quote_offered(&prices, &asked, &made), Ok(()), "the maker's own quote for {amount}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 3, "only {checked} sizes quoted");
     let p2l = Request { from: Chain::Polygon, to: Chain::Liquid, ..request() };
     assert_eq!(check_quote(&r, &p2l, &quote(), NOW), Err(Refused::BadAmounts), "a gas drop on P→L means nothing");
     assert!(check_quote(&r, &p2l, &Quote { gas_drop: Wei(0), ..quote() }, NOW).is_ok());

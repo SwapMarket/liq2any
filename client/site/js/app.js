@@ -2218,7 +2218,10 @@ async function quoteFill(fill, direction) {
   const answered = waitFor(n, (g) => g.body.type === 'rfq-quote', 30000, 'a price');
   sendTo(n, 'rfq-request', request);
   const got = await answered;
-  const problem = W.quote_problem(spreadLimit(), JSON.stringify(request), JSON.stringify(got.body.body), BigInt(now()));
+  // Against the taker's own limits, and against the prices the maker's offer gave for this direction, which the plan was made from.
+  const prices = (n.offer && pairOf(n.offer, direction)?.prices) ?? [];
+  const problem = W.quote_problem(spreadLimit(), JSON.stringify(request), JSON.stringify(got.body.body), JSON.stringify(prices), BigInt(now()));
+  if (problem === 'WorseThanOffered') throw new Error(`This maker quoted a worse price than its own offer shows, so the quote was refused. Nothing was sent. Choose another maker, or try again.`);
   if (problem) throw new Error(`This quote isn't acceptable: ${problem}.`);
   return { n, quote: got.body.body, rumor: got.rumor_id };
 }
@@ -2910,7 +2913,8 @@ function swapBody(s) {
           ? (confirmationsFor(s) ? `Your payment has ${confirmations(s.coin?.confirmations, s)}.` : 'Your payment is seen. Waiting for the maker to lock on Polygon.')
           : !s.maker_locked ? 'Locked. Waiting for the maker to lock on Liquid.'
             : confirmationsFor(s) ? `The maker locked on Liquid: ${confirmations(s.maker_confirmations, s)}.` : 'The maker locked on Liquid.'),
-        (s.direction === 'L2P' || s.maker_locked) && s.status && h('p', { class: 'note early-status' }, s.status),
+        (s.direction === 'L2P' || s.maker_locked) && s.status && h('p', { class: s.second_unreachable ? 'warn early-status' : 'note early-status' }, s.status),
+        s.direction === 'P2L' && s.maker_locked && (s.second_unreachable || settings.oneLiquidSource) && oneLiquidBox(),
         s.direction === 'L2P' && s.restored && s.coin && h('p', { class: 'note restored-ask' }, 'Restored from its recovery file, which can\'t say what happened after it was saved. If you already asked this maker for a refund, in this browser or another, ask again: it gives the same answer, and won\'t lock.'),
         s.direction === 'L2P' && s.coin && h('button', {
           class: 'btn quiet early-refund', title: 'If the maker hasn’t locked, it can cancel now, and you get your coin back without waiting. If it says no, nothing changes.',
@@ -3782,16 +3786,40 @@ function networkRow() {
   ];
 }
 
+// A Liquid source: one of this network's, by its host, or another typed in.
+function sourcePick(label, id, current) {
+  const known = NETWORK.esplora;
+  const custom = !known.includes(current);
+  const other = h('input', { class: 'input', id: `${id}-other`, value: custom ? current : '', placeholder: 'https://…/api', hidden: !custom });
+  const select = h('select', { class: 'input', id, onchange: (e) => { other.hidden = e.target.value !== 'other'; } },
+    ...known.map((u) => h('option', { value: u, selected: u === current }, new URL(u).host)),
+    h('option', { value: 'other', selected: custom }, 'Other…'));
+  return h('label', { class: 'field' }, h('span', {}, label), select, other);
+}
+const sourceChosen = (id) => ($(id).value === 'other' ? $(`${id}-other`).value.trim() : $(id).value);
+
+// With only one Liquid source, a claim goes on from what that one says the maker locked. Here and on a swap's card, where no second
+// source can be reached.
+const oneLiquidBox = () => h('label', { class: 'check' },
+  h('input', {
+    type: 'checkbox', class: 'one-liquid', checked: !!settings.oneLiquidSource,
+    onchange: (e) => { settings.oneLiquidSource = e.target.checked; saveSettings(settings); render(); },
+  }),
+  'Check the maker’s Liquid lock with one source only. I accept that if that source lied about it, this page could reveal the swap’s secret for coins that aren’t there, and the maker could take my lock on Polygon.');
+
 function settingsDialog() {
   const field = (label, id, value, placeholder = '') => h('label', { class: 'field' }, h('span', {}, label), h('input', { class: 'input', id, value: value ?? '', placeholder }));
+  const sources = settings.esplora ?? NETWORK.esplora;
   const dialog = h('dialog', {},
     h('h3', {}, 'Settings'),
-    field('First Liquid Esplora', 's-e1', settings.esplora?.[0], NETWORK.esplora[0]),
-    field('Second Liquid Esplora', 's-e2', settings.esplora?.[1], NETWORK.esplora[1]),
+    sourcePick('First Liquid source, which reads everything', 's-e1', sources[0]),
+    sourcePick('Second Liquid source, which a claim checks the maker’s lock with. The others are tried if it can’t be reached.', 's-e2', sources[1]),
+    oneLiquidBox(),
     field('First Polygon RPC', 's-p1', settings.polygon, NETWORK.polygon[0]),
     field('Second Polygon RPC, from another provider. A claim waits until both agree.', 's-p2', settings.polygon2, NETWORK.polygon[1]),
     field('Nostr relays, separated by spaces', 's-relays', settings.relays?.join(' '), NETWORK.relays.join(' ')),
-    field('Largest spread to accept, in basis points', 's-spread', settings.maxSpreadBps, String(NETWORK.maxSpreadBps)),
+    // Kept in basis points; shown and typed as a percentage.
+    field('Most a maker may keep of what you send, in %. A quote above it is refused.', 's-spread', settings.maxSpreadBps === undefined ? '' : String(settings.maxSpreadBps / 100), String(NETWORK.maxSpreadBps / 100)),
     ...networkRow(),
     h('h4', {}, 'Support'),
     logsRow(),
@@ -3799,11 +3827,16 @@ function settingsDialog() {
       class: 'btn',
       onclick: () => {
         const v = (id) => $(id).value.trim();
-        settings.esplora = v('s-e1') || v('s-e2') ? [v('s-e1') || NETWORK.esplora[0], v('s-e2') || NETWORK.esplora[1]] : undefined;
+        // The two chosen first, then the network's others, so a second that can't be reached still has stand-ins.
+        const first = sourceChosen('s-e1') || NETWORK.esplora[0];
+        const second = sourceChosen('s-e2') || NETWORK.esplora[1];
+        const list = [first, second, ...NETWORK.esplora.filter((u) => u !== first && u !== second)].filter((u, i, all) => all.indexOf(u) === i);
+        settings.esplora = list.join() === NETWORK.esplora.join() ? undefined : list;
         settings.polygon = v('s-p1') || undefined;
         settings.polygon2 = v('s-p2') || undefined;
         settings.relays = v('s-relays') ? v('s-relays').split(/\s+/) : undefined;
-        settings.maxSpreadBps = v('s-spread') ? Number(v('s-spread')) : undefined;
+        const percent = Number(v('s-spread').replace(',', '.').replace('%', ''));
+        settings.maxSpreadBps = v('s-spread') && Number.isFinite(percent) && percent >= 0 && percent <= 100 ? Math.round(percent * 100) : undefined;
         saveSettings(settings);
         dialog.close();
         dialog.remove();
@@ -4115,6 +4148,7 @@ async function main() {
     esplora, polygon, secondPolygon, getWallet: () => wallet, relays: null,
     onChange: () => { if (ui.openOrder) render(); },
     allowOneEndpoint: () => !!settings.allowOneEndpoint,
+    oneLiquidSource: () => !!settings.oneLiquidSource,
   });
   startRelays();
   loadOneclick();

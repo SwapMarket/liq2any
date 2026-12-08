@@ -82,8 +82,8 @@ const FINISHED_EARLIER = 'This swap already finished, so there is nothing left t
 const EARLY_REFUND_WAIT_SECS = 60;
 
 export class Engine {
-  constructor({ esplora, polygon, secondPolygon, getWallet, relays, onChange, allowOneEndpoint, feeCoinSats }) {
-    Object.assign(this, { esplora, polygon, secondPolygon, getWallet, relays, onChange, allowOneEndpoint, feeCoinSats });
+  constructor({ esplora, polygon, secondPolygon, getWallet, relays, onChange, allowOneEndpoint, oneLiquidSource = () => false, feeCoinSats }) {
+    Object.assign(this, { esplora, polygon, secondPolygon, getWallet, relays, onChange, allowOneEndpoint, oneLiquidSource, feeCoinSats });
     this.blockTime = null;
     this.sessions = new Map();
     this.pendingOffers = new Map();
@@ -477,14 +477,34 @@ export class Engine {
     this.save(s);
   }
 
-  // The maker's coin must look the same from a second source before anything is signed, and the fee coin must be there.
+  // The maker's coin must look the same from a second source before anything is signed, and the fee coin must be there. Any source
+  // after the first will do, in turn: one that can't be reached is passed over, and if none can, the page says so, and the taker may
+  // choose to go on with one (the user's decision, 2026-12-08).
   async runSession(s, coin) {
     if (s.signed && s.maker_share) return this.finishClaim(s);
-    const second = this.esplora[1];
-    if (second) {
-      const other = await this.exactCoins(second, s).catch(() => []);
-      if (!other.some((c) => c.txid === coin.txid && c.vout === coin.vout && c.confirmations >= confirmationsFor(s))) {
-        s.status = 'Waiting for the second Liquid source to see the maker’s coin.';
+    const others = this.esplora.slice(1);
+    s.second_unreachable = false;
+    if (others.length && !this.oneLiquidSource()) {
+      let reached = false;
+      let seen = false;
+      for (const other of others) {
+        let found;
+        try {
+          found = await this.exactCoins(other, s);
+        } catch {
+          continue;
+        }
+        reached = true;
+        if (found.some((c) => c.txid === coin.txid && c.vout === coin.vout && c.confirmations >= confirmationsFor(s))) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        s.second_unreachable = !reached;
+        s.status = reached
+          ? 'Waiting for a second Liquid source to see the maker’s coin.'
+          : `No second Liquid source can be reached from here (${others.map((e) => new URL(e.base).host).join(', ')}), so the maker’s coin can’t be checked twice. Choose another in Settings (⚙), or go on with one source.`;
         return undefined;
       }
     }

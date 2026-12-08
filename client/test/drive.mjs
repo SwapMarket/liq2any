@@ -301,6 +301,27 @@ async function checkSettingsLogs(page) {
   await page.getByRole('button', { name: 'Cancel' }).click();
 }
 
+// The Liquid sources are chosen from a list, or typed in: what is saved is what is shown next time, and the defaults come back.
+async function settingsSources() {
+  const page = await newPage();
+  await openSettings(page);
+  const hosts = await page.locator('#s-e2 option').allInnerTexts();
+  if (hosts.length !== 3 || hosts.at(-1) !== 'Other…') throw new Error(`the second source's choices: ${hosts.join(', ')}`);
+  if (!(await page.locator('#s-e2-other').isHidden())) throw new Error('the box for another source shows before Other is chosen');
+  await page.locator('#s-e2').selectOption('other');
+  await page.locator('#s-e2-other').fill('https://example.invalid/api');
+  await page.getByRole('button', { name: 'Save' }).click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('liq2any.settings') ?? '{}').esplora);
+  if (saved?.[1] !== 'https://example.invalid/api' || saved.length !== 3) throw new Error(`saved ${JSON.stringify(saved)}`);
+  await openSettings(page);
+  if ((await page.locator('#s-e2').inputValue()) !== 'other' || (await page.locator('#s-e2-other').inputValue()) !== 'https://example.invalid/api') throw new Error('the typed source wasn\'t shown again');
+  await page.locator('#s-e2').selectOption({ index: 1 });
+  await page.getByRole('button', { name: 'Save' }).click();
+  if (await page.evaluate(() => JSON.parse(localStorage.getItem('liq2any.settings') ?? '{}').esplora)) throw new Error('choosing the defaults again kept a custom list');
+  step('the Liquid sources are picked from a list or typed in, kept, and back to the defaults when chosen again');
+  await page.context().close();
+}
+
 async function checkNoErrors(page) {
   const real = page.errors.filter((e) => !/Failed to load resource|WebSocket/.test(e));
   if (real.length) throw new Error(`the page logged errors: ${real.join(' | ').slice(0, 500)}`);
@@ -657,6 +678,10 @@ async function p2l() {
   if (!/asks up to twice\. First, approve: .* moves nothing\. Then, lock:/.test(await page.locator('.lock-explained').innerText())) throw new Error('the page should say what each wallet prompt does');
   await page.screenshot({ path: path.join(shots, 'lock.png') });
   const before = await tokenBalance(ownerAddress);
+  // The second Liquid source can't be reached, as liquid.network once couldn't from a taker's network: the claim waits, says why,
+  // and goes on only once the taker accepts one source.
+  const secondSource = new RegExp(`127\\.0\\.0\\.1:${shim.port}/b/`);
+  await page.route(secondSource, (route) => route.abort('connectionreset'));
   // A wallet slow to answer, so each prompt's line can be seen while it waits.
   await page.evaluate(() => localStorage.setItem('test.signDelay', '3000'));
   await page.locator('.lock').click();
@@ -671,11 +696,18 @@ async function p2l() {
   await page.evaluate(() => localStorage.removeItem('test.signDelay'));
   await page.locator('.confirmations', { hasText: /Locked\. Waiting for the maker|The maker locked on Liquid\./ }).waitFor({ timeout: 60000 });
   step('approved the escrow, then locked on Polygon, with one line saying what each prompt does');
+  await page.locator('.early-status.warn', { hasText: 'No second Liquid source can be reached' }).waitFor({ timeout: 60000 });
+  await new Promise((r) => setTimeout(r, 3000));
+  if ((await state(page)) !== 'await_maker') throw new Error(`with no second source, the swap went on to ${await state(page)}`);
+  await page.screenshot({ path: path.join(shots, 'p2l-one-source.png') });
+  step('with the second Liquid source unreachable, the claim waits, and the page says why and what to do');
   loseBroadcastReply = true;
+  await page.locator('.one-liquid').check();
   await waitState(page, 'done');
   if (loseBroadcastReply) throw new Error('the claim was never published through the page');
   await page.screenshot({ path: path.join(shots, 'p2l-done.png') });
-  step('the page signed with the maker, and its claim confirmed on Liquid, even with the reply to its broadcast lost');
+  step('the page signed with the maker, and its claim confirmed on Liquid, even with the reply to its broadcast lost, checked with one source as the taker chose');
+  await page.unroute(secondSource);
   const p2lSteps = await page.locator('.swap-card[data-state="done"] .steps li').allInnerTexts();
   const makerLocked = p2lSteps.findIndex((t) => t.startsWith('The maker locks on Liquid'));
   if (!p2lSteps[makerLocked + 1]?.startsWith('The maker\'s lock confirms') || !p2lSteps[makerLocked + 2]?.startsWith('Sign the claim together')) throw new Error(`the steps were ${p2lSteps.join(' | ')}`);
@@ -1646,6 +1678,7 @@ async function look() {
   await refusesFrames();
   await sisterLinks();
   await walletConnectWait();
+  await settingsSources();
   await liveBook();
   const phone = await newPage({ width: 400, height: 800 });
   await phone.locator('tbody tr').first().waitFor({ timeout: 30000 });

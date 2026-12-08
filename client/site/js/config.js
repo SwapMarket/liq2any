@@ -80,7 +80,9 @@ const MAINNET = {
   usdt: 'ce091c998b83c78bb71a632313ba3760f1763d9cfcffae02258ffa9865a37bd2',
   lbtc: '6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d',
   addressHint: 'lq1…',
-  esplora: ['https://blockstream.info/liquid/api', 'https://liquid.network/api'],
+  // The first reads everything; the others, in turn, are the second source a claim waits for. Bull Bitcoin's for when one is
+  // blocked: a taker's network once reset every connection to liquid.network (2026-12-08).
+  esplora: ['https://blockstream.info/liquid/api', 'https://liquid.network/api', 'https://liquid.bullbitcoin.com/api'],
   explorer: 'https://blockstream.info/liquid',
   polygon: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
   // When those can't be reached, as when a DNS filter blocks them (Quad9's does both, 2026-11-28). Each was checked to resolve

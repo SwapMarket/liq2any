@@ -44,8 +44,8 @@ use liq2any_chain::liquid::{
 };
 use liq2any_chain::polygon::{approve_call, claim_call, lock_call, lock_id as id_of, refund_call, Lock, State as LockState};
 use liq2any_chain::swap::{answer_claim_with, EarlyRefund, swap_address, swap_output, taker_fee_address, SignedClaim, TakerClaim};
-use liq2any_rfq::messages::{self as msg, Body, Envelope, MakerTerms, Offer, Pair, Quote, Request};
-use liq2any_rfq::rules::{check_envelope, check_quote, check_terms, TakerRules};
+use liq2any_rfq::messages::{self as msg, Body, Envelope, MakerTerms, Offer, Pair, PriceTier, Quote, Request};
+use liq2any_rfq::rules::{check_envelope, check_quote, check_quote_offered, check_terms, TakerRules};
 use liq2any_rfq::wrap;
 use liq2any_swapkey::{
     aggregate_bytes, aggregate_from, nonce_bytes, nonce_from, point_of, polygon_address_of, polygon_value, share_bytes,
@@ -720,12 +720,14 @@ fn pair(direction: &str) -> Res<Pair> {
     }
 }
 
-/// `""` if the quote is acceptable, or why it isn't.
+/// `""` if the quote is acceptable, or why it isn't: against the taker's own limits, and against `prices`, the maker's offer for
+/// this direction, which it must not quote worse than.
 #[wasm_bindgen]
-pub fn quote_problem(rules: &str, request: &str, quote: &str, now: u64) -> Result<String, String> {
+pub fn quote_problem(rules: &str, request: &str, quote: &str, prices: &str, now: u64) -> Result<String, String> {
     let r: RulesArgs = parse(rules)?;
-    let (request, quote): (Request, Quote) = (parse(request)?, parse(quote)?);
-    Ok(check_quote(&r.rules(), &request, &quote, now).err().map_or(String::new(), |e| format!("{e:?}")))
+    let (request, quote, prices): (Request, Quote, Vec<PriceTier>) = (parse(request)?, parse(quote)?, parse(prices)?);
+    let checked = check_quote(&r.rules(), &request, &quote, now).and_then(|()| check_quote_offered(&prices, &request, &quote));
+    Ok(checked.err().map_or(String::new(), |e| format!("{e:?}")))
 }
 
 /// `""` if the terms are acceptable, or why they aren't. This is the last check before funding, with `tip` from our own chain view.

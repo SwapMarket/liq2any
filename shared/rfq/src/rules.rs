@@ -34,6 +34,8 @@ pub enum Refused {
     WrongPair,
     DuplicateHash,
     RateLimited,
+    /// A quote paying less than the maker's own offer says it would, for that size.
+    WorseThanOffered,
 }
 
 /// Checks every message needs, on either side.
@@ -251,6 +253,18 @@ pub fn check_quote(r: &TakerRules, request: &Request, quote: &Quote, now: u64) -
     }
     if !request.pair().taker_pays_liquid() && quote.gas_drop.0 != 0 {
         return Err(Refused::BadAmounts);
+    }
+    Ok(())
+}
+
+/// The taker's check of a quote against the maker's published prices for this direction: it must pay at least what `make_quote`
+/// gives at those prices, for what the taker sends. A maker that advertises one spread and quotes a worse one is refused, even
+/// within the taker's own limit (the user's decision, 2026-12-08).
+pub fn check_quote_offered(prices: &[PriceTier], request: &Request, quote: &Quote) -> Result<(), Refused> {
+    let bps = bps_for(prices, request).ok_or(Refused::WorseThanOffered)?;
+    let (_, receive) = price(request, bps).ok_or(Refused::WorseThanOffered)?;
+    if quote.receive.0 < receive {
+        return Err(Refused::WorseThanOffered);
     }
     Ok(())
 }
