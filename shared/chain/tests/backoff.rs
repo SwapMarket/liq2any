@@ -100,3 +100,13 @@ fn every_host_failing_says_why_for_each() {
     let err = api.tip().unwrap_err();
     assert_eq!(err.matches("GET http://127.0.0.1").count(), 2, "{err}");
 }
+
+#[test]
+fn a_transaction_we_made_is_kept_and_needs_no_api() {
+    use simplicityhl::elements::{LockTime, Transaction};
+    let tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] };
+    let api = Esplora::http(vec![dead()]);
+    assert!(api.tx(&tx.txid()).is_err(), "unknown and unreachable");
+    api.remember(&tx);
+    assert_eq!(api.tx(&tx.txid()), Ok(tx), "served from what we kept, though no API can be reached");
+}

@@ -751,6 +751,7 @@ impl Signer {
         let tx = self.pay(payments, &to)?;
         let raw = serialize(&tx);
         self.ledger.set_pending_top_up(&raw, &spends_of(&tx)).map_err(|e| e.to_string())?;
+        self.chain.remember(&tx);
         Ok(Reply::Liquid(hex(&raw)))
     }
 
@@ -1010,6 +1011,8 @@ impl Signer {
             hedge,
         };
         self.ledger.commit_trade(id, now_secs(), Self::trade_size(side, give, get), &raw, &outpoints, &kept).map_err(|e| e.to_string())?;
+        // Its change is ours at once (trade_usable): kept, so reading our coins doesn't wait for the APIs to serve it.
+        self.chain.remember(&signed_tx);
         tx = signed_tx;
         Ok(Reply::SignedTrade(serialize_hex(&tx)))
     }
@@ -1216,6 +1219,7 @@ impl Signer {
         };
         let raw = serialize(&tx);
         self.ledger.set_pending_withdrawal(&raw, &spends_of(&tx)).map_err(|e| e.to_string())?;
+        self.chain.remember(&tx);
         Ok(Reply::Liquid(hex(&raw)))
     }
 
@@ -1280,7 +1284,11 @@ impl Signer {
         let before = self.ledger.record(swap_id);
         let newly = policy::newly_locked(&before, request).map(|amount| (now_secs(), amount));
         let (raw, spends) = lock_tx.map_or((None, &[][..]), |(raw, spends)| (Some(raw), spends));
-        self.ledger.commit(swap_id, record, newly, raw, spends, polygon).map_err(|e| Stop::Failed(e.to_string()))
+        self.ledger.commit(swap_id, record, newly, raw, spends, polygon).map_err(|e| Stop::Failed(e.to_string()))?;
+        if let Some(tx) = raw.and_then(|r| deserialize::<LiquidTx>(r).ok()) {
+            self.chain.remember(&tx);
+        }
+        Ok(())
     }
 
     /// Record a Polygon transaction that touches no swap, such as an approval or a withdrawal.

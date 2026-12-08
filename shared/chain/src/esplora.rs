@@ -169,6 +169,19 @@ impl Esplora {
         Esplora::Http(Hosts::new(urls))
     }
 
+    /// A transaction we made ourselves, kept as if fetched: its change is ours, and the APIs may not serve it for a few seconds
+    /// after it is sent, while our coins already list its outputs.
+    pub fn remember(&self, tx: &Transaction) {
+        if matches!(self, Esplora::Http(_)) {
+            if let Ok(mut cache) = tx_cache().lock() {
+                if cache.len() >= MAX_CACHED_TXS {
+                    cache.clear();
+                }
+                cache.insert(tx.txid(), tx.clone());
+            }
+        }
+    }
+
     pub fn tip(&self) -> Res<u32> {
         match self {
             Esplora::Http(u) => u.get("/blocks/tip/height")?.trim().parse().map_err(|e| format!("tip: {e}")),
@@ -179,12 +192,13 @@ impl Esplora {
     /// The tip block's own timestamp, used to tell how long the chain has been stalled.
     pub fn tip_time(&self) -> Res<u64> {
         match self {
-            Esplora::Http(u) => {
-                let hash = u.get("/blocks/tip/hash")?;
-                let block: Json =
-                    serde_json::from_str(&u.get(&format!("/block/{}", hash.trim()))?).map_err(|e| e.to_string())?;
+            // Both from the same API: another, a block behind, wouldn't know the tip's hash yet.
+            Esplora::Http(u) => u.try_each(|base, tries| {
+                let hash = get_tries(&format!("{base}/blocks/tip/hash"), tries)?;
+                let block: Json = serde_json::from_str(&get_tries(&format!("{base}/block/{}", hash.trim()), tries)?)
+                    .map_err(|e| e.to_string())?;
                 block["timestamp"].as_u64().ok_or_else(|| "block timestamp".to_string())
-            }
+            }),
             Esplora::Node(n) => {
                 let hash = n.call(&["getbestblockhash"])?;
                 n.json(&["getblockheader", &hash])?["time"].as_u64().ok_or_else(|| "block time".to_string())
