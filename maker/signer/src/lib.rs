@@ -1882,6 +1882,11 @@ fn now_secs() -> u64 {
 
 /// Serve one connection until it closes. A bad or oversized request gets an error, and nothing else happens.
 /// Requests are read before taking the lock, so a slow or stalled client can never hold up anyone else.
+/// A call's name, for the log: its variant only, so no field (a secret, say) is ever written.
+fn call_name(call: &Call) -> String {
+    format!("{call:?}").chars().take_while(|c| c.is_ascii_alphanumeric()).collect()
+}
+
 fn serve(signer: &Mutex<Signer>, stream: UnixStream) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -1899,7 +1904,19 @@ fn serve(signer: &Mutex<Signer>, stream: UnixStream) -> std::io::Result<()> {
         let reply = match serde_json::from_slice::<Call>(&line) {
             // One request at a time, so policy checks can't race. A poisoned lock means a request panicked part way,
             // so stop signing rather than carry on from an unknown state.
-            Ok(call) => signer.lock().map_err(|_| std::io::Error::other("signer poisoned"))?.handle(&call),
+            Ok(call) => {
+                let asked = std::time::Instant::now();
+                let mut held = signer.lock().map_err(|_| std::io::Error::other("signer poisoned"))?;
+                let waited = asked.elapsed();
+                let reply = held.handle(&call);
+                drop(held);
+                let took = asked.elapsed() - waited;
+                // One call at a time: a slow one holds up the rest, swaps included. Said with its name only, never its fields.
+                if took.as_secs() >= 5 || waited.as_secs() >= 5 {
+                    eprintln!("slow call: {} waited {:.1}s for its turn, then took {:.1}s", call_name(&call), waited.as_secs_f64(), took.as_secs_f64());
+                }
+                reply
+            }
             Err(_) => Reply::Failed("malformed request".into()),
         };
         writeln!(writer, "{}", serde_json::to_string(&reply).unwrap_or_default())?;
@@ -2008,6 +2025,13 @@ impl Client {
             self.conn = Some((writer, reader));
         }
         Ok(self.conn.as_mut().expect("just opened"))
+    }
+
+    /// No answer within `limit` fails the call, rather than waiting for ever: for the operator's commands, which a busy signer
+    /// would otherwise seem to hang.
+    pub fn set_timeout(&mut self, limit: std::time::Duration) -> Result<(), String> {
+        let (writer, _) = self.open()?;
+        writer.set_read_timeout(Some(limit)).map_err(|e| e.to_string())
     }
 
     /// Write `bytes` and read one line back. Any failure, or the signer closing the connection, drops it.

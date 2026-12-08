@@ -40,15 +40,17 @@ pub fn backoff(retry_after: Option<&str>, in_a_row: u32) -> std::time::Duration 
 fn get(url: &str) -> Res<String> {
     let host = host_of(url);
     let mut last = String::new();
-    for _ in 0..5 {
-        // Every request in this process to a host that asked us to slow down waits, not only this one.
-        let wait = cooldowns().lock().ok().and_then(|c| c.get(&host).map(|(until, _)| *until));
-        if let Some(until) = wait {
-            let now = std::time::Instant::now();
-            if until > now {
-                std::thread::sleep(until - now);
-            }
+    // A host that asked us to slow down is left alone until its pause ends: every request to it fails at once meanwhile, rather
+    // than sleeping, which in the signer would hold up every other call, swaps included. Callers try again on their next turn.
+    let wait = cooldowns().lock().ok().and_then(|c| c.get(&host).map(|(until, _)| *until));
+    if let Some(until) = wait {
+        let now = std::time::Instant::now();
+        if until > now {
+            return Err(format!("GET {url}: rate limited, pausing {}s more", (until - now).as_secs()));
         }
+    }
+    // Three tries, a second apart: a host that keeps failing costs a minute at most, not two.
+    for _ in 0..3 {
         match ureq::get(url).timeout(std::time::Duration::from_secs(20)).call() {
             Ok(r) => {
                 if let Ok(mut c) = cooldowns().lock() {
@@ -69,7 +71,7 @@ fn get(url: &str) -> Res<String> {
             }
             Err(e) => last = format!("GET {url}: {e}"),
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
     Err(last)
 }

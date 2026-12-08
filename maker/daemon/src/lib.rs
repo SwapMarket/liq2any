@@ -818,7 +818,7 @@ pub fn report(config_path: &Path) -> Result<(), String> {
     }
     println!();
     // From the running signer, which holds the keys. The rest of the report needs only the store.
-    let balances = Client::connect(&cfg.signer_socket).and_then(|mut c| c.call(&Call::Balances).map_err(|e| e.to_string()));
+    let balances = report_client(&cfg).and_then(|mut c| c.call(&Call::Balances).map_err(|e| e.to_string()));
     match balances {
         Ok(Reply::Balances { liquid_usdt, liquid_lbtc_sats, free_fee_coins, polygon_usdt, pol_wei, .. }) => {
             println!(
@@ -827,6 +827,7 @@ pub fn report(config_path: &Path) -> Result<(), String> {
             );
             println!("Polygon {:>14} USDT0  {:>12.6} POL", money(polygon_usdt as i128), pol_wei as f64 / 1e18);
         }
+        Err(e) => println!("Balances: {}", signer_problem(&e)),
         other => println!("Balances: can't ask the signer ({other:?})."),
     }
     println!();
@@ -854,15 +855,36 @@ fn edge_text(d: &TradeDay) -> String {
     }
 }
 
+/// Why the report couldn't get an answer, for the operator. A read that timed out shows as "would block" or "timed out".
+fn signer_problem(e: &str) -> String {
+    if e.contains("temporarily unavailable") || e.contains("timed out") || e.contains("WouldBlock") {
+        "the signer didn't answer within a minute. It answers one call at a time: its log names any slow call (`slow call:`).".into()
+    } else {
+        format!("can't ask the signer ({e}).")
+    }
+}
+
+/// The report's connection to the signer: a minute at most per question, so a busy signer is said to be one instead of seeming to
+/// hang. The signer answers one call at a time, and its log names any slow one.
+fn report_client(cfg: &Config) -> Result<Client, String> {
+    let mut c = Client::connect(&cfg.signer_socket)?;
+    c.set_timeout(std::time::Duration::from_secs(60))?;
+    Ok(c)
+}
+
 /// Trades on Liquid, from the signer, which keeps them: by day and side, then the limits, the coins offers hold, and any trade
 /// signed but not yet in a block.
 fn trade_report(cfg: &Config) {
     let usdt = |u: i128| format!("{:.8}", u as f64 / 1e8);
     let btc = |sats: u64| format!("{:.8}", sats as f64 / 1e8);
-    let r = match Client::connect(&cfg.signer_socket).and_then(|mut c| c.call(&Call::TradeReport).map_err(|e| e.to_string())) {
+    let r = match report_client(cfg).and_then(|mut c| c.call(&Call::TradeReport).map_err(|e| e.to_string())) {
         Ok(Reply::TradeReport(r)) => r,
         Ok(Reply::Refused(_)) => {
             println!("Trades: off in the signer's config.");
+            return;
+        }
+        Err(e) => {
+            println!("Trades: {}", signer_problem(&e));
             return;
         }
         other => {
