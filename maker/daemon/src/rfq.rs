@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use liq2any_rfq::messages::*;
 use liq2any_rfq::relay::{Relay, RelayEvent};
 use liq2any_rfq::rules::{self, MakerRules, PairRules, RateLimit};
 use liq2any_rfq::wrap;
+use liq2any_maker_core::policy::Refusal;
 use liq2any_signer::{Call, Client, Reply, SwapTerms};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,23 @@ pub struct RfqConfig {
     pub max_requests_per_window: usize,
     pub window_secs: u64,
     pub max_negotiations: usize,
+    /// Trades of L-BTC against L-USDt (docs/lbtc.md). Off unless set; the signer must have trading on too.
+    #[serde(default)]
+    pub trade: Option<TradeRfqConfig>,
+}
+
+/// The daemon's part of trades: the smallest and largest it takes per side, in base units of what the taker gives (L-USDt for a
+/// buy, sats for a sell), and the operator's hedge command. The signer checks every trade itself, prices included.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeRfqConfig {
+    pub buy_min: u64,
+    pub buy_max: u64,
+    pub sell_min: u64,
+    pub sell_max: u64,
+    /// Run at once when a trade is in the mempool, with its side ("buy" or "sell", the taker's), what the taker gave, what it got,
+    /// and the txid: the operator's hedge. Bitfinex's keys stay with that command, never in the daemon.
+    #[serde(default)]
+    pub hedge_command: Option<PathBuf>,
 }
 
 impl RfqConfig {
@@ -161,6 +179,23 @@ pub struct Handler {
     ids: polygon::Ids,
     /// Polygon's (base, priority) fee, and when it was read, for `gas_drop_auto`.
     fees: Option<((u128, u128), u64)>,
+    /// Firm trade offers sent, by the rumor id of the `TradeReady`.
+    trades: HashMap<String, HeldTrade>,
+    /// Set when a swap is accepted or a trade goes out: balances are read again at once, and the offers republished with them,
+    /// rather than at the next reading (the user's decision, 2026-12-02).
+    refresh: Arc<AtomicBool>,
+    /// Signed trades whose broadcast failed, by the signer's id: when first failed and when last tried. The signer frees one once
+    /// the chain shows it can never confirm (audit C-1, 2026-12-03).
+    dead_trades: Vec<(String, u64, u64)>,
+}
+
+/// A firm trade offer we sent: who asked, which way, the signer's id for it, and the offer, which the trade is rebuilt from.
+#[derive(Clone)]
+struct HeldTrade {
+    asker: PublicKey,
+    side: TradeSide,
+    signer_id: String,
+    ready: TradeReady,
 }
 
 /// How long a fee reading serves quotes: about 15 Polygon blocks.
@@ -188,8 +223,11 @@ pub fn load_keys(path: &std::path::Path) -> Result<Keys, String> {
 
 impl Handler {
     pub fn new(cfg: RfqConfig, maker: &crate::Config) -> Result<Self, String> {
-        if let Some(problem) = pairs_problem(&cfg.pairs, &maker.engine) {
-            return Err(format!("refusing to start: {problem}"));
+        // A maker may trade L-BTC alone, with no swap pairs; otherwise the pairs must be sound.
+        if !(cfg.pairs.is_empty() && cfg.trade.is_some()) {
+            if let Some(problem) = pairs_problem(&cfg.pairs, &maker.engine) {
+                return Err(format!("refusing to start: {problem}"));
+            }
         }
         let keys = load_keys(&cfg.nostr_key)?;
         let store = Store::open(&maker.db).map_err(|e| e.to_string())?;
@@ -217,6 +255,9 @@ impl Handler {
             // Set by the main loop's start, which runs first and checks the chains.
             ids: polygon::ids(),
             fees: None,
+            trades: HashMap::new(),
+            refresh: Arc::new(AtomicBool::new(false)),
+            dead_trades: vec![],
         })
     }
 
@@ -368,7 +409,223 @@ impl Handler {
             | Body::MakerShare(_)
             | Body::EarlyRefundShare(_)
             | Body::Cancelled(_) => None,
+            // Trades on Liquid (docs/lbtc.md): not answered by this daemon yet, as a maker that doesn't trade wouldn't.
+            Body::TradePrepare(p) => self.on_trade_prepare(&got.sender, &id, p, now),
+            Body::TradeSigned(t) => self.on_trade_signed(&got.sender, &id, t, now),
+            Body::TradeReady(_) | Body::TradeDone(_) => None,
         }
+    }
+
+    // ---- Trades on Liquid (docs/lbtc.md) ----
+
+    /// The trade offer, published beside the swap offer only while the signer trades and its book is live.
+    pub fn trade_offer(&mut self, now: u64) -> Option<Event> {
+        let t = self.cfg.trade.clone()?;
+        self.retry_dead_trades(now);
+        let Ok(Reply::TradeTerms { buy_spread_bps, sell_spread_bps, live: true, buy_max, sell_max, .. }) = self.signer.call(&Call::TradeTerms) else {
+            return None;
+        };
+        // No more than our coins can pay now, nor than configured; a side we can't fill even at its least isn't offered.
+        let side = |side, min: u64, max: u64, can: u64, spread_bps| {
+            let max = max.min(can);
+            (max >= min).then_some(TradeSideOffer { side, min: Units(min), max: Units(max), available: Units(max), spread_bps })
+        };
+        let sides: Vec<TradeSideOffer> = [side(TradeSide::Buy, t.buy_min, t.buy_max, buy_max, buy_spread_bps), side(TradeSide::Sell, t.sell_min, t.sell_max, sell_max, sell_spread_bps)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if sides.is_empty() {
+            return None;
+        }
+        let offer = TradeOffer {
+            v: VERSION,
+            network: self.cfg.network.clone(),
+            sides,
+            relays: self.cfg.relays.clone(),
+        };
+        wrap::trade_offer_event(&self.keys, &offer, now, self.cfg.offer_ttl_secs).ok()
+    }
+
+    /// Each failed trade, once a minute: the signer frees it once a conflicting spend of one of its coins has confirmed. One that
+    /// stays neither confirmed nor freed for a day is left for the operator, loudly.
+    fn retry_dead_trades(&mut self, now: u64) {
+        let mut keep = vec![];
+        for (id, since, tried) in std::mem::take(&mut self.dead_trades) {
+            if now < tried + 60 {
+                keep.push((id, since, tried));
+                continue;
+            }
+            match self.signer.call(&Call::AbortTrade { id: id.clone() }) {
+                Ok(Reply::Held(false)) => {
+                    println!("trade {id}: it can never confirm, so its coins are free again");
+                    self.refresh.store(true, Ordering::SeqCst);
+                }
+                _ if now > since + 86_400 => eprintln!("rfq: ATTENTION trade {id} was signed, failed to broadcast and still holds our coins after a day: check it by hand"),
+                _ => keep.push((id, since, now)),
+            }
+        }
+        self.dead_trades = keep;
+    }
+
+    /// A signed trade declined: said to the taker, and in our log, since the taker's page then waits for nothing.
+    fn decline(&self, sender: &PublicKey, id: &str, reason: &str, now: u64) -> Option<Event> {
+        eprintln!("rfq: signed trade declined: {reason}");
+        self.reject(sender, id, reason, now)
+    }
+
+    fn reject(&self, sender: &PublicKey, id: &str, reason: &str, now: u64) -> Option<Event> {
+        self.reply(sender, id, Body::RfqReject(Reject { reason: reason.into() }), now).ok().map(|(event, _)| event)
+    }
+
+    /// A taker getting ready to trade: the signer holds coins for a firm offer of a minute, and they go back with no price.
+    fn on_trade_prepare(&mut self, sender: &PublicKey, id: &str, p: TradePrepare, now: u64) -> Option<Event> {
+        let t = self.cfg.trade.clone()?;
+        let (min, max) = match p.side {
+            TradeSide::Buy => (t.buy_min, t.buy_max),
+            TradeSide::Sell => (t.sell_min, t.sell_max),
+        };
+        if p.give.0 < min || p.give.0 > max {
+            return self.reject(sender, id, "outside this maker's trade limits", now);
+        }
+        if self.store.paused().unwrap_or(false) {
+            return self.reject(sender, id, "this maker is paused and takes no new trades for now", now);
+        }
+        // One firm offer per taker at a time (audit H-1, 2026-12-03): asking again frees its earlier offers' coins first, named in
+        // `replaces` or not, so one key can't hold batch after batch of our coins. Only the taker they were made to can.
+        let old: Vec<(String, String)> = self.trades.iter().filter(|(_, h)| h.asker == *sender).map(|(r, h)| (r.clone(), h.signer_id.clone())).collect();
+        for (rumor, signer_id) in old {
+            if matches!(self.signer.call(&Call::ReleaseTrade { id: signer_id }), Ok(Reply::Nothing)) {
+                self.trades.remove(&rumor);
+                println!("trade offer {rumor} replaced by its taker: its coins are free again");
+            }
+        }
+        let ready = match self.signer.call(&Call::TradeCoins { side: p.side, give: p.give.0 }) {
+            Ok(Reply::TradeReady { id: signer_id, coins, pay_to, change_to, fee, valid_until }) => (signer_id, coins, pay_to, change_to, fee, valid_until),
+            Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.reject(sender, id, "this maker's price feed is down; no trades now", now),
+            other => {
+                eprintln!("rfq: trade prepare refused: {other:?}");
+                return self.reject(sender, id, "this maker can't trade that amount right now", now);
+            }
+        };
+        let (signer_id, coins, pay_to, change_to, fee, valid_until) = ready;
+        let ready = TradeReady { give: p.give, fee: Units(fee), valid_until, coins, change_to, pay_to };
+        let (event, rumor) = self.reply(sender, id, Body::TradeReady(ready.clone()), now).ok()?;
+        println!(
+            "trade offer {} to {}: the taker {}…, {} of our coins held until {}",
+            signer_id,
+            &sender.to_hex()[..12],
+            match p.side {
+                TradeSide::Buy => format!("buys L-BTC for {:.8} L-USDt", p.give.0 as f64 / 1e8),
+                TradeSide::Sell => format!("sells {:.8} L-BTC", p.give.0 as f64 / 1e8),
+            },
+            ready.coins.len(),
+            ready.valid_until
+        );
+        self.trades.retain(|_, h| h.ready.valid_until + 600 >= now);
+        self.trades.insert(rumor, HeldTrade { asker: *sender, side: p.side, signer_id, ready });
+        Some(event)
+    }
+
+    /// The taker's irrevocable acceptance: the signer checks it and signs last; we broadcast at once and, as soon as the node takes
+    /// it, hedge. Within the signer's checks there is no choice left (the user's decision, 2026-12-01).
+    fn on_trade_signed(&mut self, sender: &PublicKey, id: &str, t: TradeSigned, now: u64) -> Option<Event> {
+        let Some(held) = self.trades.get(&t.ready_event).cloned() else {
+            return self.decline(sender, id, "no firm offer of this maker matches", now);
+        };
+        if held.asker != *sender {
+            return self.decline(sender, id, "no firm offer of this maker matches", now);
+        }
+        println!("trade offer {}: the taker signed, for {} at Bitfinex's {} ms", held.signer_id, t.get.0, t.at);
+        if let Err(e) = rules::check_trade_signed(&t) {
+            return self.decline(sender, id, &format!("declined: {e:?}"), now);
+        }
+        let (side, give) = (held.side, held.ready.give.0);
+        // Whatever we build here, the signer checks it pays us the terms before it signs.
+        let tx = match self.rebuild_trade(&held, &t) {
+            Ok(tx) => tx,
+            Err(e) => return self.decline(sender, id, &format!("declined: {e}"), now),
+        };
+        let call = Call::SignTrade { id: held.signer_id.clone(), tx: simplicityhl::elements::encode::serialize_hex(&tx), get: t.get.0, price: t.price.0, at: t.at };
+        let raw = match self.signer.call(&call) {
+            Ok(Reply::SignedTrade(raw)) => raw,
+            Ok(Reply::Refused(Refusal::TradeNoBook)) => return self.decline(sender, id, "this maker's record of the book has a gap at that moment; not traded", now),
+            other => {
+                // The detail stays in our log: it would tell a prober about our signer and our book (audit L-2).
+                eprintln!("rfq: trade refused by the signer: {other:?}");
+                return self.decline(sender, id, "this maker's signer refused the trade", now);
+            }
+        };
+        let tx: simplicityhl::elements::Transaction = match from_hex(&raw).ok().and_then(|b| simplicityhl::elements::encode::deserialize(&b).ok()) {
+            Some(tx) => tx,
+            None => return self.decline(sender, id, "the signer's trade can't be read", now),
+        };
+        let txid = match self.chain.broadcast(&tx) {
+            Ok(txid) => txid,
+            Err(e) => {
+                // Signed and committed, so our coins stay used until the signer sees from the chain that it can never confirm.
+                eprintln!("rfq: ATTENTION trade {} signed but its broadcast was refused ({e}); its coins stay used until a conflicting spend confirms", held.signer_id);
+                self.dead_trades.push((held.signer_id.clone(), now, now));
+                self.trades.remove(&t.ready_event);
+                return self.decline(sender, id, "the trade couldn't be broadcast: the taker's coins were spent first, or it expired", now);
+            }
+        };
+        self.trades.remove(&t.ready_event);
+        println!("trade {txid}: broadcast, the taker {} (offer {}, at Bitfinex's {} ms)", trade_text(side, give, t.get.0), held.signer_id, t.at);
+        // Our coins changed: the trade offer's sizes, and the swaps', republished now, not at the next reading.
+        self.refresh.store(true, Ordering::SeqCst);
+        if let Some(cmd) = self.cfg.trade.as_ref().and_then(|c| c.hedge_command.clone()) {
+            let side = match side {
+                TradeSide::Buy => "buy",
+                TradeSide::Sell => "sell",
+            };
+            match std::process::Command::new(&cmd).args([side, &give.to_string(), &t.get.0.to_string(), &txid.to_string()]).spawn() {
+                Ok(_) => println!("trade {txid}: hedging: {side} {give} {}", t.get.0),
+                Err(e) => eprintln!("rfq: trade {txid} is in the mempool but the hedge command failed to start: {e}"),
+            }
+        }
+        let body = Body::TradeDone(TradeDone { ready_event: t.ready_event, txid: txid.to_string() });
+        match self.reply(sender, id, body, now) {
+            Ok((event, _)) => Some(event),
+            Err(e) => {
+                // The trade stands either way: the taker's page also watches the chain for it.
+                eprintln!("rfq: trade {txid}: telling the taker it is done failed: {e:?}");
+                None
+            }
+        }
+    }
+
+    /// The transaction the taker signed, built again from its seed, its coins (read from the chain, which their secrets must open)
+    /// and ours as offered, with its signatures added: it must have the txid the taker named.
+    fn rebuild_trade(&self, held: &HeldTrade, t: &TradeSigned) -> Result<simplicityhl::elements::Transaction, String> {
+        use liq2any_chain::liquid::{lbtc, network, SecretCoin};
+        use liq2any_chain::trade::{named_coin, rebuild, secrets_from_text, Side, Terms as TradeTerms};
+        use simplicityhl::elements::{Address, Txid};
+        use std::str::FromStr;
+        let coin = |c: &TradeCoin| -> Result<SecretCoin, String> {
+            let parent = self.chain.tx(&Txid::from_str(&c.txid).map_err(|e| e.to_string())?)?;
+            named_coin(&parent, c.vout, secrets_from_text(&c.asset, c.value.0, &c.asset_bf, &c.value_bf)?)
+        };
+        let address = |s: &str| -> Result<Address, String> {
+            let a = Address::from_str(s).map_err(|_| format!("{s} isn't a Liquid address"))?;
+            if *a.params != *network().params || !a.is_blinded() {
+                return Err(format!("{s} isn't a confidential address of this network"));
+            }
+            Ok(a)
+        };
+        let taker = Side { coins: t.coins.iter().map(coin).collect::<Result<_, _>>()?, pay_to: address(&t.to)?, change_to: address(&t.to)? };
+        let maker = Side {
+            coins: held.ready.coins.iter().map(coin).collect::<Result<_, _>>()?,
+            pay_to: address(&held.ready.pay_to)?,
+            change_to: address(&held.ready.change_to)?,
+        };
+        let (give_asset, get_asset) = match held.side {
+            TradeSide::Buy => (usdt(), lbtc()),
+            TradeSide::Sell => (lbtc(), usdt()),
+        };
+        let terms = TradeTerms { give_asset, give: held.ready.give.0, get_asset, get: t.get.0, fee: held.ready.fee.0 };
+        let seed = hex32(&t.seed).ok_or("the seed isn't 32 bytes")?;
+        let signatures = t.signatures.iter().map(|s| from_hex(s)).collect::<Result<Vec<_>, _>>()?;
+        Ok(rebuild(&terms, &taker, &maker, &seed, &signatures, &t.txid)?.0)
     }
 
     fn on_request(&mut self, sender: &PublicKey, id: &str, request: Request, now: u64) -> Option<Event> {
@@ -419,6 +676,8 @@ impl Handler {
                 if let Some(n) = self.negotiations.get_mut(id) {
                     n.answered = Some((rumor_id.to_string(), event.clone()));
                 }
+                // What this swap commits comes off what we offer: republished now.
+                self.refresh.store(true, Ordering::SeqCst);
                 Some(event)
             }
             Err(reason) => {
@@ -734,8 +993,15 @@ fn run_relay(
             let balances_now = balances_changed.load(Ordering::SeqCst);
             if last_offer.is_none_or(|t| t.elapsed() >= offer_every) || balances_now != offered_for {
                 offered_for = balances_now;
-                let offer = handler.lock().map_err(|_| "poisoned".to_string()).and_then(|mut h| h.offer(now_secs()));
-                match offer.and_then(|o| relay.publish(&o)) {
+                // No swap offer from a maker that only trades.
+                let offer = handler.lock().map_err(|_| "poisoned".to_string()).and_then(|mut h| if h.cfg.pairs.is_empty() { Ok(None) } else { h.offer(now_secs()).map(Some) });
+                // The trade offer beside it, only while the signer trades and its book is live.
+                if let Some(t) = handler.lock().ok().and_then(|mut h| h.trade_offer(now_secs())) {
+                    if let Err(e) = relay.publish(&t) {
+                        eprintln!("rfq: {url}: {e}");
+                    }
+                }
+                match offer.and_then(|o| o.map_or(Ok(()), |o| relay.publish(&o))) {
                     Ok(()) => last_offer = Some(Instant::now()),
                     Err(e) => {
                         eprintln!("rfq: {url}: {e}");
@@ -766,7 +1032,9 @@ fn run_relay(
 
 /// One read of what we hold. A failure reads as nothing, so we don't quote on stale funds. A change bumps `changed`, which has
 /// every relay publish a new offer at once, rather than at its next turn: funds just arrived, or ran out.
-fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &AtomicU64) -> bool {
+/// `force`: the offers are republished even if these two balances didn't change (a trade moves L-BTC too, which the trade offer
+/// sizes from).
+fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &AtomicU64, force: bool) -> bool {
     let (read, ok) = match signer.call(&Call::Capacity) {
         Ok(Reply::Capacity { polygon_units, liquid_units }) => ((polygon_units, liquid_units / 100), true),
         other => {
@@ -775,12 +1043,20 @@ fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &At
         }
     };
     if let Ok(mut b) = balances.lock() {
-        if *b != read {
+        if *b != read || force {
             changed.fetch_add(1, Ordering::SeqCst);
         }
         *b = read;
     }
     ok
+}
+
+/// A trade for the log, from the taker's side: what it gave and got.
+fn trade_text(side: TradeSide, give: u64, get: u64) -> String {
+    match side {
+        TradeSide::Buy => format!("bought {:.8} L-BTC for {:.8} L-USDt", get as f64 / 1e8, give as f64 / 1e8),
+        TradeSide::Sell => format!("sold {:.8} L-BTC for {:.8} L-USDt", give as f64 / 1e8, get as f64 / 1e8),
+    }
 }
 
 /// Start answering on every configured relay.
@@ -794,14 +1070,21 @@ pub fn start(cfg: RfqConfig, maker: &crate::Config) -> Result<(PublicKey, Outbox
     let mut reader = Client::connect(&maker.signer_socket)?;
     let balances = handler.balances.clone();
     let changed = Arc::new(AtomicU64::new(0));
-    read_balances(&mut reader, &balances, &changed);
+    read_balances(&mut reader, &balances, &changed, false);
     let bump = changed.clone();
-    // A failed read, such as the first after the signer restarts, is tried again soon, so the offer isn't left at nothing.
+    let refresh = handler.refresh.clone();
+    // A failed read, such as the first after the signer restarts, is tried again soon, so the offer isn't left at nothing. A swap
+    // accepted or a trade sent asks for a reading at once.
     std::thread::spawn(move || {
         let mut wait = BALANCES_EVERY;
         loop {
-            std::thread::sleep(wait);
-            wait = if read_balances(&mut reader, &balances, &bump) { BALANCES_EVERY } else { BALANCES_RETRY };
+            let start = Instant::now();
+            let mut now_please = false;
+            while start.elapsed() < wait && !now_please {
+                std::thread::sleep(Duration::from_millis(250));
+                now_please = refresh.swap(false, Ordering::SeqCst);
+            }
+            wait = if read_balances(&mut reader, &balances, &bump, now_please) { BALANCES_EVERY } else { BALANCES_RETRY };
         }
     });
     let handler = Arc::new(Mutex::new(handler));

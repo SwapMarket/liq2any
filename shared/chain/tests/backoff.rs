@@ -1,4 +1,4 @@
-//! A rate-limited API: one request per 429, then a pause for every request to that host, as long as it asks.
+//! A rate-limited API: one request per 429, then every request to that host refused at once, unasked, for as long as it asks.
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,15 +34,21 @@ fn server(limited: usize) -> (String, Arc<AtomicUsize>) {
 }
 
 #[test]
-fn a_429_is_asked_once_and_then_waited_out() {
+fn a_429_is_asked_once_and_then_left_alone_until_its_pause_ends() {
     let (url, count) = server(1);
     let api = Esplora::Http(url);
     let err = api.tip().unwrap_err();
     assert!(err.contains("429"), "{err}");
     assert_eq!(count.load(Ordering::SeqCst), 1, "no quick retries into a rate limit");
+    // During the pause: refused at once, without asking the host, so a caller holding the signer isn't kept waiting.
     let start = Instant::now();
+    let err = api.tip().unwrap_err();
+    assert!(err.contains("rate limited"), "{err}");
+    assert!(start.elapsed() < Duration::from_millis(500), "it didn't wait out the pause");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "the host wasn't asked during its pause");
+    // Once it ends, the next request goes.
+    std::thread::sleep(Duration::from_millis(2100));
     assert_eq!(api.tip(), Ok(100));
-    assert!(start.elapsed() >= Duration::from_millis(1900), "the next request waited for Retry-After");
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 

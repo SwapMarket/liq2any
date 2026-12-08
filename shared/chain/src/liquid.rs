@@ -124,7 +124,7 @@ pub struct Coin {
     pub height: Option<u32>,
 }
 
-fn input(previous_output: OutPoint, sequence: Sequence) -> TxIn {
+pub(crate) fn input(previous_output: OutPoint, sequence: Sequence) -> TxIn {
     TxIn {
         previous_output,
         is_pegin: false,
@@ -156,6 +156,31 @@ pub fn sign_keypath(tx: &mut Transaction, utxos: &[TxOut], index: usize, key: &K
     bytes.push(SchnorrSighashType::All as u8);
     tx.input[index].witness.script_witness = Witness::from_slice(&[bytes]);
     Ok(())
+}
+
+/// Whether input `index` carries a valid key-path signature, as `sign_keypath` makes: one witness item and no annex, a Schnorr
+/// signature with SIGHASH_ALL (65 bytes) or the default (64), over this transaction and these spent outputs, by the key of the
+/// taproot output it spends. A txid doesn't cover witnesses, so this is the only check that a signature is real.
+pub fn verify_keypath(tx: &Transaction, utxos: &[TxOut], index: usize, genesis: BlockHash) -> Res<()> {
+    use simplicityhl::elements::secp256k1_zkp::{schnorr::Signature, XOnlyPublicKey};
+    let items = &tx.input.get(index).ok_or("no such input")?.witness.script_witness;
+    let items: Vec<&[u8]> = items.iter().collect();
+    let [sig] = items.as_slice() else { return Err(format!("input {index} doesn't hold exactly one signature")) };
+    let kind = match sig.len() {
+        64 => SchnorrSighashType::Default,
+        65 if sig[64] == SchnorrSighashType::All as u8 => SchnorrSighashType::All,
+        _ => return Err(format!("input {index}'s signature isn't a SIGHASH_ALL key-path signature")),
+    };
+    let script = utxos.get(index).ok_or("no spent output for an input")?.script_pubkey.as_bytes();
+    if script.len() != 34 || script[0] != 0x51 || script[1] != 0x20 {
+        return Err(format!("input {index} doesn't spend a taproot output"));
+    }
+    let key = XOnlyPublicKey::from_slice(&script[2..]).map_err(|e| e.to_string())?;
+    let hash = SighashCache::new(tx).taproot_key_spend_signature_hash(index, &Prevouts::All(utxos), kind, genesis).map_err(|e| e.to_string())?;
+    let sig = Signature::from_slice(&sig[..64]).map_err(|e| e.to_string())?;
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig, &Message::from_digest(hash.to_byte_array()), &key)
+        .map_err(|_| format!("input {index}'s signature doesn't verify"))
 }
 
 /// A wallet holding only blinded coins. If it held explicit ones, anyone could read an input's value and so bound the

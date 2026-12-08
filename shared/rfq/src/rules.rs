@@ -355,3 +355,165 @@ impl RateLimit {
         true
     }
 }
+
+// ---- Trades on Liquid (docs/lbtc.md) ----
+
+/// How long a maker's firm offer of its coins for a trade lasts, and so how long they are reserved: a minute at most (the user's
+/// decision, 2026-12-01). Long enough to watch the live price and accept, not to tie coins up.
+pub const MAX_TRADE_READY_SECS: u64 = 60;
+/// How long a maker holds its coins for one firm offer: the page's 30 seconds to confirm it, and Nostr's delays either way. A taker
+/// gets one offer; asking again, where a page does, frees the offer it replaces.
+pub const TRADE_HOLD_SECS: u64 = 45;
+/// The oldest acceptance a maker honours, in milliseconds: Nostr delays messages by seconds, and the taker's cancel follows 15
+/// seconds after it signs.
+pub const MAX_TRADE_ACCEPT_AGE_MS: u64 = 10_000;
+/// The most a maker may name as the trade's fee, in sats. The maker pays it; this only bounds the shape the taker builds.
+pub const MAX_TRADE_FEE: u64 = 2_000;
+/// The most coins a maker may bring to one trade.
+pub const MAX_TRADE_COINS: usize = 8;
+/// L-BTC's base units per BTC, and L-USDt's per dollar: both 8 decimals on Liquid.
+const COIN: u128 = 100_000_000;
+
+/// What a trade pays the taker, from Bitfinex's `price` (L-USDt base units per BTC; see `trade_quote`) and the maker's spread: a
+/// buy gives L-USDt for L-BTC at the price plus the spread, a sell L-BTC for L-USDt at the price less it. Rounded down, so the taker
+/// never gets more than the price. The page and the maker run this same function, so they agree to the unit.
+pub fn trade_get(side: TradeSide, give: u64, price: u64, spread_bps: u32) -> Option<u64> {
+    let (give, mid, bps) = (u128::from(give), u128::from(price), u128::from(spread_bps));
+    if mid == 0 || bps >= 10_000 {
+        return None;
+    }
+    let get = match side {
+        TradeSide::Buy => give.checked_mul(COIN)?.checked_mul(10_000)? / mid.checked_mul(10_000 + bps)?,
+        TradeSide::Sell => give.checked_mul(mid)?.checked_mul(10_000 - bps)? / (COIN * 10_000),
+    };
+    u64::try_from(get).ok().filter(|g| *g > 0)
+}
+
+/// The price a trade of `give` is made at, and what it pays, from Bitfinex's top levels: the bid walked for the L-BTC a seller gives,
+/// or the ask walked for the L-BTC a buyer gets, which is what the maker hedges at (the user's decision, 2026-12-02). A buyer's size
+/// is known only from the price, so the ask is walked for what its best level alone would buy, and the trade made at that average:
+/// one pass, the same on the page and at the maker. `None` if the top levels can't fill it.
+pub fn trade_quote(side: TradeSide, give: u64, top: &crate::book::Top, spread_bps: u32) -> Option<(u64, u64)> {
+    let price = match side {
+        TradeSide::Sell => top.walk(false, give)?,
+        TradeSide::Buy => top.walk(true, trade_get(side, give, top.asks.first()?.0, spread_bps)?)?,
+    };
+    Some((price, trade_get(side, give, price, spread_bps)?))
+}
+
+/// A Liquid address's shape only; that it is confidential and of this network is checked where it is parsed. The longest is a
+/// confidential taproot address: 121 characters on testnet (`tlq1`), 120 on mainnet (`lq1`), 119 on regtest (`el1`).
+/// The most a taker may give on this side, in its own base units, that the maker's free coins can pay at `price`: L-BTC for a buy
+/// (less the trade's `fee`, which is the maker's), L-USDt for a sell (with `lbtc` covering the fee). The maker holds 2% over what
+/// it pays (the firm offer's margin), so that comes off too. What the trade offer may say is available.
+pub fn trade_capacity(side: TradeSide, usdt: u64, lbtc: u64, price: u64, spread_bps: u32, fee: u64) -> u64 {
+    let (price, bps) = (u128::from(price), u128::from(spread_bps));
+    if price == 0 || bps >= 10_000 || lbtc < fee {
+        return 0;
+    }
+    let max = match side {
+        // Paying L-BTC: what it can pay, less the fee and the margin, priced at the ask with the spread.
+        TradeSide::Buy => u128::from(lbtc - fee) * 50 / 51 * price * (10_000 + bps) / (COIN * 10_000),
+        // Paying L-USDt: what it can pay, less the margin, as L-BTC at the bid less the spread.
+        TradeSide::Sell => u128::from(usdt) * 50 / 51 * COIN * 10_000 / (price * (10_000 - bps)),
+    };
+    u64::try_from(max).unwrap_or(u64::MAX)
+}
+
+fn plausible_address(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The taker's check of the maker's coins for a trade, before building anything. That the secrets open the coins on chain, and
+/// that the addresses are confidential and of this network, are checked where those are read (`trade::secrets_open`, address
+/// parsing).
+pub fn check_trade_ready(prepare: &TradePrepare, ready: &TradeReady, now: u64) -> Result<(), Refused> {
+    if now > ready.valid_until {
+        return Err(Refused::QuoteExpired);
+    }
+    if ready.valid_until > now + MAX_TRADE_READY_SECS {
+        return Err(Refused::Malformed("coins offered too long"));
+    }
+    if ready.give != prepare.give {
+        return Err(Refused::BadAmounts);
+    }
+    if ready.fee.0 == 0 || ready.fee.0 > MAX_TRADE_FEE {
+        return Err(Refused::Malformed("the trade's fee"));
+    }
+    if ready.coins.is_empty() || ready.coins.len() > MAX_TRADE_COINS {
+        return Err(Refused::Malformed("the maker's coins"));
+    }
+    coins_ok(&ready.coins).ok_or(Refused::Malformed("a maker's coin"))?;
+    if !plausible_address(&ready.pay_to) || !plausible_address(&ready.change_to) {
+        return Err(Refused::Malformed("a maker's address"));
+    }
+    Ok(())
+}
+
+/// Each coin well formed, and none named twice.
+fn coins_ok(coins: &[TradeCoin]) -> Option<()> {
+    for c in coins {
+        if hex32(&c.txid).is_none() || hex32(&c.asset).is_none() || hex32(&c.asset_bf).is_none() || hex32(&c.value_bf).is_none() || c.value.0 == 0 {
+            return None;
+        }
+    }
+    let mut outpoints: Vec<(&str, u32)> = coins.iter().map(|c| (c.txid.as_str(), c.vout)).collect();
+    outpoints.sort();
+    outpoints.dedup();
+    (outpoints.len() == coins.len()).then_some(())
+}
+
+/// The maker's check of a signed trade's shape, before reading anything on chain: a seed, the taker's coins (as many as a maker
+/// may bring), one Schnorr signature for each, an address and a txid.
+pub fn check_trade_signed(signed: &TradeSigned) -> Result<(), Refused> {
+    if hex32(&signed.seed).is_none() || hex32(&signed.txid).is_none() || hex32(&signed.ready_event).is_none() {
+        return Err(Refused::Malformed("the trade's seed or ids"));
+    }
+    if signed.coins.is_empty() || signed.coins.len() > MAX_TRADE_COINS || coins_ok(&signed.coins).is_none() {
+        return Err(Refused::Malformed("the taker's coins"));
+    }
+    let sig_ok = |s: &String| matches!(s.len(), 128 | 130) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if signed.signatures.len() != signed.coins.len() || !signed.signatures.iter().all(sig_ok) {
+        return Err(Refused::Malformed("the taker's signatures"));
+    }
+    if !plausible_address(&signed.to) {
+        return Err(Refused::Malformed("the taker's address"));
+    }
+    Ok(())
+}
+
+/// The maker's check of the price a taker accepted at, before it signs (the user's decision, 2026-12-01). `hedge` is the price the
+/// maker could hedge at the acceptance's `at`, from its own record of Bitfinex's book: the ask walked for the size when the taker
+/// buys L-BTC (the maker buys it back), the bid when the taker sells (the maker sells it on), in L-USDt base units per BTC.
+/// `tolerance_bps`, the maker's own setting, is how far the trade may fall short of that hedge. Within those, and no older than
+/// `MAX_TRADE_ACCEPT_AGE_MS`, the maker must settle and hedge at once: declining then is the abandonment the page records.
+pub fn check_trade_price(side: TradeSide, give: u64, signed: &TradeSigned, spread_bps: u32, hedge: u64, tolerance_bps: u32, now_ms: u64) -> Result<(), Refused> {
+    if signed.at > now_ms + MAX_CLOCK_SKEW_SECS * 1_000 || now_ms > signed.at + MAX_TRADE_ACCEPT_AGE_MS {
+        return Err(Refused::Stale);
+    }
+    // The taker's own arithmetic, at the mid it saw: it must be what it signed for.
+    if trade_get(side, give, signed.price.0, spread_bps) != Some(signed.get.0) {
+        return Err(Refused::BadAmounts);
+    }
+    let (give, get, hedge, tol) = (u128::from(give), u128::from(signed.get.0), u128::from(hedge), u128::from(tolerance_bps));
+    if hedge == 0 || tol >= 10_000 {
+        return Err(Refused::BadAmounts);
+    }
+    let covered = match side {
+        // The maker receives `give` L-USDt and buys back `get` sats at the ask: give >= get * ask * (1 - tol).
+        TradeSide::Buy => give * COIN * 10_000 >= get * hedge * (10_000 - tol),
+        // The maker pays `get` L-USDt and sells the `give` sats at the bid: get <= give * bid * (1 + tol).
+        TradeSide::Sell => get * COIN * 10_000 <= give * hedge * (10_000 + tol),
+    };
+    covered.then_some(()).ok_or(Refused::BadAmounts)
+}
+
+/// A trade offer's sides: each at most once, with sensible limits.
+pub fn trade_sides_ok(sides: &[TradeSideOffer]) -> bool {
+    let mut seen = vec![];
+    sides.iter().all(|s| {
+        let fresh = !seen.contains(&s.side);
+        seen.push(s.side);
+        fresh && s.min.0 > 0 && s.min <= s.max && s.spread_bps <= 1_000
+    })
+}

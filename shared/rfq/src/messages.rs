@@ -15,7 +15,7 @@ pub const TOPIC: &str = "liq2any";
 pub const MAX_EVENT_BYTES: usize = 32 * 1024;
 
 /// A base-unit amount, as a decimal string so it survives JSON parsers that lose precision on large numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Units(pub u64);
 
 impl Serialize for Units {
@@ -329,6 +329,111 @@ pub struct Reject {
     pub reason: String,
 }
 
+// ---- Trades on Liquid: L-BTC against L-USDt in one transaction, signed by the taker first and the maker last (docs/lbtc.md) ----
+
+/// Which way the taker trades: `buy` gives L-USDt for L-BTC, `sell` gives L-BTC for L-USDt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TradeSide {
+    Buy,
+    Sell,
+}
+
+/// A maker's public trade offer: its own addressable event, which clients that don't trade ignore. Amounts are in base units of
+/// what the taker gives: L-USDt for `buy`, L-BTC for `sell`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeOffer {
+    pub v: u32,
+    pub network: String,
+    pub sides: Vec<TradeSideOffer>,
+    pub relays: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeSideOffer {
+    pub side: TradeSide,
+    pub min: Units,
+    pub max: Units,
+    pub available: Units,
+    /// The maker's spread to Bitfinex's mid, in basis points: above it for `buy` (its ask), below it for `sell` (its bid).
+    pub spread_bps: u32,
+}
+
+/// Taker to maker: get ready for a trade of `give`, in base units of what the taker gives. No price yet: the page prices it
+/// live, against Bitfinex's mid and the offer's spread, until the taker accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradePrepare {
+    pub side: TradeSide,
+    pub give: Units,
+    /// The rumor id of this taker's earlier `TradeReady`, when it asks again for one it didn't confirm: the maker frees that
+    /// offer's coins first, so asking again doesn't tie up more of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+}
+
+/// One of the maker's coins, with the secrets that open it, so the taker can build a balanced trade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeCoin {
+    pub txid: String,
+    pub vout: u32,
+    pub asset: String,
+    pub value: Units,
+    pub asset_bf: String,
+    pub value_bf: String,
+}
+
+/// Maker to taker: what the trade's transaction needs from the maker, valid until `valid_until` (seconds): its coins, its
+/// confidential addresses, and the fee it pays. No price: that is the offer's spread to Bitfinex's mid at the moment of acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeReady {
+    pub give: Units,
+    pub fee: Units,
+    pub valid_until: u64,
+    pub coins: Vec<TradeCoin>,
+    pub pay_to: String,
+    pub change_to: String,
+}
+
+/// Taker to maker: the trade, built and signed by the taker over everything, which is its irrevocable acceptance. `mid` is
+/// Bitfinex's mid it priced at, in L-USDt base units per BTC, seen at `at` (milliseconds); `get` what that pays it at the offer's
+/// spread. The maker checks the price against its own record of the mid at `at`, signs last and broadcasts.
+///
+/// Not the transaction itself: its range proofs, gift-wrapped, are far over a Nostr message's size. The taker built it from
+/// `seed` alone (`trade::build_from`), so the maker, with the taker's coins and address, builds the same bytes, adds the
+/// taker's signatures, and checks the result is `txid`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeSigned {
+    /// The rumor id of the `TradeReady` it uses.
+    pub ready_event: String,
+    /// 32 bytes, hex: every blinding factor, nonce and proof of the transaction comes from it.
+    pub seed: String,
+    /// The taker's coins, in the order they are spent, with the secrets that open them.
+    pub coins: Vec<TradeCoin>,
+    /// The taker's confidential address: what it gets and its change go there.
+    pub to: String,
+    /// One signature per coin of the taker, in order, hex.
+    pub signatures: Vec<String>,
+    pub txid: String,
+    pub get: Units,
+    /// Bitfinex's price it priced at, from the book walked for its size (`rules::trade_quote`).
+    pub price: Units,
+    pub at: u64,
+}
+
+/// Maker to taker: broadcast. A decline is an `RfqReject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradeDone {
+    pub ready_event: String,
+    pub txid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "body", rename_all = "kebab-case")]
 pub enum Body {
@@ -348,6 +453,10 @@ pub enum Body {
     ReleaseAsk(ReleaseAsk),
     CancelAsk(CancelAsk),
     Cancelled(Cancelled),
+    TradePrepare(TradePrepare),
+    TradeReady(TradeReady),
+    TradeSigned(TradeSigned),
+    TradeDone(TradeDone),
 }
 
 /// Every private message. `id` is 32 random bytes in hex, set by the taker and repeated throughout a negotiation.

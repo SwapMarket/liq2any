@@ -35,6 +35,8 @@ const TESTNET = {
   // Reown's project id is public by nature, because a static page can't hide it. It is shared with sol2base and eth2base.
   walletConnectProject: 'c001d9e3d0c6308a5ce7e5932d40064a',
   // Only on test networks, so a mainnet build has no Faucet tab. The stand-in token's own faucet gives up to 1,000 a call.
+  // L-BTC against L-USDt in one transaction (docs/lbtc.md): offered on test networks until it is tested there.
+  trades: true,
   faucet: {
     drip: '100',
     pol: 'https://faucet.polygon.technology',
@@ -104,6 +106,8 @@ const MAINNET = {
   token: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
   tokenName: 'USDT0',
   faucet: null,
+  // Not until trades are tested on the test networks.
+  trades: false,
   // The most one swap may move, in USDT units of 10^-6, as liq2sol's 1000 USDT (decision P4).
   maxSwapUnits: 1000000000n,
   liquidConfirmations: 1,
