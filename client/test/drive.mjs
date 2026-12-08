@@ -361,6 +361,20 @@ async function settingsSources() {
   await page.getByRole('button', { name: 'Save' }).click();
   if (await page.evaluate(() => JSON.parse(localStorage.getItem('liq2any.settings') ?? '{}').esplora)) throw new Error('choosing the defaults again kept a custom list');
   step('the Liquid sources are picked from a list or typed in, kept, and back to the defaults when chosen again');
+  // Closed by a click outside, as Cancel, but not by a drag from a field that ends outside.
+  await openSettings(page);
+  await page.locator('#s-relays').fill('wss://changed.invalid');
+  const field = await page.locator('#s-relays').boundingBox();
+  await page.mouse.move(field.x + 10, field.y + field.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await new Promise((r) => setTimeout(r, 300));
+  if (!(await page.locator('dialog[open]').count())) throw new Error('a drag from a field that ended outside closed the settings');
+  await page.mouse.click(5, 5);
+  await page.locator('dialog').waitFor({ state: 'detached', timeout: 5000 });
+  if (await page.evaluate(() => JSON.parse(localStorage.getItem('liq2any.settings') ?? '{}').relays)) throw new Error('closing by a click outside saved the settings');
+  step('a click outside closes the settings without saving, and a drag that ends outside does not');
   await page.context().close();
 }
 

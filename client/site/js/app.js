@@ -4112,6 +4112,16 @@ function settingsDialog() {
       },
     }, 'Save'),
     h('button', { class: 'btn quiet', onclick: () => { dialog.close(); dialog.remove(); } }, 'Cancel'));
+  // A click outside closes it as Cancel does, nothing saved. Only one that both starts and ends outside: a drag that selects text
+  // in a field and is let go outside isn't one. Escape closes it too, and either way it leaves the page.
+  const outside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  dialog.addEventListener('click', (e) => { if (pressedOutside && outside(e)) dialog.close(); });
+  dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
 }
@@ -4194,9 +4204,10 @@ function faucetView() {
     h('ol', { class: 'faucet-steps' },
       h('li', {}, `Connect a wallet. It is asked to add ${NETWORK.chainParams.chainName} if it doesn't know it.`),
       h('li', {}, 'Get a little test POL for fees from ', link(f.pol, 'the Polygon faucet'), '.'),
-      h('li', {}, `Get ${f.drip} ${NETWORK.tokenName} below.`),
+      // The button shows only with a wallet connected: until then, the one below connects it.
+      h('li', {}, wallet ? `Press “Get ${f.drip} ${NETWORK.tokenName}” below.` : `Press “Get ${f.drip} ${NETWORK.tokenName}”, which appears below once a wallet is connected.`),
       h('li', {}, `Swap ${NETWORK.tokenName} → L-USDt. You only need a Liquid address, because the maker provides the fee coin for your claim.`),
-      h('li', {}, 'To swap back, your Liquid wallet needs L-BTC for fees, from ', link(f.liquid, 'the Liquid testnet faucet'), '. The maker sends POL for your Polygon claim.')),
+      h('li', {}, 'To swap back, and to try Liquid BTC ⇄ USDt swaps, your wallet needs L-BTC from ', link(f.liquid, 'the Liquid testnet faucet'), '.')),
     wallet ? walletView() : null,
     balance,
     wallet
