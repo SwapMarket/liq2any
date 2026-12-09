@@ -463,7 +463,7 @@ export class Engine {
       s.state = 'await_maker';
       s.status = 'The maker didn’t answer. Nothing has changed, and the timed refund still protects you.';
     }
-    if (s.claim_tx) await this.tickClaimed(s);
+    if (s.claim_tx) await this.tickClaimed(s, lock);
     else if (['await_maker', 'signing'].includes(s.state)) {
       const pastClaim = tip >= s.terms.lock_height - NETWORK.claimCutoffBlocks;
       const coins = await this.exactCoins(this.esplora[0], s);
@@ -566,24 +566,39 @@ export class Engine {
       this.set(s, { state: 'refund_wait', status: 'Too close to the maker’s refund to reveal the secret, so it stays hidden.' });
       return;
     }
+    // The maker collects our Polygon lock with the secret the claim reveals, so it must still be able to: open, and claimable for
+    // long enough at the finalized block, as the escrow counts it. Otherwise the secret stays hidden and the lock comes back to us.
+    const block = await this.polygon.block('finalized');
     const lock = await this.lock(s);
     if (!lock || lock.state !== 'open') throw new Error('Our Polygon lock is no longer open, so the claim was not published.');
+    if (!claimable(lock, block) || secsLeft(lock, block, await this.blockMs()) < NETWORK.claimCutoffSecs) {
+      this.set(s, { state: 'refund_wait', status: 'Too close to the deadline of your Polygon lock to reveal the secret, so it stays hidden, and your USDT0 comes back to you.' });
+      return;
+    }
     const hex = W.finish_claim(JSON.stringify({
       swap: swapArgs(s), taker_sk: s.secrets.taker_sk, lock_point: s.secrets.lock_point, lock_secret: s.secrets.lock_secret,
       signed: s.signed, parents: await this.esplora[0].parentsOf(s.signed.tx), maker_share: s.maker_share, genesis: NETWORK.genesis,
     }));
     this.set(s, { claim_tx: hex, state: 'claiming', status: 'Publishing the claim…' });
-    await this.tickClaimed(s);
+    await this.tickClaimed(s, lock);
   }
 
-  // Published means the maker can read the secret, so keep sending until it confirms, or the maker could take both.
-  async tickClaimed(s) {
+  // Published means the maker can read the secret, so keep sending until it confirms, or the maker could take both. Unless our
+  // Polygon lock came back to us, from another device, say: then the maker can never collect it, and sending the claim again
+  // would pay us twice. One the maker collected is no reason to stop: the claim is how we are paid. `lock` is the finalized lock,
+  // read again on every tick.
+  async tickClaimed(s, lock) {
     // From the transaction, not the reply: a lost reply would otherwise leave this waiting on a claim that has already confirmed.
     s.claim_txid ??= W.tx_id(s.claim_tx);
     const status = await this.esplora[0].status(s.claim_txid).catch(() => null);
     if (status?.confirmed) {
       s.state = 'done';
       s.status = 'You were paid on Liquid.';
+      return;
+    }
+    if ((lock ?? (await this.lock(s)))?.state === 'refunded') {
+      s.state = 'refunded';
+      s.status = 'Your Polygon lock was refunded to you, so the claim on Liquid is no longer sent.';
       return;
     }
     try {
