@@ -692,7 +692,7 @@ export function tradeView() {
     last);
   // Coins seen in the mempool: the review already, priced live from the best maker's spread, Accept off until they confirm.
   if (t.state === 'deposit' && t.seen && !t.arrived) {
-    title = 'Accept the trade';
+    title = 'Review the trade';
     const best = bestMaker(t.side, BigInt(t.give));
     const p = best && priceFor(t.side, BigInt(t.give), best.spread_bps);
     const due = nextBlock.trade !== t.id || !nextBlock.at ? 'waiting for 1 confirmation'
