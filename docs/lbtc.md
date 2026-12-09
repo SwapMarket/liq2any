@@ -176,10 +176,13 @@ standing offers.
 
 **UNVERIFIED:**
 
-1. The Elements version and mempool policy of Liquid's functionaries, which produce the blocks.
+1. The Elements version and mempool policy of Liquid's functionaries, which produce the blocks. (2026-12-09: the 0.1 sat/vB floor the
+   fees are built on is confirmed by Liquid's developer docs, Blockstream's Liquid FAQ and ELIP-0201, which gives Elements'
+   default minimum relay fee as 100 sat/kvB; the functionaries' version is published nowhere found.)
 2. How fast a transaction propagates between Liquid nodes, so how long the swap-or-cancel race really lasts.
 3. Whether common Liquid wallets (AQUA, Green, SideSwap) can send to the page's key and receive the L-BTC as section 2 assumes:
-   they should, since both are plain sends.
+   they should, since both are plain sends. (2026-12-09: AQUA and Green send Liquid assets to confidential addresses; whether
+   each accepts a Taproot one, `lq1p…`, as the page's one-time address is, is said nowhere found: one send from each settles it.)
 4. Bitfinex's minimums and fees for L-BTC and L-USDt deposits and withdrawals.
 
 ## 7. Decisions (the user's, 2026-12-01)

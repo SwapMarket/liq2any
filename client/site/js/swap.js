@@ -3,7 +3,7 @@
 import * as W from '../wasm/liq2any_client_wasm.js';
 import { NETWORK, confirmationsFor } from './config.js';
 import { log } from './logs.js';
-import { saveSwap } from './store.js';
+import { loadSwaps, saveSwap } from './store.js';
 
 // USDT units of 10^-6 as text, trailing zeros dropped: 100000 is "0.1".
 const showUnits = (u) => {
@@ -312,8 +312,14 @@ export class Engine {
     };
     // A nonce is made and used inside this call, so answering twice only wastes a little work.
     const answer = JSON.parse(W.answer_claim_offer(JSON.stringify(args)));
-    this.send(s, { type: 'claim-answer', body: { lock_point: s.secrets.lock_point, nonce: answer.nonce, share: answer.share } });
-    this.save(s);
+    // The swap as it is now: the taker may have asked to cancel while this waited on the network. Then the answer, which would let
+    // the maker lock, isn't sent, and the copy this began with isn't saved over the cancel either (2026-12-09: saving it undid an
+    // ask made meanwhile, so the maker's "cancelled" was ignored).
+    const current = loadSwaps()[s.id] ?? s;
+    if (!['fund', 'await_maker'].includes(current.state) || current.maker_cancelled) return;
+    this.send(current, { type: 'claim-answer', body: { lock_point: s.secrets.lock_point, nonce: answer.nonce, share: answer.share } });
+    current.answered = offer.nonce;
+    this.save(current);
   }
 
   // `auto`: sent by the page itself (tickL2P), which never opens a wallet prompt; only a press does.

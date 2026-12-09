@@ -2051,8 +2051,11 @@ try {
       const card = await page.locator('.swap-card').first().getAttribute('data-state', { timeout: 1000 }).catch(() => '');
       console.log(`    the page shows state "${card}" and message "${seen.slice(0, 300)}"`);
       const swaps = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('liq2any.swaps') ?? '{}'))).catch(() => []);
+      // The page's own log, its last lines: what it did and saw, in order.
+      const logged = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('liq2any.logs')).map((k) => localStorage.getItem(k)).join('')).catch(() => '');
+      for (const line of String(logged).split(/\n|(?<=\})\s*,?\s*(?=\{)/).slice(-15)) console.log(`      log: ${line.slice(0, 250)}`);
       for (const x of swaps) {
-        console.log(`    swap ${x.secrets.lock_point.slice(0, 12)}: state ${x.state}, status "${x.status}", tip ${x.tip}, lock height ${x.terms.lock_height}, accepted at ${x.terms.h_accept}, coin ${JSON.stringify(x.coin ?? null)}, signed ${!!x.signed}, lock ${x.lock_id}`);
+        console.log(`    swap ${x.secrets.lock_point.slice(0, 12)}: state ${x.state}, status "${x.status}", tip ${x.tip}, lock height ${x.terms.lock_height}, accepted at ${x.terms.h_accept}, coin ${JSON.stringify(x.coin ?? null)}, signed ${!!x.signed}, lock ${x.lock_id}, maker cancelled ${!!x.maker_cancelled}, restored ${!!x.restored}, answered ${!!x.answered}`);
       }
     }
   }
