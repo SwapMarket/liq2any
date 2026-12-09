@@ -1,16 +1,18 @@
-/* In the style of swapmarket.github.io: deep navy, a dark card with a soft glow, dashed asset rows, and a yellow call to action.
+/* In the style of swapmarket.github.io, on Liquid's deep teal: a dark card with a soft glow, dashed asset rows, and a yellow call
+   to action.
    System fonts only, because this page loads nothing from outside. */
 :root {
-  --bg: #142840;
-  --card: #0f1f30;
-  --deep: #091625;
-  --edge: #1e2d3c;
+  --bg: #0b2a2f;
+  --card: #081f24;
+  --deep: #051519;
+  --edge: #17363a;
   --text: #d7dee4;
   --muted: #a1a9b2;
   --dim: #727e8c;
   --primary: #e8cb2b;
+  --primary-hover: #fee86b;
   --primary-soft: rgb(232 203 43 / 35%);
-  --link: #4fadc2;
+  --link: #4fc2b8;
   --ok: #4fc04f;
   --ok-bg: #0f3a1c;
   --warn-bg: #3d3210;
@@ -91,8 +93,8 @@ dialog.scan video { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: .86rem; color: var(--muted); margin-top: 10px; }
 
 .btn { display: block; width: 100%; margin-top: 10px; padding: 10px 12px; border: 0; border-radius: var(--radius); background: var(--primary); color: var(--card); font: inherit; font-weight: 700; text-transform: uppercase; font-size: .9rem; cursor: pointer; text-align: center; text-decoration: none; }
-.btn:hover:not(:disabled) { background: #fee86b; }
-.btn:disabled { background: #2a3846; color: var(--muted); box-shadow: inset 0 0 0 1px #3a4a5a; cursor: not-allowed; }
+.btn:hover:not(:disabled) { background: var(--primary-hover); }
+.btn:disabled { background: #1d3a3e; color: var(--muted); box-shadow: inset 0 0 0 1px #2c4c50; cursor: not-allowed; }
 .btn.quiet { background: transparent; color: var(--text); border: 1px solid var(--dim); }
 .btn.quiet:hover:not(:disabled) { background: var(--edge); }
 /* The file picker's own button, as a quiet button rather than the browser's grey. */
@@ -171,7 +173,7 @@ tbody tr.off { opacity: .45; cursor: default; }
 .empty { padding: 18px; text-align: center; color: var(--muted); font-size: .9rem; }
 
 .hero { text-align: center; margin: 40px 0 8px; }
-.hero h1 { margin: 0; font-size: clamp(1.9rem, 6vw, 3.2rem); line-height: 1.12; font-weight: 800; background: linear-gradient(90deg, #eac806, #2084f6); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero h1 { margin: 0; font-size: clamp(1.9rem, 6vw, 3.2rem); line-height: 1.12; font-weight: 800; background: linear-gradient(90deg, #22e1c9, #8247e5); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .hero p { margin: 10px 0 0; color: #e8edf1; }
 
 .list { max-width: 960px; margin: 0 auto; }
@@ -185,7 +187,7 @@ dialog h4 { margin: 14px 0 4px; padding-top: 10px; border-top: 1px solid var(--e
 .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .icon-btns { display: flex; gap: 6px; }
 .icon-btn { width: 44px; height: 32px; border: 0; border-radius: 8px; background: var(--primary); color: var(--card); font-size: 1rem; cursor: pointer; }
-.icon-btn:hover { background: #fee86b; }
+.icon-btn:hover { background: var(--primary-hover); }
 .icon-btn.danger { background: #6b0f0f; color: #ffd9d4; }
 .icon-btn.danger:hover { background: #8b0000; }
 
