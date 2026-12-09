@@ -83,7 +83,7 @@ export function tradeHistoryItems(expanded) {
   const endedAs = (r) => (r.state === 'spent' && r.spentBy === 'trade' ? 'done' : r.state === 'spent' && r.spentBy === 'refund' ? 'refunded' : ended[r.state]);
   return Object.values(records()).map((r) => {
     const key = `trade:${r.id}`;
-    const price = r.get && (r.side === 'buy' ? (BigInt(r.give) * 100_000_000n) / BigInt(r.get) : (BigInt(r.get) * 100_000_000n) / BigInt(r.give));
+    const price = r.get && effectivePrice(r.side, r.give, r.get);
     const href = r.txid ? `${ctx.NETWORK.explorer}/tx/${r.txid}${r.blinders ? `#blinded=${r.blinders}` : ''}` : `${ctx.NETWORK.explorer}/address/${r.address}`;
     const details = h('dl', { class: 'facts history-details', hidden: !expanded.has(key) },
       fact('Created', new Date(r.created).toLocaleString()),
@@ -131,6 +131,8 @@ const show = (u, places = 8) => {
   return `${(v / 100_000_000n).toLocaleString('en-US')}${places ? `.${frac}` : ''}`;
 };
 const usd = (u) => show(u, 2);
+// What a trade came to, all in: L-USDt units per BTC, from what was given and got (both in 10^-8 units).
+const effectivePrice = (side, give, get) => (side === 'buy' ? (BigInt(give) * 100_000_000n) / BigInt(get) : (BigInt(get) * 100_000_000n) / BigInt(give));
 const btc = (u) => show(u, 8);
 const gives = (side) => (side === 'buy' ? 'L-USDt' : 'L-BTC');
 const gets = (side) => (side === 'buy' ? 'L-BTC' : 'L-USDt');
@@ -690,7 +692,7 @@ export function tradeView() {
     last);
   // Coins seen in the mempool: the review already, priced live from the best maker's spread, Accept off until they confirm.
   if (t.state === 'deposit' && t.seen && !t.arrived) {
-    title = 'Review the trade';
+    title = 'Accept the trade';
     const best = bestMaker(t.side, BigInt(t.give));
     const p = best && priceFor(t.side, BigInt(t.give), best.spread_bps);
     const due = nextBlock.trade !== t.id || !nextBlock.at ? 'waiting for 1 confirmation'
@@ -740,7 +742,7 @@ export function tradeView() {
     const drawn = Date.now();
     shownQuote = p ? { id: t.id, price: p, drawn } : null;
     // Laid out as a swap's quote is reviewed: the facts and notes, then Accept or Cancel, last.
-    title = 'Review the trade';
+    title = 'Accept the trade';
     return card(facts(p, t.maker),
       extraNote,
       h('p', { class: 'note' }, "The price follows Bitfinex's book until you accept. Then it's fixed, and the trade can't be taken back."),
@@ -777,9 +779,11 @@ export function tradeView() {
   }
   if (t.state === 'signed') {
     const left = Math.max(0, Math.ceil((t.signed.sent + CANCEL_AFTER_MS - Date.now()) / 1000));
-    return card(head, h('p', { class: 'status spin', id: 'trade-waiting' }, left
-      ? `Signed at ${fmtGet(t.side, t.signed.get)}. Waiting for the maker to complete it: ${left} s left.`
-      : `Signed at ${fmtGet(t.side, t.signed.get)}. The maker didn't complete it in time: sending your coins back…`), status);
+    // Two lines by design: a long sentence wrapped wherever the card's width put it, leaving "it: 25 s left." alone below.
+    return card(head, h('p', { class: 'status spin', id: 'trade-waiting' },
+      `Signed: ${fmtGet(t.side, t.signed.get)} `, h('span', { class: 'nowrap' }, `at ${usd(effectivePrice(t.side, t.give, t.signed.get))} L-USDt/BTC.`), h('br'), left
+      ? `Waiting for the maker to complete it: ${left} s left.`
+      : "The maker didn't complete it in time: sending your coins back…"), status);
   }
   // A transaction on the explorer, with what this page paid to the taker's address shown in the clear.
   const onExplorer = (txid, blinders) => h('p', { class: 'note' }, h('a', {
