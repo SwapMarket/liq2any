@@ -231,7 +231,7 @@ commands are optional: without a hedge, each trade leaves the maker holding the 
 ## Hedging and inventory hooks
 
 `hedge_command` and `inventory_command` can be any program. The two scripts installed with the maker post to a service on the same
-machine, for example one that hedges on an exchange:
+machine or the LAN, for example one that hedges on an exchange:
 
 ```json
 "hedge_command": "/opt/liq2any/hedge.sh",
@@ -239,19 +239,31 @@ machine, for example one that hedges on an exchange:
 ```
 
 `hedge.sh` runs after each trade the maker broadcasts and posts `{"side", "give", "get", "txid"}` to
-`http://127.0.0.1:1975/liq2any/hedge` (`HEDGE_URL` sets another). `side` is the taker's: `buy` means the taker gave `give` L-USDt
+`/liq2any/hedge` on the service. `side` is the taker's: `buy` means the taker gave `give` L-USDt
 base units and got `get` sats, `sell` the reverse. The service answers 200 when it takes the trade, 400 when it refuses it, and 503
 to be asked again; the script tries again for about five minutes, and a trade never taken shows in the maker's journal as
 `hedge: ATTENTION … was never hedged`. The service should hedge each txid once, however often it is sent.
 
 `inventory.sh` runs after each reading of the maker's balances (every two minutes, and after each trade or swap) and posts
-`{"lbtc", "usdt", "lbtc_total", "usdt_total", "usdt0", "pol_gwei"}` to `http://127.0.0.1:1975/liq2any/inventory` (`INVENTORY_URL`
-sets another): the L-BTC sats and L-USDt base units free for trades, then all the maker holds of each on Liquid, then its USDT0 on
-Polygon in base units (6 decimals) and its POL in gwei. A maker before v0.06 sends no `usdt0` or `pol_gwei`. A service can top the maker up from
-it, or count it in its books. Anything that sends the maker coins should take its address from its own configuration, as `report`
+`{"lbtc", "usdt", "lbtc_total", "usdt_total", "usdt0", "pol_gwei"}` to `/liq2any/inventory` on the service: the L-BTC sats and L-USDt base units free for trades, then all the maker holds of each on Liquid, then its USDT0 on
+Polygon in base units (6 decimals) and its POL in gwei. A maker before v0.06 sends no `usdt0` or `pol_gwei`. A service can top
+the maker up from it, or count it in its books. Anything that sends the maker coins should take its address from its own configuration, as `report`
 gives it under "Deposit to", never from what is posted.
 
-Keep the hook on a loopback address: anything that can reach it can make the service trade.
+The service is `http://127.0.0.1:1975` unless `/var/lib/liq2any/hooks.conf` names another. Anything that can reach the service and
+is believed can make it trade, so one on the LAN needs a secret, shared by the service and this file, to sign each request:
+
+```sh
+sudo install -m 600 -o liq2any -g liq2any /dev/stdin /var/lib/liq2any/hooks.conf <<'EOF'
+url=http://192.168.1.10:1975
+secret=<the service's secret, from openssl rand -hex 32>
+EOF
+```
+
+Each request then carries `X-Liq2any-Time`, the Unix time, and `X-Liq2any-Signature`, HMAC-SHA256 keyed with the secret over the
+time, the path and the body, a line each, in hex. The secret never crosses the network. The service should refuse a wrong
+signature, or a time more than a few minutes off, with 401: `hedge.sh` then gives up at once with `hedge: ATTENTION … not hedged`,
+so keep both clocks right. `HEDGE_URL`, `INVENTORY_URL` (whole URLs) and `HOOK_SECRET` override the file; it needs `openssl`.
 
 A service that also moves the maker's excess back runs the maker's own `withdraw`, which sends only to `withdraw_to` in
 `signer.json` (USDT0 to `withdraw_to.polygon`, the exchange's deposit address; L-USDt and L-BTC to `withdraw_to.liquid`, the
