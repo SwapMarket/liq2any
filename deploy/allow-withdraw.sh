@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Let another user on this machine, such as a rebalancing service's, run one maker's Polygon USDT0 withdrawal, and nothing else.
+# Let another user on this machine, such as a rebalancing service's, run one maker's withdrawals of USDT0 on Polygon and of
+# L-USDt and L-BTC on Liquid, and nothing else.
 #
 #   sudo ./allow-withdraw.sh USER [NAME]       sudo ./allow-withdraw.sh --remove USER [NAME]
 #
@@ -7,14 +8,17 @@
 # lets USER run, as the maker's own user liq2any and never as root, without a password:
 #
 #   sudo -n -u liq2any /opt/liq2any/liq2any-maker withdraw /var/lib/liq2any/NAME/maker.json polygon usdt AMOUNT
+#   sudo -n -u liq2any /opt/liq2any/liq2any-maker withdraw /var/lib/liq2any/NAME/maker.json liquid usdt AMOUNT
+#   sudo -n -u liq2any /opt/liq2any/liq2any-maker withdraw /var/lib/liq2any/NAME/maker.json liquid gas AMOUNT
 #
-# The maker sends a withdrawal only to withdraw_to.polygon in its signer's config, refuses while any swap is open, and keeps its
-# folder, keys and signer's socket to liq2any alone: USER gets no other access to them.
+# Not POL ("polygon gas"): it pays for the maker's claims. The maker sends a withdrawal only to withdraw_to in its signer's
+# config, refuses while any swap is open, and keeps its folder, keys and signer's socket to liq2any alone: USER gets no other
+# access to them.
 set -euo pipefail
 
 opt=${LIQ2ANY_OPT:-/opt/liq2any}
 data=${LIQ2ANY_DATA:-/var/lib/liq2any}
-usage() { sed -n '4p' "$0" | sed 's/^# *//' >&2; exit 2; }
+usage() { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 die() { echo "allow-withdraw: $*" >&2; exit 1; }
 
 remove=0
@@ -40,12 +44,13 @@ command -v visudo >/dev/null || die "needs sudo's visudo"
 
 # The amount is sudo's wildcard, which matches anything, spaces too: the maker takes exactly one amount, and refuses anything
 # more as a usage error.
-rule="$user ALL=(liq2any) NOPASSWD: $opt/liq2any-maker withdraw $data/$name/maker.json polygon usdt *"
+w="$opt/liq2any-maker withdraw $data/$name/maker.json"
+rule="$user ALL=(liq2any) NOPASSWD: $w polygon usdt *, $w liquid usdt *, $w liquid gas *"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-printf '# Written by liq2any allow-withdraw.sh: %s may withdraw maker %s'"'"'s USDT0 on Polygon, as liq2any, and nothing else.\n%s\n' \
+printf '# Written by liq2any allow-withdraw.sh: %s may withdraw maker %s'"'"'s USDT0, L-USDt and L-BTC, as liq2any, and nothing else.\n%s\n' \
   "$user" "$name" "$rule" > "$tmp"
 visudo -cq -f "$tmp" || die "sudo didn't accept the rule, so nothing was changed"
 install -m 440 -o root -g root "$tmp" "$file"
 echo "wrote $file. As $user:"
-echo "  sudo -n -u liq2any $opt/liq2any-maker withdraw $data/$name/maker.json polygon usdt AMOUNT"
+echo "  sudo -n -u liq2any $w <polygon usdt|liquid usdt|liquid gas> AMOUNT"
