@@ -288,7 +288,7 @@ fn claims_need_a_known_swap_and_the_right_secret() {
 }
 
 fn refund(liquid_tip: u32) -> Request {
-    Request::RefundLiquid { swap_id: hash(), lock_height: 1_090, liquid_tip }
+    Request::RefundLiquid { swap_id: hash(), lock_height: 1_090, liquid_tip, taker_escrow_refunded: false }
 }
 
 /// A compromised engine trying to take both sides after a rollback.
@@ -298,6 +298,19 @@ fn liquid_refund_is_refused_after_collecting_on_polygon() {
     apply(&m, &lock_liquid()).unwrap();
     apply(&m, &Request::ClaimPolygon { lock_point: point(), secret: P }).unwrap();
     assert_eq!(apply(&m, &refund(2_000)), Err(Refusal::RefundAfterClaim));
+}
+
+/// The audit's P2L-02: we signed a claim, but the taker's lock was refunded before it landed, and the taker's Liquid claim
+/// dropped. No claim can land on a refunded lock, so the coin is ours to refund, and only then.
+#[test]
+fn liquid_refund_after_a_signed_claim_only_once_the_takers_lock_is_refunded() {
+    let m = held();
+    apply(&m, &lock_liquid()).unwrap();
+    apply(&m, &Request::ClaimPolygon { lock_point: point(), secret: P }).unwrap();
+    let refunded = |liquid_tip| Request::RefundLiquid { swap_id: hash(), lock_height: 1_090, liquid_tip, taker_escrow_refunded: true };
+    assert_eq!(apply(&m, &refund(2_000)), Err(Refusal::RefundAfterClaim), "while our claim could still land");
+    assert!(matches!(apply(&m, &refunded(1_089)), Err(Refusal::BadTimeout(_))), "still before the lock height");
+    apply(&m, &refunded(1_090)).unwrap();
 }
 
 #[test]
@@ -383,7 +396,7 @@ fn an_adapter_signature_is_stored_once_and_only_before_locking() {
 }
 
 fn share(liquid_tip: u32) -> Request {
-    Request::GiveShare { swap_id: hash(), lock_height: 1_090, liquid_tip, taker_escrow_open: true }
+    Request::GiveShare { swap_id: hash(), lock_height: 1_090, liquid_tip, taker_escrow_secs_left: Some(4 * 3_600) }
 }
 
 /// A second share would let a taker publish a signature we can't read the secret from, and keep the Polygon side too.
@@ -392,8 +405,11 @@ fn our_share_is_given_once_and_only_while_the_swap_is_live() {
     let m = Mem::default();
     assert_eq!(apply(&m, &share(1_000)), Err(Refusal::UnknownSwap), "nothing is locked");
     apply(&m, &lock_liquid()).unwrap();
-    let refunded = Request::GiveShare { swap_id: hash(), lock_height: 1_090, liquid_tip: 1_000, taker_escrow_open: false };
+    let refunded = Request::GiveShare { swap_id: hash(), lock_height: 1_090, liquid_tip: 1_000, taker_escrow_secs_left: None };
     assert_eq!(apply(&m, &refunded), Err(Refusal::NoTakerEscrow), "the taker took its refund, so a claim would steal");
+    // The audit's P2L-01: a lock about to close would let the taker reveal the secret too late for us to claim with it.
+    let closing = |left| Request::GiveShare { swap_id: hash(), lock_height: 1_090, liquid_tip: 1_000, taker_escrow_secs_left: Some(left) };
+    assert!(matches!(apply(&m, &closing(3_599)), Err(Refusal::BadTimeout(_))), "under an hour left");
     assert!(matches!(apply(&m, &share(1_090)), Err(Refusal::BadTimeout(_))), "the refund path is open");
     apply(&m, &share(1_089)).unwrap();
     assert_eq!(apply(&m, &share(1_089)), Err(Refusal::AdaptorAlreadyHeld));

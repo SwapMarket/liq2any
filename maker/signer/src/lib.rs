@@ -1665,6 +1665,12 @@ impl Signer {
         Ok((lock, id, ours))
     }
 
+    /// The taker's lock for this swap, the one our claim would spend, is refunded at the finalized block.
+    fn taker_lock_refunded(&self, t: &SwapTerms) -> Result<bool, String> {
+        let (lock, _, _) = self.taker_lock(&t.taker_polygon, &t.lock_point)?;
+        Ok(lock.state == LockState::Refunded && lock.lock_address == lock_address(&t.lock_point)? && lock.recipient == self.holder())
+    }
+
     fn lock_liquid(&self, t: &SwapTerms) -> Outcome {
         let id = t.swap_id();
         let address = t.address(&self.maker_key(&id)?)?;
@@ -1744,9 +1750,13 @@ impl Signer {
         }
         let clock = self.polygon_clock()?;
         let (lock, _, ours) = self.taker_lock(&t.taker_polygon, &t.lock_point)?;
-        let taker_escrow_open = ours && lock.can_claim(clock.time, clock.block);
+        // A long leg is claimable while either clock is open.
+        let taker_escrow_secs_left = (ours && lock.can_claim(clock.time, clock.block)).then(|| {
+            let (by_time, by_blocks) = secs_left(lock.deadline_time, lock.deadline_block, &clock);
+            by_time.max(by_blocks)
+        });
         let request =
-            Request::GiveShare { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()?, taker_escrow_open };
+            Request::GiveShare { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()?, taker_escrow_secs_left };
         let record = self.check(&request)?;
         let open = self.take_session(t)?;
         let their_nonce = open.their_nonce.ok_or("this session has no taker nonce")?;
@@ -1808,7 +1818,10 @@ impl Signer {
 
     fn refund_liquid(&self, t: &SwapTerms) -> Outcome {
         let id = t.swap_id();
-        let request = Request::RefundLiquid { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()? };
+        // Only asked of Polygon once we have signed a claim there, so a Liquid refund never waits on a Polygon connection otherwise.
+        let taker_escrow_refunded = self.ledger.record(&id).polygon_claimed && self.taker_lock_refunded(t)?;
+        let request =
+            Request::RefundLiquid { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()?, taker_escrow_refunded };
         let record = self.check(&request)?;
         let coin = self.swap_coin(t)?.ok_or("our coin isn't there")?;
         let fee_coin = self.fee_coin_for(&id)?;

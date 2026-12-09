@@ -71,14 +71,25 @@ pub enum Request {
         swap_id: [u8; 32],
         lock_height: u32,
         liquid_tip: u32,
-        /// The taker's lock is still there to collect. Once it's refunded, a claim here would be theft.
-        taker_escrow_open: bool,
+        /// How long the taker's lock stays claimable, in seconds at the finalized block, as the escrow counts a long leg: while
+        /// either clock is open. `None` when it isn't open, ours, or claimable at all. Our share lets the taker reveal the secret,
+        /// so the lock must stay collectable long enough for us to read it and claim (the audit's P2L-01, 2026-12-10). Once it's
+        /// refunded, a claim here would be theft.
+        taker_escrow_secs_left: Option<u64>,
     },
     /// The claim pays our own wallet, because the signer builds it that way.
     ClaimLiquid { lock_point: LockPoint, secret: [u8; 32] },
     ClaimPolygon { lock_point: LockPoint, secret: [u8; 32] },
     /// The refund pays our own wallet, because the signer builds it that way.
-    RefundLiquid { swap_id: [u8; 32], lock_height: u32, liquid_tip: u32 },
+    RefundLiquid {
+        swap_id: [u8; 32],
+        lock_height: u32,
+        liquid_tip: u32,
+        /// The taker's lock for this swap is refunded, as our own connection reads it at the finalized block. The escrow is
+        /// immutable, so no claim of ours can land after that, and a signed one no longer stops this refund (the audit's
+        /// P2L-02, 2026-12-10).
+        taker_escrow_refunded: bool,
+    },
     RefundPolygon { swap_id: [u8; 32] },
     Extend {
         swap_id: [u8; 32],
@@ -143,6 +154,10 @@ pub struct Limits {
     pub large_above: u64,
     pub confirmations_large: u32,
     pub p2l_gate_secs: u64,
+    /// P→L: the least time the taker's lock must stay claimable for us to release our share. Absent from a config written
+    /// before it existed: an hour.
+    #[serde(default = "default_p2l_share_margin_secs")]
+    pub p2l_share_margin_secs: u64,
     pub l2p_gate_blocks: u32,
     pub l2p_max_deadline_secs: u64,
     pub short_leg_block_slack_pct: u64,
@@ -156,6 +171,10 @@ pub struct Limits {
     pub polygon_block_ms_max: u64,
 }
 
+const fn default_p2l_share_margin_secs() -> u64 {
+    3_600
+}
+
 impl From<&Config> for Limits {
     fn from(cfg: &Config) -> Self {
         Self {
@@ -166,6 +185,7 @@ impl From<&Config> for Limits {
             large_above: cfg.large_above,
             confirmations_large: cfg.confirmations_large,
             p2l_gate_secs: cfg.p2l_gate_secs,
+            p2l_share_margin_secs: default_p2l_share_margin_secs(),
             l2p_gate_blocks: cfg.l2p_gate_blocks,
             l2p_max_deadline_secs: cfg.l2p_deadline_secs,
             short_leg_block_slack_pct: cfg.short_leg_block_slack_pct,
@@ -357,7 +377,7 @@ pub fn check(limits: &Limits, ledger: &dyn Ledger, now_secs: u64, request: &Requ
             }
             record.adaptor_held = true;
         }
-        GiveShare { lock_height, liquid_tip, taker_escrow_open, .. } => {
+        GiveShare { lock_height, liquid_tip, taker_escrow_secs_left, .. } => {
             if record.direction != Some(Direction::P2L) {
                 return Err(Refusal::UnknownSwap);
             }
@@ -367,8 +387,12 @@ pub fn check(limits: &Limits, ledger: &dyn Ledger, now_secs: u64, request: &Requ
             if record.liquid_refunded || liquid_tip >= lock_height {
                 return Err(Refusal::BadTimeout("past the lock height".into()));
             }
-            if !taker_escrow_open {
-                return Err(Refusal::NoTakerEscrow);
+            match taker_escrow_secs_left {
+                None => return Err(Refusal::NoTakerEscrow),
+                Some(left) if *left < limits.p2l_share_margin_secs => {
+                    return Err(Refusal::BadTimeout(format!("the taker's lock is claimable for only {left} s more")));
+                }
+                Some(_) => {}
             }
             record.adaptor_held = true;
         }
@@ -389,11 +413,13 @@ pub fn check(limits: &Limits, ledger: &dyn Ledger, now_secs: u64, request: &Requ
             }
             record.polygon_claimed = true;
         }
-        RefundLiquid { lock_height, liquid_tip, .. } => {
+        RefundLiquid { lock_height, liquid_tip, taker_escrow_refunded, .. } => {
             if record.direction != Some(Direction::P2L) {
                 return Err(Refusal::UnknownSwap);
             }
-            if record.polygon_claimed {
+            // A claim we signed could still land while the taker's lock is open: then the coin is the taker's. Only the lock's
+            // refund, which nothing undoes, rules that out.
+            if record.polygon_claimed && !taker_escrow_refunded {
                 return Err(Refusal::RefundAfterClaim);
             }
             if liquid_tip < lock_height {

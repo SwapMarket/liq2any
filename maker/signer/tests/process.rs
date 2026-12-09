@@ -137,7 +137,9 @@ impl Evm {
         let port = 50_000 + (std::process::id() % 7_000) as u16 * 2 + offset;
         let url = format!("http://127.0.0.1:{port}");
         let child = Command::new("anvil")
-            .args(["--port", &port.to_string(), "--silent"])
+            // States in memory only, the last 200, enough for the finalized block 64 behind: hours of blocks mined here would
+            // otherwise leave gigabytes of them on disk, in ~/.foundry/anvil/tmp.
+            .args(["--port", &port.to_string(), "--silent", "--prune-history", "200"])
             .stdout(Stdio::null())
             .spawn()
             .expect("start anvil");
@@ -481,6 +483,9 @@ fn run(with_vault: bool) {
     let mut client = Client::connect(&socket).unwrap();
     assert_refused(client.call(&Call::RefundLiquid { terms }).unwrap(), Refusal::RefundAfterClaim);
     println!("    ok: the refund is still refused after the signer restarts");
+
+    println!("\n==> A signed claim that can never land no longer holds the coin (the audit's P2L-02)");
+    p2l_signed_claim_then_refunded(&world, &mut client);
 
     drop(client);
     drop(signer);
@@ -1120,6 +1125,41 @@ fn p2l_collected(world: &World, client: &mut Client) -> SwapTerms {
     assert_refused(client.call(&Call::RefundLiquid { terms: terms.clone() }).unwrap(), Refusal::RefundAfterClaim);
     println!("    ok: after collecting on Polygon, the refund is refused, even past the lock height");
     terms
+}
+
+/// We sign a claim of the taker's lock, which never lands; the taker's lock runs out on both clocks and is refunded; and the taker's
+/// Liquid claim, which gave us the secret, is gone. The escrow can never pay that claim now, so the coin is ours to refund, and
+/// only from then on.
+fn p2l_signed_claim_then_refunded(world: &World, client: &mut Client) {
+    let (secret, point) = fresh_point();
+    let secs = 8 * 3_600;
+    let taker_id = world.taker_lock(&point, &world.maker_polygon, secs, true, USDT0);
+    let height = world.chain.tip().unwrap() + 40;
+    let terms = world.terms(Direction::P2L, point, height, LIQ_AMOUNT, USDT0);
+    let lock = liquid_tx(client.call(&Call::LockLiquid { terms: terms.clone() }).unwrap());
+    world.chain.broadcast(&lock).unwrap();
+    world.node.mine(2);
+    // Signed, and never sent: the claim stays possible while the lock is open.
+    let _unsent = client.call(&Call::ClaimPolygon { taker_polygon: TAKER.into(), lock_point: point, secret }).unwrap();
+    world.node.mine(45);
+    assert_refused(client.call(&Call::RefundLiquid { terms: terms.clone() }).unwrap(), Refusal::RefundAfterClaim);
+    // Past both of the lock's clocks, but not yet refunded: the lock still says open, and only its refund is taken as proof.
+    // In steps: one request mining them all outlasts cast's own timeout.
+    for _ in 0..(secs + 100).div_ceil(2_000) {
+        cast(&["rpc", "anvil_mine", "0x7d0", "0x1", "--rpc-url", &world.evm.url]);
+    }
+    world.evm.finalize();
+    assert_refused(client.call(&Call::RefundLiquid { terms: terms.clone() }).unwrap(), Refusal::RefundAfterClaim);
+    world.evm.send(TAKER_KEY, &world.evm.escrow, "refund(bytes32)", &[&format!("0x{}", hex_of(&taker_id))]);
+    assert_eq!(world.evm.lock(&taker_id).state, LockState::Refunded);
+    // Refunded at the head, but not yet at the finalized block the signer reads: still refused.
+    assert_refused(client.call(&Call::RefundLiquid { terms: terms.clone() }).unwrap(), Refusal::RefundAfterClaim);
+    world.evm.finalize();
+    let refund = liquid_tx(client.call(&Call::RefundLiquid { terms }).unwrap());
+    assert_eq!(refund.output[0].script_pubkey, world.maker_script, "the refund pays our wallet");
+    world.chain.broadcast(&refund).unwrap();
+    world.node.mine(1);
+    println!("    ok: refused while the claim could land, refunded once the taker's lock was refunded at the finalized block");
 }
 
 fn withdrawals(world: &World, config: &Config, root: &Path, private: &Path) {

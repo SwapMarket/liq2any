@@ -486,9 +486,18 @@ fn step_p2l(cfg: &Config, terms: &Terms, state: &State, v: &View) -> (State, Vec
         State::LockedPolygon { .. } => wrong_direction(state),
         State::Claiming { secret } => match v.escrow.as_ref() {
             Some(e) if e.state == EscrowState::Claimed => (State::Done { outcome: Outcome::Completed }, vec![]),
-            Some(e) if e.state == EscrowState::Refunded => {
-                (State::Done { outcome: Outcome::Lost }, vec![Action::Page(Page::Lost)])
-            }
+            // The taker's lock came back to it before our claim landed, so the swap is lost only once the taker's Liquid claim
+            // confirms. Until then that claim can still drop, and the coin is ours to refund at the lock height; the signer
+            // allows it, even after signing our claim, once it reads this refund itself (the audit's P2L-02, 2026-12-10).
+            Some(e) if e.state == EscrowState::Refunded => match &v.htlc {
+                HtlcView::SpentByClaim { confirmed: true, .. } => {
+                    (State::Done { outcome: Outcome::Lost }, vec![Action::Page(Page::Lost)])
+                }
+                HtlcView::SpentByRefund { confirmed: true } => (State::Done { outcome: Outcome::Refunded }, vec![]),
+                HtlcView::SpentByRefund { confirmed: false } => (State::Refunding, vec![]),
+                HtlcView::Unspent { .. } if v.liquid_tip >= terms.lock_height => (State::Refunding, vec![Action::RefundLiquid]),
+                _ => (state.clone(), vec![]),
+            },
             escrow => {
                 let mut actions = vec![Action::ClaimPolygon { secret: *secret }];
                 if let Some(e) = escrow {

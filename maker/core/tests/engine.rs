@@ -328,13 +328,41 @@ fn p2l_reads_the_secret_from_a_mempool_claim_and_collects() {
     assert_eq!((s.clone(), a), (State::Claiming { secret: P }, vec![Action::ClaimPolygon { secret: P }]));
     let claimed = EscrowView { state: EscrowState::Claimed, ..taker_escrow() };
     assert_eq!(run(&t, &s, &View { escrow: Some(claimed), ..v.clone() }).0, State::Done { outcome: Outcome::Completed });
+    // Refunded before our claim landed: lost only once the taker's claim confirms (the audit's P2L-02).
     let refunded = EscrowView { state: EscrowState::Refunded, ..taker_escrow() };
+    assert_eq!(run(&t, &s, &View { escrow: Some(refunded.clone()), ..v.clone() }), (s.clone(), vec![]));
+    let confirmed = HtlcView::SpentByClaim { secret: P, confirmed: true };
     assert_eq!(
-        run(&t, &s, &View { escrow: Some(refunded), ..v.clone() }),
+        run(&t, &s, &View { escrow: Some(refunded), htlc: confirmed, ..v.clone() }),
         (State::Done { outcome: Outcome::Lost }, vec![Action::Page(Page::Lost)])
     );
     // An unreadable lock is never taken to mean anything: keep claiming.
     assert_eq!(run(&t, &s, &View { escrow: None, ..v }), (s.clone(), vec![Action::ClaimPolygon { secret: P }]));
+}
+
+/// The audit's P2L-02: the taker's lock was refunded before our claim landed, and the taker's Liquid claim, which gave us the
+/// secret, dropped from the mempool or a reorg. The coin is ours again: refunded at the lock height, never left as lost.
+#[test]
+fn p2l_a_dropped_claim_after_the_takers_refund_is_refunded_at_the_lock_height() {
+    let t = terms(Direction::P2L);
+    let s = State::Claiming { secret: P };
+    let refunded = Some(EscrowView { state: EscrowState::Refunded, ..taker_escrow() });
+    let dropped = View { htlc: HtlcView::Unspent { confirmations: 9 }, escrow: refunded.clone(), ..view() };
+    assert_eq!(run(&t, &s, &dropped), (s.clone(), vec![]), "before the lock height: nothing to do yet, and not lost");
+    let due = View { liquid_tip: t.lock_height, ..dropped };
+    assert_eq!(run(&t, &s, &due), (State::Refunding, vec![Action::RefundLiquid]));
+    // Refunding: sent again until it confirms, even though our claim was signed.
+    let (r, a) = run(&t, &State::Refunding, &due);
+    assert_eq!((r, a), (State::Refunding, vec![Action::RefundLiquid]));
+    let sent = View { htlc: HtlcView::SpentByRefund { confirmed: false }, ..due.clone() };
+    assert_eq!(run(&t, &s, &sent).0, State::Refunding);
+    let done = View { htlc: HtlcView::SpentByRefund { confirmed: true }, ..due.clone() };
+    assert_eq!(run(&t, &State::Refunding, &done).0, State::Done { outcome: Outcome::Refunded });
+    // The taker's claim came back and won the race: it pays the taker, who also has its refund. Lost once it confirms.
+    let back = View { htlc: HtlcView::SpentByClaim { secret: P, confirmed: false }, ..due.clone() };
+    assert_eq!(run(&t, &State::Refunding, &back), (s.clone(), vec![]));
+    let won = View { htlc: HtlcView::SpentByClaim { secret: P, confirmed: true }, ..due };
+    assert_eq!(run(&t, &State::Refunding, &won), (State::Done { outcome: Outcome::Lost }, vec![Action::Page(Page::Lost)]));
 }
 
 #[test]
