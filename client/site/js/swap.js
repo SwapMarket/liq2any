@@ -463,7 +463,7 @@ export class Engine {
       s.state = 'await_maker';
       s.status = 'The maker didn’t answer. Nothing has changed, and the timed refund still protects you.';
     }
-    if (s.claim_tx) await this.tickClaimed(s, lock);
+    if (s.claim_tx) await this.tickClaimed(s, lock, block);
     else if (['await_maker', 'signing'].includes(s.state)) {
       const pastClaim = tip >= s.terms.lock_height - NETWORK.claimCutoffBlocks;
       const coins = await this.exactCoins(this.esplora[0], s);
@@ -580,14 +580,14 @@ export class Engine {
       signed: s.signed, parents: await this.esplora[0].parentsOf(s.signed.tx), maker_share: s.maker_share, genesis: NETWORK.genesis,
     }));
     this.set(s, { claim_tx: hex, state: 'claiming', status: 'Publishing the claim…' });
-    await this.tickClaimed(s, lock);
+    await this.tickClaimed(s, lock, block);
   }
 
-  // Published means the maker can read the secret, so keep sending until it confirms, or the maker could take both. Unless our
-  // Polygon lock came back to us, from another device, say: then the maker can never collect it, and sending the claim again
-  // would pay us twice. One the maker collected is no reason to stop: the claim is how we are paid. `lock` is the finalized lock,
-  // read again on every tick.
-  async tickClaimed(s, lock) {
+  // Published means the maker can read the secret, so keep sending until it confirms, or the maker could take both. Unless the
+  // maker can no longer collect our Polygon lock: refunded, from another device, say, or still open but past its deadlines (both
+  // clocks, for our long leg). Then sending the claim again could pay us twice, so it stops, and the lock is ours to refund. One
+  // the maker collected is no reason to stop: the claim is how we are paid. `lock` and `block` are finalized, read on every tick.
+  async tickClaimed(s, lock, block) {
     // From the transaction, not the reply: a lost reply would otherwise leave this waiting on a claim that has already confirmed.
     s.claim_txid ??= W.tx_id(s.claim_tx);
     const status = await this.esplora[0].status(s.claim_txid).catch(() => null);
@@ -596,9 +596,19 @@ export class Engine {
       s.status = 'You were paid on Liquid.';
       return;
     }
-    if ((lock ?? (await this.lock(s)))?.state === 'refunded') {
+    block ??= await this.polygon.block('finalized');
+    lock ??= await this.lock(s);
+    if (lock?.state === 'refunded') {
       s.state = 'refunded';
       s.status = 'Your Polygon lock was refunded to you, so the claim on Liquid is no longer sent.';
+      return;
+    }
+    if (lock?.state === 'open' && !claimable(lock, block)) {
+      // A refund already sent waits for its confirmation here.
+      if (s.state !== 'refunding') {
+        s.state = 'refund_ready';
+        s.status = 'Your Polygon lock passed its deadlines before the claim on Liquid confirmed, so the maker can no longer collect it: the claim is no longer sent, and the lock is yours to refund.';
+      }
       return;
     }
     try {
@@ -613,7 +623,9 @@ export class Engine {
   async refundOnPolygon(s) {
     const wallet = this.getWallet();
     if (!wallet) throw new Error('Connect a Polygon wallet to pay the network fee. It can be any wallet: the refund only pays the swap’s owner.');
-    if (s.claim_tx) throw new Error('The claim was published, so this swap can’t be refunded.');
+    // A published claim stops the refund while the maker can still collect the lock; past its deadlines, it no longer can, and the
+    // claim is no longer sent (tickClaimed). The escrow refuses a refund before then anyway.
+    if (s.claim_tx && s.state !== 'refund_ready') throw new Error('The claim was published, so this swap can’t be refunded.');
     const call = { from: wallet.address, to: NETWORK.escrow, data: W.build_refund_call(s.lock_id) };
     await this.polygon.simulate(call);
     const hash = await wallet.send(call);

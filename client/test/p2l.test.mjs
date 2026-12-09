@@ -120,3 +120,56 @@ test('a swap restored from its file, whose lock was refunded, is refunded: the f
   assert.equal(s.state, 'refunded');
   assert.equal(seen.broadcasts + seen.built, 0);
 });
+
+// The follow-up review (2026-12-10): a lock still open but past both of its clocks can no longer be collected by the maker either.
+test('a saved claim is no longer sent once our open lock is past both of its clocks, and the lock is ours to refund', async () => {
+  const { e, seen } = engine({ lock: lockWith('open', -60, -30) });
+  const s = claiming();
+  await e.tickP2L(s, 1_000);
+  assert.equal(seen.broadcasts, 0);
+  assert.equal(s.state, 'refund_ready');
+});
+
+test('a saved claim is still sent while one clock of the long leg is open', async () => {
+  for (const [secs, blocks] of [[-60, 5_000], [3 * HOURS, -30]]) {
+    const { e, seen } = engine({ lock: lockWith('open', secs, blocks) });
+    const s = claiming();
+    await e.tickP2L(s, 1_000);
+    assert.equal(seen.broadcasts, 1, `${secs} s, ${blocks} blocks`);
+    assert.equal(s.state, 'claiming');
+  }
+});
+
+test('past its clocks on one tick, refunded on the next: never sent', async () => {
+  const { e, seen, chain } = engine({ lock: lockWith('open', -60, -30) });
+  const s = claiming();
+  await e.tickP2L(s, 1_000);
+  chain.lock = lockWith('refunded', -60, -30);
+  await e.tickP2L(s, 1_000);
+  assert.equal(seen.broadcasts, 0);
+  assert.equal(s.state, 'refunded');
+});
+
+test('a claim saved in this browser and picked up again after a reload is not sent past the clocks', async () => {
+  const saved = JSON.parse(JSON.stringify(claiming()));
+  const { e, seen } = engine({ lock: lockWith('open', -60, -30) });
+  await e.tick(saved);
+  assert.equal(seen.broadcasts, 0);
+  assert.equal(saved.state, 'refund_ready');
+});
+
+test('a refund sent past the clocks is not undone while it confirms', async () => {
+  const { e, seen } = engine({ lock: lockWith('open', -60, -30) });
+  const s = { ...claiming(), state: 'refunding' };
+  await e.tickP2L(s, 1_000);
+  assert.equal(seen.broadcasts, 0);
+  assert.equal(s.state, 'refunding');
+});
+
+test('with a claim published, the page offers the refund only once the lock is past its clocks', async () => {
+  const { e } = engine({ lock: lockWith('open', 3 * HOURS, 5_000) });
+  e.getWallet = () => ({ address: '0x0000000000000000000000000000000000000001', send: async () => '0xhash' });
+  await assert.rejects(e.refundOnPolygon(claiming()), /claim was published/);
+  // Past the guard, the stand-in WebAssembly stops it: a different error.
+  await assert.rejects(e.refundOnPolygon({ ...claiming(), state: 'refund_ready' }), (err) => !/claim was published/.test(err.message));
+});
