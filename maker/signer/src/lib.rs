@@ -498,6 +498,8 @@ pub struct Signer {
     swap_seed: [u8; 32],
     fee_coin_sats: u64,
     sessions: HashMap<[u8; 32], OpenSession>,
+    /// Signed trades the chain doesn't know, built on a transaction it doesn't know either: since when, by the trade's id.
+    orphaned: HashMap<String, u64>,
     withdraw_liquid: Option<Address>,
     withdraw_polygon: Option<EvmAddress>,
     trade: Option<(TradeConfig, Live)>,
@@ -616,6 +618,7 @@ impl Signer {
             swap_seed,
             fee_coin_sats: cfg.fee_coin_sats,
             sessions: HashMap::new(),
+            orphaned: HashMap::new(),
             withdraw_liquid,
             withdraw_polygon,
             trade: cfg.trade.clone().map(|t| (t, Live::start(liq2any_rfq::bitfinex::URL, FeedConfig::default()))),
@@ -1121,7 +1124,7 @@ impl Signer {
     }
 
     /// `Held(false)`: freed, or nothing to free. `Held(true)`: the trade may still confirm, so its coins stay used.
-    fn abort_trade(&self, id: &str) -> Outcome {
+    fn abort_trade(&mut self, id: &str) -> Outcome {
         let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? else { return Ok(Reply::Held(false)) };
         let tx: LiquidTx = deserialize(&raw).map_err(|e| e.to_string())?;
         let txid = tx.txid();
@@ -1134,9 +1137,24 @@ impl Signer {
                 }
             }
         }
+        // Or built on a transaction the chain doesn't know, such as the unconfirmed change of one of our trades that lost its race to
+        // a taker's cancel: it can never confirm either, and no conflicting spend of that change will ever come. Only once both have
+        // been unknown for ten minutes, so an API slow to index a trade we just sent can't free coins it spends (security review,
+        // 2026-12-09).
+        if !dead {
+            let orphan = !self.chain.exists(&txid)?
+                && tx.input.iter().map(|i| self.chain.exists(&i.previous_output.txid)).collect::<Result<Vec<_>, _>>()?.contains(&false);
+            if orphan {
+                let since = *self.orphaned.entry(id.to_string()).or_insert_with(now_secs);
+                dead = now_secs() >= since + 600;
+            } else {
+                self.orphaned.remove(id);
+            }
+        }
         if !dead {
             return Ok(Reply::Held(true));
         }
+        self.orphaned.remove(id);
         let spends: Vec<String> = tx.input.iter().map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout)).collect();
         self.ledger.abort_trade(id, &spends).map_err(|e| e.to_string())?;
         eprintln!("trade {id} ({txid}) can never confirm: its coins are free again");

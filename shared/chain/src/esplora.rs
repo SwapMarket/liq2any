@@ -182,6 +182,33 @@ impl Esplora {
         }
     }
 
+    /// Whether the chain knows this transaction, in a block or a mempool, asked afresh: never from what we keep, which holds our
+    /// own even after they are dropped. `Ok(false)` only when every source says it has none; a source that can't be read is an error.
+    pub fn exists(&self, txid: &Txid) -> Res<bool> {
+        match self {
+            Esplora::Http(u) => {
+                let mut missing = 0;
+                let found = u.try_each(|base, tries| {
+                    let got = get_tries(&format!("{base}/tx/{txid}/hex"), tries);
+                    if got.as_ref().is_err_and(|e| e.contains("status code 404")) {
+                        missing += 1;
+                    }
+                    got
+                });
+                match found {
+                    Ok(_) => Ok(true),
+                    Err(_) if missing == u.urls().len() => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+            Esplora::Node(n) => match n.call(&["getrawtransaction", &txid.to_string()]) {
+                Ok(_) => Ok(true),
+                Err(e) if e.contains("No such mempool or blockchain transaction") => Ok(false),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     pub fn tip(&self) -> Res<u32> {
         match self {
             Esplora::Http(u) => u.get("/blocks/tip/height")?.trim().parse().map_err(|e| format!("tip: {e}")),

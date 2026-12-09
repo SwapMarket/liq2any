@@ -110,3 +110,36 @@ fn a_transaction_we_made_is_kept_and_needs_no_api() {
     api.remember(&tx);
     assert_eq!(api.tx(&tx.txid()), Ok(tx), "served from what we kept, though no API can be reached");
 }
+
+/// Answers every request with this status line and body.
+fn answering(status: &'static str, body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    url
+}
+
+#[test]
+fn a_transaction_is_unknown_only_when_every_source_says_so() {
+    use simplicityhl::elements::{LockTime, Transaction};
+    let tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] };
+    let txid = tx.txid();
+    let not_found = || answering("404 Not Found", "Transaction not found");
+    assert_eq!(Esplora::http(vec![not_found(), not_found()]).exists(&txid), Ok(false), "every source: not found");
+    assert!(Esplora::http(vec![not_found(), dead()]).exists(&txid).is_err(), "one can't be read: unknown isn't known");
+    // What we keep doesn't count: a transaction of ours the chain dropped is still unknown to it.
+    let api = Esplora::http(vec![not_found()]);
+    api.remember(&tx);
+    assert_eq!(api.exists(&txid), Ok(false), "kept by us, unknown to the chain");
+}
