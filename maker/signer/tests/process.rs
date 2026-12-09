@@ -545,10 +545,15 @@ impl World {
 
     /// Pay a confidential address from the taker's wallet, and mine, so the next payment sees the change.
     fn pay(&self, address: &Address, asset: AssetId, amount: u64) {
+        self.pay_unmined(address, asset, amount);
+        self.node.mine(1);
+    }
+
+    /// The same, left in the mempool: a coin with no confirmation yet.
+    fn pay_unmined(&self, address: &Address, asset: AssetId, amount: u64) {
         let payment = Payment { asset, amount, address: address.clone() };
         let tx = build_confidential_pay(&self.chain, &self.taker, vec![payment], self.genesis).unwrap();
         self.chain.broadcast(&tx).unwrap();
-        self.node.mine(1);
     }
 
     fn top_up(&self, client: &mut Client) {
@@ -688,10 +693,15 @@ fn l2p_attacks(world: &World, client: &mut Client) -> OutPoint {
     world.node.mine(1);
     assert_refused(prepare(client, &short), Refusal::NoTakerCoin);
     println!("    ok: a coin one unit short is refused");
-    // The right coin, too new, and then read with the wrong blinding key.
-    world.pay(&address, usdt(), LIQ_AMOUNT);
+    // The right coin, one confirmation short of what the limits ask, and then read with the wrong blinding key. (`pay` mines a
+    // block: since the default became one confirmation (2026-12-01), a coin it pays already has enough.)
+    let needed = Limits::from(&EngineConfig::default()).confirmations;
+    world.pay_unmined(&address, usdt(), LIQ_AMOUNT);
+    for _ in 1..needed {
+        world.node.mine(1);
+    }
     assert_refused(prepare(client, &terms), Refusal::NoTakerCoin);
-    println!("    ok: a coin with too few confirmations is refused");
+    println!("    ok: a coin one confirmation short of {needed} is refused");
     world.node.mine(1);
     let unreadable = SwapTerms { blinding_key: random32().unwrap(), ..terms.clone() };
     assert_refused(prepare(client, &unreadable), Refusal::NoTakerCoin);
@@ -1466,6 +1476,58 @@ fn the_signer_trades_only_within_its_own_checks() {
         assert_eq!((now.edge, now.edge_unknown), (0, 1), "only the edge is unknown");
     }
     println!("    ok: trades without their terms: side, L-BTC and fee recovered from the offer and the transaction");
+
+    // Firm offers cost a taker nothing, so once some are out, no more than half our coins of an asset are held at once (audit
+    // H-1): many keys asking together can't hold them all. Several small L-USDt coins, then offers to sell us L-BTC (we pay
+    // L-USDt) until one is refused, with coins still free.
+    // And L-BTC coins enough for every offer's fee, which each offer holds too: otherwise L-BTC runs out first.
+    for _ in 0..8 {
+        node.fund(&liquid_address, usd(15), &usdt_id);
+    }
+    for i in 0..40 {
+        node.fund(&liquid_address, 30_000, "bitcoin");
+        // The node's wallet pays from its own change: a block now and then, so that change is spendable.
+        if i % 10 == 9 {
+            node.mine(1);
+        }
+    }
+    node.mine(1);
+    let usdt_total = |client: &mut Client| match client.call(&Call::Balances).unwrap() {
+        Reply::Balances { liquid_usdt, .. } => liquid_usdt,
+        other => panic!("{other:?}"),
+    };
+    let total = usdt_total(&mut client);
+    let mut first = None;
+    let mut held_ids = vec![];
+    let refused = loop {
+        match client.call(&Call::TradeCoins { side: TradeSide::Sell, give: 20_000 }).unwrap() {
+            Reply::TradeReady { id, coins, .. } => {
+                let value: u64 = coins.iter().filter(|c| c.asset == usdt().to_string()).map(|c| c.value.0).sum();
+                first.get_or_insert(value);
+                held_ids.push(id);
+                assert!(held_ids.len() < 60, "never refused");
+            }
+            Reply::Refused(Refusal::TradeNoFreeCoins) => break true,
+            other => panic!("{other:?}"),
+        }
+    };
+    let Reply::TradeReport(r) = client.call(&Call::TradeReport).unwrap() else { panic!("the report") };
+    assert!(refused && held_ids.len() >= 2, "{} offers held before the refusal", held_ids.len());
+    assert!(r.held_usdt <= first.unwrap().max(total / 2), "held {} of {total} L-USDt units, over half", r.held_usdt);
+    // Refused by the cap, not for want of coins: L-USDt enough for another offer still free, and L-BTC coins (40) for more fees
+    // than offers were made. Offers take the smallest coins first, so the next free one can be large enough that taking it
+    // would hold over half: refused then, short of half held. And freeing one offer lets the next through at once.
+    assert!(total - r.held_usdt >= usd(15), "refused with only {} units free", total - r.held_usdt);
+    assert!(held_ids.len() < 40, "{} offers: L-BTC for their fees may have run out", held_ids.len());
+    client.call(&Call::ReleaseTrade { id: held_ids.remove(0) }).unwrap();
+    match client.call(&Call::TradeCoins { side: TradeSide::Sell, give: 20_000 }).unwrap() {
+        Reply::TradeReady { id, .. } => held_ids.push(id),
+        other => panic!("with one offer freed, the next was refused: {other:?}"),
+    }
+    for id in held_ids {
+        client.call(&Call::ReleaseTrade { id }).unwrap();
+    }
+    println!("    ok: offers held {} of {} L-USDt units, then the next was refused with coins still free: at most half held", r.held_usdt, total);
 }
 
 fn now() -> u64 {

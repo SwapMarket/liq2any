@@ -1933,6 +1933,8 @@ struct TradingMaker {
     _signer: Proc,
     hedges: PathBuf,
     config: PathBuf,
+    socket: PathBuf,
+    nostr: nostr::prelude::PublicKey,
 }
 
 fn start_trading_maker(w: &World) -> Res<TradingMaker> {
@@ -2014,12 +2016,42 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
         Ok(wrap::read_trade_offer(&e, NETWORK, now_secs()))
     })?;
     check(!swap_offer, "a maker that only trades publishes no swap offer")?;
-    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges, config })
+    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges, config, socket: signer.socket.clone(), nostr: me })
 }
 
 /// Trades in the real page (client/test/drive.mjs, `trades`): a buy and a sell completed, coins returned before any offer, and a
 /// maker that stops answering after the page signs, so the page cancels. Bitfinex's live book, for the page and the signer
 /// both, makes this one need the internet. Only with `CLIENT_TEST`, on anvil.
+/// One firm offer per taker at a time (audit H-1): asking again, with `replaces` or without, frees the first offer's coins before
+/// the next are held, so one key can't hold batch after batch of the maker's coins.
+fn trade_offers_per_taker(w: &mut World) -> Res<()> {
+    let maker = start_trading_maker(w)?;
+    let mut signer = Client::connect(&maker.socket)?;
+    let held = |signer: &mut Client| -> Res<u64> {
+        match signer.call(&Call::TradeReport)? {
+            Reply::TradeReport(r) => Ok(r.held_coins),
+            other => Err(format!("the trading signer's report: {other:?}")),
+        }
+    };
+    let mut t = RawTaker::new(w)?;
+    t.maker = maker.nostr;
+    let ask = |t: &mut RawTaker| -> Res<msg::TradeReady> {
+        t.send(Body::TradePrepare(msg::TradePrepare { side: msg::TradeSide::Buy, give: msg::Units(200_000_000), replaces: None }))?;
+        let got = t.answer(Duration::from_secs(30))?.ok_or("no answer to the trade request")?;
+        match got.envelope.body {
+            Body::TradeReady(r) => Ok(r),
+            other => Err(format!("the maker answered {other:?}")),
+        }
+    };
+    let first = ask(&mut t)?;
+    check(held(&mut signer)? == first.coins.len() as u64, "a firm offer holds its coins")?;
+    let second = ask(&mut t)?;
+    check(held(&mut signer)? == second.coins.len() as u64, "asking again, without naming the first offer, holds only the second's coins")?;
+    let third = ask(&mut t)?;
+    check(held(&mut signer)? == third.coins.len() as u64, "and again: one offer per taker at a time")?;
+    Ok(())
+}
+
 fn browser_trades(w: &mut World) -> Res<()> {
     if std::env::var("CLIENT_TEST").is_err() || w.evm.public() {
         println!("    skipped: set CLIENT_TEST=1, on anvil");
@@ -2689,6 +2721,7 @@ fn the_daemon_runs_real_swaps() {
         ("signer restarts under the daemon", signer_restarts),
         ("browser client", browser_client),
         ("browser trades", browser_trades),
+        ("trade offers per taker", trade_offers_per_taker),
     ];
     let filter = std::env::var("SCENARIO").unwrap_or_default();
     let mut failures = vec![];
