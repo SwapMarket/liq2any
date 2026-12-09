@@ -189,6 +189,69 @@ Each maker is a folder under `/var/lib/liq2any`, with its own keys, configs and 
 config, so the example configs work unchanged in any folder. Two makers must never share keys or a database. They share this
 machine's IP, and so its API rate limits.
 
+## Trading L-BTC
+
+A maker can also trade L-BTC against L-USDt, in one Liquid transaction priced off Bitfinex's book (`docs/lbtc.md`). It is off in
+the example configs, and on mainnet the page doesn't offer it yet. To turn it on, add a `trade` section to both configs and
+restart both.
+
+The signer's, at the top level: what it allows, checked against its own live copy of Bitfinex's book whatever the maker says.
+
+```json
+"trade": {
+  "buy_spread_bps": 30,
+  "sell_spread_bps": 30,
+  "tolerance_bps": 10,
+  "max_per_trade": 10000000000,
+  "max_per_hour": 100000000000
+}
+```
+
+Spreads are basis points off Bitfinex's mid: `buy` when a taker buys L-BTC, `sell` when it sells. `tolerance_bps` is how far a
+trade may fall short of what the maker could hedge at when the taker accepts. The limits are in L-USDt base units (8 places):
+these are 100 L-USDt a trade and 1,000 an hour, and a trade is also never more than `max_per_swap` × 100.
+
+The maker's, inside `rfq`: what it offers, and what it runs.
+
+```json
+"trade": {
+  "buy_min": 100000000,
+  "buy_max": 10000000000,
+  "sell_min": 10000,
+  "sell_max": 200000,
+  "hedge_command": "/opt/liq2any/hedge.sh",
+  "inventory_command": "/opt/liq2any/inventory.sh"
+}
+```
+
+`buy_*` is what a taker gives when buying L-BTC, in L-USDt base units (here 1 to 100 L-USDt); `sell_*` what it gives when selling,
+in sats (here 0.0001 to 0.002 L-BTC). The offer never goes past what the maker's coins can pay or the signer's limits allow. Both
+commands are optional: without a hedge, each trade leaves the maker holding the other asset.
+
+## Hedging and inventory hooks
+
+`hedge_command` and `inventory_command` can be any program. The two scripts installed with the maker post to a service on the same
+machine, for example one that hedges on an exchange:
+
+```json
+"hedge_command": "/opt/liq2any/hedge.sh",
+"inventory_command": "/opt/liq2any/inventory.sh"
+```
+
+`hedge.sh` runs after each trade the maker broadcasts and posts `{"side", "give", "get", "txid"}` to
+`http://127.0.0.1:1975/liq2any/hedge` (`HEDGE_URL` sets another). `side` is the taker's: `buy` means the taker gave `give` L-USDt
+base units and got `get` sats, `sell` the reverse. The service answers 200 when it takes the trade, 400 when it refuses it, and 503
+to be asked again; the script tries again for about five minutes, and a trade never taken shows in the maker's journal as
+`hedge: ATTENTION … was never hedged`. The service should hedge each txid once, however often it is sent.
+
+`inventory.sh` runs after each reading of the maker's balances (every two minutes, and after each trade or swap) and posts
+`{"lbtc", "usdt", "lbtc_total", "usdt_total"}` to `http://127.0.0.1:1975/liq2any/inventory` (`INVENTORY_URL` sets another): the
+L-BTC sats and L-USDt base units free for trades, then all the maker holds of each on Liquid. A service can top the maker up from
+it, or count it in its books. Anything that sends the maker coins should take its address from its own configuration, as `report`
+gives it under "Deposit to", never from what is posted.
+
+Keep the hook on a loopback address: anything that can reach it can make the service trade.
+
 ## Earnings
 
 ```sh

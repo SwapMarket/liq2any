@@ -107,6 +107,8 @@ install -m 644 "$name/liq2any-signer@.service" "$name/liq2any-maker@.service" "$
 install -d "$opt/examples"
 install -m 644 "$name"/*.example.json "$name/README.md" "$opt/examples/"
 [ -f "$name/update.sh" ] && install -m 755 "$name/update.sh" "$opt/update.sh"
+[ -f "$name/hedge.sh" ] && install -m 755 "$name/hedge.sh" "$opt/hedge.sh"
+[ -f "$name/inventory.sh" ] && install -m 755 "$name/inventory.sh" "$opt/inventory.sh"
 # Signed by the key we trust, so a new key it carries is trusted next time.
 [ -f "$name/release-key.gpg" ] && install -m 644 "$name/release-key.gpg" "$opt/release-key.gpg"
 echo "$tag" > "$opt/VERSION"
