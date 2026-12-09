@@ -282,8 +282,8 @@ async function acceptNow(t, shown) {
     get: signed.get, price: signed.price, at: signed.at,
   });
   // The maker's answer, if it comes before a reload: done, with the trade's id, or declined, with why. Neither is taken on its word
-  // alone. Done gives the trade another minute to show on the chain before any cancel; declined cancels at once, and says why.
-  ctx.waitFor(n, (g) => g.body.type === 'trade-done', CANCEL_AFTER_MS + 60_000, 'the trade')
+  // alone. Done gives the trade MAKER_SAYS_DONE_MS more to show on the chain before any cancel; declined cancels at once, and says why.
+  ctx.waitFor(n, (g) => g.body.type === 'trade-done', CANCEL_AFTER_MS + MAKER_SAYS_DONE_MS, 'the trade')
     .then((got) => {
       const cur = load();
       if (cur?.id === t.id && cur.state === 'signed' && got.body.body.txid === signed.txid) save({ ...cur, makerSaysDone: true });
@@ -303,13 +303,18 @@ const onChain = (txid) => Promise.any(ctx.esplora().map((es) => es.txHex(txid)))
 const confirmedOn = (txid) => Promise.any(ctx.esplora().map((es) => es.status(txid).then((st) => (st.confirmed ? true : Promise.reject())))).then(() => true, () => false);
 
 // After signing: in the mempool or confirmed is done; not there 30 seconds after sending, cancelled.
+// Extra time before cancelling a trade the maker says it sent: enough for it to spread to the page's sources (seconds), and no more.
+// It is time the maker could watch the price before sending one it hadn't, so it stays short (security review, 2026-12-09: it was
+// a minute, which let a maker hold a free option for 90 s).
+const MAKER_SAYS_DONE_MS = 15_000;
+
 // One cancel at a time: the watch ticks every second, and a second broadcast of the same cancel is only refused.
 let cancelling = false;
 async function follow(t) {
   const seen = await onChain(t.signed.txid);
   if (seen) return save({ ...t, state: 'done' });
-  // Declined: no reason to wait. Said done by the maker: a minute more for the trade to reach a source this page reads.
-  const wait = t.makerSaysDone ? CANCEL_AFTER_MS + 60_000 : CANCEL_AFTER_MS;
+  // Declined: no reason to wait. Said done by the maker: a little more for the trade to reach a source this page reads.
+  const wait = t.makerSaysDone ? CANCEL_AFTER_MS + MAKER_SAYS_DONE_MS : CANCEL_AFTER_MS;
   if (!t.declined && Date.now() - t.signed.sent < wait) return;
   if (cancelling) return;
   cancelling = true;
@@ -382,13 +387,16 @@ async function deposited(t) {
 // 2026-12-02: 59 to 61 seconds apart). Read once per trade, when its coins are first seen, so the countdown runs once (the
 // user's decision); tried again every 10 seconds only while it can't be read.
 let nextBlock = { trade: null, at: null, read: 0 };
+// A block's timestamp is when the federation made it. The page sees its confirmation only once the block has spread and Esplora has
+// indexed it, and at its next look: 10 to 15 s later, as taken on testnet (2026-12-09). Without this, "due now" came that much early.
+const SEEN_AFTER_BLOCK_S = 15;
 async function nextBlockAt(t) {
   if (nextBlock.trade !== t.id || (!nextBlock.at && Date.now() - nextBlock.read > 10_000)) {
     const ts = await ctx.esplora()[0].tipTime().catch(() => null);
     // The block's time is the federation's clock, near true time; this computer's may be off. Bitfinex's clock, which the book's
     // connection keeps within milliseconds, gives the offset; without a live book, this computer's clock is used as it is.
     const offset = (live()?.at ?? Date.now()) - Date.now();
-    nextBlock = { trade: t.id, at: Number.isFinite(ts) ? (ts + 60) * 1000 - offset : null, read: Date.now() };
+    nextBlock = { trade: t.id, at: Number.isFinite(ts) ? (ts + 60 + SEEN_AFTER_BLOCK_S) * 1000 - offset : null, read: Date.now() };
   }
   return nextBlock.at;
 }
@@ -733,16 +741,17 @@ export function tradeView() {
     shownQuote = p ? { id: t.id, price: p, drawn } : null;
     // Laid out as a swap's quote is reviewed: the facts and notes, then Accept or Cancel, last.
     title = 'Review the trade';
-    return card(facts(p, t.maker, row('Offer holds for', p ? `${left} s` : 'Paused: no live price', { id: 'trade-left' })),
+    return card(facts(p, t.maker),
       extraNote,
       h('p', { class: 'note' }, "The price follows Bitfinex's book until you accept. Then it's fixed, and the trade can't be taken back."),
       status,
-      h('button', { class: 'btn', id: 'trade-accept', disabled: !p || !pressable(t), onclick: (e) => {
+      // Kept across redraws (data-morph), its countdown changing in place: its handler reads the trade and the quote at the click.
+      h('button', { class: 'btn', id: 'trade-accept', 'data-morph': `${t.id}:${t.readyRumor}`, disabled: !p || !pressable(t), onclick: (e) => {
         // Taken at the click itself: `run` draws the card again (to say it's working) before it accepts, which would read a newer price.
         const now = load();
         const quote = shownQuote?.id === now?.id ? shownQuote : null;
         return run(() => accept(now, quote))(e);
-      } }, p ? 'Accept' : 'No live price'),
+      } }, p ? `Accept (${left} s left)` : 'No live price'),
       // Read at the press too: this button is kept across redraws, and across a new offer.
       h('button', { class: 'btn quiet', id: 'trade-return', onclick: run(() => cancel(load() ?? t, false)) }, 'Cancel and return my coins'));
   }

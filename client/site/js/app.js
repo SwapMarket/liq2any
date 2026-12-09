@@ -4328,7 +4328,11 @@ function morph(old, node) {
     return true;
   }
   // A data-live element coming in is kept whole too: morphing would move its children out of it, and it may be drawn again.
-  if (old.nodeType !== Node.ELEMENT_NODE || ACTED_ON.has(old.nodeName) || 'live' in old.dataset || 'live' in node.dataset) return false;
+  // A control marked data-morph is changed in place too, handler and all: one whose handler reads everything at the click, and whose
+  // text changes each second. Replaced instead, a press spanning a redraw would land on two elements and be lost.
+  // Only while it is the same thing (data-morph names it): for another, it is replaced as usual, with its own handler.
+  const morphable = ACTED_ON.has(old.nodeName) && 'morph' in node.dataset && old.id && old.id === node.id && old.dataset.morph === node.dataset.morph;
+  if (old.nodeType !== Node.ELEMENT_NODE || (ACTED_ON.has(old.nodeName) && !morphable) || 'live' in old.dataset || 'live' in node.dataset) return false;
   for (const { name } of [...old.attributes]) if (!node.hasAttribute(name)) old.removeAttribute(name);
   for (const { name, value } of [...node.attributes]) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   patch(old, [...node.childNodes]);

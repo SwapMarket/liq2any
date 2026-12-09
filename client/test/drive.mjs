@@ -1949,7 +1949,12 @@ async function trades() {
   // A taker who never accepts: one offer, 30 seconds counted down on the review, then only the refund.
   {
     const { page, to, give } = await tradeFunded('sell', '0.0002');
-    await page.locator('#trade-left', { hasText: /^\d+ s$/ }).waitFor({ timeout: 30000 });
+    await page.locator('#trade-accept', { hasText: /^Accept \(\d+ s left\)$/i }).waitFor({ timeout: 30000 });
+    // The countdown changes in place: the same button throughout, so a press spanning a redraw isn't lost.
+    const before = await page.evaluate(() => { window.acceptBefore = document.getElementById('trade-accept'); return window.acceptBefore.innerText; });
+    await page.waitForFunction((was) => document.getElementById('trade-accept')?.innerText !== was, before, { timeout: 5000 });
+    if (!(await page.evaluate(() => window.acceptBefore === document.getElementById('trade-accept')))) throw new Error('Accept was drawn anew with its countdown');
+    step('Accept counts down its seconds in place, the same button throughout');
     await page.locator('#trade-no-offer', { hasText: "wasn't confirmed in time" }).waitFor({ timeout: 120000 });
     const t = await tradeOf(page);
     if (t.asks !== 1) throw new Error(`${t.asks} offers asked for`);
