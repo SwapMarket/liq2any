@@ -701,7 +701,7 @@ export function tradeView() {
     return card(facts(p, null, row('Your coins', h('span', { id: 'trade-seen' }, `In the mempool, ${due}`))),
       h('p', { class: 'note' }, "Once they confirm, the maker makes a firm offer, and the price follows Bitfinex's book until you accept."),
       status,
-      h('button', { class: 'btn spin', id: 'trade-accept', disabled: true }, 'Accept: waiting for 1 confirmation'));
+      h('button', { class: 'btn spin', id: 'trade-accept', disabled: true }, 'Waiting for 1 confirmation'));
   }
   if (t.state === 'deposit') {
     const amount = (t.side === 'buy' ? show(t.give, 8) : btc(t.give)).replaceAll(',', '');
