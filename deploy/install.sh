@@ -95,7 +95,7 @@ else
 
   id liq2any >/dev/null 2>&1 || useradd --system --home "$data" --shell /usr/sbin/nologin liq2any
   install -d "$opt" "$opt/examples"
-  install -m 755 "$release/liq2any-signer" "$release/liq2any-maker" "$release/update.sh" "$release/hedge.sh" "$release/inventory.sh" "$opt/"
+  install -m 755 "$release/liq2any-signer" "$release/liq2any-maker" "$release/update.sh" "$release/hedge.sh" "$release/inventory.sh" "$release/allow-withdraw.sh" "$opt/"
   install -m 644 release-key.gpg "$opt/release-key.gpg"
   install -m 644 "$release"/*.example.json "$release/README.md" "$opt/examples/"
   install -m 644 "$release/liq2any-signer@.service" "$release/liq2any-maker@.service" "$units/"

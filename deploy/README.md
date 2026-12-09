@@ -253,6 +253,17 @@ gives it under "Deposit to", never from what is posted.
 
 Keep the hook on a loopback address: anything that can reach it can make the service trade.
 
+A service that also moves the maker's excess USDT0 back to an exchange runs the maker's own `withdraw`, which sends only to
+`withdraw_to.polygon` in `signer.json` (set it to the exchange's deposit address) and refuses while any swap is open. The maker's
+folder, keys and signer's socket stay its own user's, so a service running as another user, `dietpi` here, is let run that one
+command as `liq2any`, never as root:
+
+```sh
+sudo /opt/liq2any/allow-withdraw.sh dietpi main          # writes /etc/sudoers.d/liq2any-withdraw-main-dietpi
+sudo -n -u liq2any /opt/liq2any/liq2any-maker withdraw /var/lib/liq2any/main/maker.json polygon usdt 100   # then, as dietpi
+sudo /opt/liq2any/allow-withdraw.sh --remove dietpi main # to take it back
+```
+
 ## Earnings
 
 ```sh
