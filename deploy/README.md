@@ -250,12 +250,13 @@ Polygon in base units (6 decimals) and its POL in gwei. A maker before v0.06 sen
 the maker up from it, or count it in its books. Anything that sends the maker coins should take its address from its own configuration, as `report`
 gives it under "Deposit to", never from what is posted.
 
-The service is `http://127.0.0.1:1975` unless `/var/lib/liq2any/hooks.conf` names another. Anything that can reach the service and
+The service is `http://127.0.0.1:1975/liq2any` unless `/var/lib/liq2any/hooks.conf` names another: its `url=` is the service's
+address and this client's path, to which the scripts add `/hedge` and `/inventory`. Anything that can reach the service and
 is believed can make it trade, so one on the LAN needs a secret, shared by the service and this file, to sign each request:
 
 ```sh
 sudo install -m 600 -o liq2any -g liq2any /dev/stdin /var/lib/liq2any/hooks.conf <<'EOF'
-url=http://192.168.1.10:1975
+url=http://192.168.1.10:1975/liq2any
 secret=<the service's secret, from openssl rand -hex 32>
 EOF
 ```

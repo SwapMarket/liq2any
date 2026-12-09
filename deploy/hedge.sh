@@ -8,14 +8,15 @@
 #   "trade": { ..., "hedge_command": "/opt/liq2any/hedge.sh" }
 set -u
 # Where to post, and the secret to sign with: /var/lib/liq2any/hooks.conf (HOOK_CONF sets another), readable by the maker's user
-# only, with lines url=http://192.168.1.10:1975 and secret=<the service's>. Without it: this machine, unsigned. HOOK_SECRET and
+# only, with lines url=http://192.168.1.10:1975/liq2any (the service's address and the client's path, to which /hedge is
+# added) and secret=<the service's>. Without it: http://127.0.0.1:1975/liq2any, unsigned. HOOK_SECRET and
 # HEDGE_URL (the whole URL) override it. Signed, each request carries X-Liq2any-Time and X-Liq2any-Signature, HMAC-SHA256 over
 # the time, the path and the body, a line each: the secret never crosses the network.
 conf="${HOOK_CONF:-/var/lib/liq2any/hooks.conf}"
 setting() { [ -r "$conf" ] && sed -n "s/^$1=//p" "$conf" | tail -n 1; }
 base=$(setting url)
 secret="${HOOK_SECRET:-$(setting secret)}"
-url="${HEDGE_URL:-${base:-http://127.0.0.1:1975}/liq2any/hedge}"
+url="${HEDGE_URL:-${base:-http://127.0.0.1:1975/liq2any}/hedge}"
 path=$(printf '%s' "$url" | sed 's#^[A-Za-z][A-Za-z0-9+.-]*://[^/]*##; s#[?#].*##')
 [ -z "$secret" ] || command -v openssl >/dev/null || { echo "hedge: needs openssl to sign: apt install openssl" >&2; exit 2; }
 # post BODY SECONDS: the answer, then the HTTP code on a line of its own.
