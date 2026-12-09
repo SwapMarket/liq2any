@@ -1935,6 +1935,7 @@ struct TradingMaker {
     config: PathBuf,
     socket: PathBuf,
     nostr: nostr::prelude::PublicKey,
+    inventory: PathBuf,
 }
 
 fn start_trading_maker(w: &World) -> Res<TradingMaker> {
@@ -1983,6 +1984,11 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
     let hedge = root.join("hedge.sh");
     std::fs::write(&hedge, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", hedges.display())).map_err(err)?;
     std::fs::set_permissions(&hedge, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
+    // And its inventory, each report a line.
+    let inventory = root.join("inventory.log");
+    let inventory_cmd = root.join("inventory.sh");
+    std::fs::write(&inventory_cmd, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", inventory.display())).map_err(err)?;
+    std::fs::set_permissions(&inventory_cmd, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
     cfg.db = root.join("maker.db");
     cfg.signer_socket = socket;
     cfg.pages = root.join("pages.log");
@@ -1995,6 +2001,7 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
         sell_min: 10_000,
         sell_max: 1_000_000,
         hedge_command: Some(hedge),
+        inventory_command: Some(inventory_cmd),
     });
     let config = root.join("maker.json");
     std::fs::write(&config, serde_json::to_string(&cfg).map_err(err)?).map_err(err)?;
@@ -2016,7 +2023,7 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
         Ok(wrap::read_trade_offer(&e, NETWORK, now_secs()))
     })?;
     check(!swap_offer, "a maker that only trades publishes no swap offer")?;
-    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges, config, socket: signer.socket.clone(), nostr: me })
+    Ok(TradingMaker { daemon: Proc { child: daemon }, _signer: signer_proc, hedges, config, socket: signer.socket.clone(), nostr: me, inventory })
 }
 
 /// Trades in the real page (client/test/drive.mjs, `trades`): a buy and a sell completed, coins returned before any offer, and a
@@ -2043,6 +2050,12 @@ fn trade_offers_per_taker(w: &mut World) -> Res<()> {
             other => Err(format!("the maker answered {other:?}")),
         }
     };
+    // Its inventory reported at the start, as an inventory command gets it: free L-BTC and L-USDt, then all it holds of each.
+    let line = w.wait_for("the trading maker's inventory report", 30, || {
+        Ok(std::fs::read_to_string(&maker.inventory).ok().and_then(|s| s.lines().next().map(str::to_string)))
+    })?;
+    let n: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    check(n.len() == 4 && n[2] > 0 && n[3] > 0 && n[0] <= n[2] && n[1] <= n[3], &format!("four amounts, each free within its total: {line}"))?;
     let first = ask(&mut t)?;
     check(held(&mut signer)? == first.coins.len() as u64, "a firm offer holds its coins")?;
     let second = ask(&mut t)?;

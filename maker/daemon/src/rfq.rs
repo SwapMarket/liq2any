@@ -102,6 +102,11 @@ pub struct TradeRfqConfig {
     /// and the txid: the operator's hedge. Bitfinex's keys stay with that command, never in the daemon.
     #[serde(default)]
     pub hedge_command: Option<PathBuf>,
+    /// Run after each reading of our balances (every two minutes, and at once after a trade or swap) with four numbers: our free
+    /// L-BTC in sats and L-USDt in base units, as firm offers count them, then all we hold of each on Liquid. For whatever keeps
+    /// our inventory topped up or counts it in its books (`deploy/inventory.sh`).
+    #[serde(default)]
+    pub inventory_command: Option<PathBuf>,
 }
 
 impl RfqConfig {
@@ -578,9 +583,10 @@ impl Handler {
                 TradeSide::Buy => "buy",
                 TradeSide::Sell => "sell",
             };
-            match std::process::Command::new(&cmd).args([side, &give.to_string(), &t.get.0.to_string(), &txid.to_string()]).spawn() {
-                Ok(_) => println!("trade {txid}: hedging: {side} {give} {}", t.get.0),
-                Err(e) => eprintln!("rfq: trade {txid} is in the mempool but the hedge command failed to start: {e}"),
+            if run_detached(&cmd, &[side.to_string(), give.to_string(), t.get.0.to_string(), txid.to_string()]) {
+                println!("trade {txid}: hedging: {side} {give} {}", t.get.0);
+            } else {
+                eprintln!("rfq: trade {txid} is in the mempool but its hedge command didn't start");
             }
         }
         let body = Body::TradeDone(TradeDone { ready_event: t.ready_event, txid: txid.to_string() });
@@ -1051,6 +1057,31 @@ fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &At
     ok
 }
 
+/// Our inventory to the operator's command: free L-BTC in sats and L-USDt in base units, as firm offers count them, then all we
+/// hold of each on Liquid.
+fn report_inventory(signer: &mut Client, cmd: &std::path::Path) {
+    match signer.call(&Call::TradeTerms) {
+        Ok(Reply::TradeTerms { usdt_free, lbtc_free, usdt_total, lbtc_total, .. }) => {
+            run_detached(cmd, &[lbtc_free.to_string(), usdt_free.to_string(), lbtc_total.to_string(), usdt_total.to_string()]);
+        }
+        other => eprintln!("rfq: no inventory to report: {other:?}"),
+    }
+}
+
+/// Start an operator's command and let it run, reaped on a thread of its own: one never waited for would linger as a zombie.
+fn run_detached(cmd: &std::path::Path, args: &[String]) -> bool {
+    match std::process::Command::new(cmd).args(args).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            true
+        }
+        Err(e) => {
+            eprintln!("rfq: {} failed to start: {e}", cmd.display());
+            false
+        }
+    }
+}
+
 /// A trade for the log, from the taker's side: what it gave and got.
 fn trade_text(side: TradeSide, give: u64, get: u64) -> String {
     match side {
@@ -1073,6 +1104,11 @@ pub fn start(cfg: RfqConfig, maker: &crate::Config) -> Result<(PublicKey, Outbox
     read_balances(&mut reader, &balances, &changed, false);
     let bump = changed.clone();
     let refresh = handler.refresh.clone();
+    let inventory = handler.cfg.trade.as_ref().and_then(|t| t.inventory_command.clone());
+    // Reported once at the start too, so whatever counts it needn't wait for the first reading.
+    if let Some(cmd) = &inventory {
+        report_inventory(&mut reader, cmd);
+    }
     // A failed read, such as the first after the signer restarts, is tried again soon, so the offer isn't left at nothing. A swap
     // accepted or a trade sent asks for a reading at once.
     std::thread::spawn(move || {
@@ -1085,6 +1121,9 @@ pub fn start(cfg: RfqConfig, maker: &crate::Config) -> Result<(PublicKey, Outbox
                 now_please = refresh.swap(false, Ordering::SeqCst);
             }
             wait = if read_balances(&mut reader, &balances, &bump, now_please) { BALANCES_EVERY } else { BALANCES_RETRY };
+            if let Some(cmd) = &inventory {
+                report_inventory(&mut reader, cmd);
+            }
         }
     });
     let handler = Arc::new(Mutex::new(handler));

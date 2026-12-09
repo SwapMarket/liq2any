@@ -376,7 +376,23 @@ pub enum Reply {
     /// Nothing needed doing.
     Nothing,
     /// `buy_max` and `sell_max`: the most a taker may give on each side, in its own base units, that our free coins can pay now.
-    TradeTerms { buy_spread_bps: u32, sell_spread_bps: u32, max_per_trade: u64, live: bool, buy_max: u64, sell_max: u64 },
+    /// `usdt_free` and `lbtc_free`: what our coins can trade now, in base units, as a firm offer would count them (usable, not held).
+    TradeTerms {
+        buy_spread_bps: u32,
+        sell_spread_bps: u32,
+        max_per_trade: u64,
+        live: bool,
+        buy_max: u64,
+        sell_max: u64,
+        #[serde(default)]
+        usdt_free: u64,
+        #[serde(default)]
+        lbtc_free: u64,
+        #[serde(default)]
+        usdt_total: u64,
+        #[serde(default)]
+        lbtc_total: u64,
+    },
     /// A firm offer: its id, our coins with their secrets, our address, the fee we pay, and until when (seconds).
     TradeReady { id: String, coins: Vec<TradeCoin>, pay_to: String, change_to: String, fee: u64, valid_until: u64 },
     /// The trade, signed by both, as hex: for the daemon to broadcast.
@@ -794,8 +810,22 @@ impl Signer {
         // What our free coins can pay, as a firm offer would pick them: confirmed, not held for another offer.
         let now = now_secs();
         let (mut usdt_free, mut lbtc_free) = (0u64, 0u64);
+        // And everything we hold on Liquid, fee coins and held coins included: what an operator's books count as ours.
+        let (mut usdt_total, mut lbtc_total) = (0u64, 0u64);
         let usable = self.trade_usable()?;
-        for c in self.payable_coins()? {
+        let mut payable = vec![];
+        for c in self.wallet_coins()? {
+            if c.secrets.asset == usdt() {
+                usdt_total = usdt_total.saturating_add(c.secrets.value);
+            } else if c.secrets.asset == liquid::lbtc() {
+                lbtc_total = lbtc_total.saturating_add(c.secrets.value);
+            }
+            // As payable_coins picks them: not a fee coin, not spent by something we signed.
+            if !self.is_fee_coin(&c) && !self.ledger.is_used(&outpoint_text(&c)).map_err(|e| e.to_string())? {
+                payable.push(c);
+            }
+        }
+        for c in payable {
             if usable(&c) && !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
                 if c.secrets.asset == usdt() {
                     usdt_free = usdt_free.saturating_add(c.secrets.value);
@@ -821,7 +851,18 @@ impl Signer {
             Some(mid) if mid > 0 => sell_max.min(u64::try_from(u128::from(limit) * 100_000_000 * 98 / 100 / u128::from(mid)).unwrap_or(u64::MAX)),
             _ => 0,
         };
-        Ok(Reply::TradeTerms { buy_spread_bps: t.buy_spread_bps, sell_spread_bps: t.sell_spread_bps, max_per_trade: t.max_per_trade, live: top.is_some(), buy_max, sell_max })
+        Ok(Reply::TradeTerms {
+            buy_spread_bps: t.buy_spread_bps,
+            sell_spread_bps: t.sell_spread_bps,
+            max_per_trade: t.max_per_trade,
+            live: top.is_some(),
+            buy_max,
+            sell_max,
+            usdt_free,
+            lbtc_free,
+            usdt_total,
+            lbtc_total,
+        })
     }
 
     /// A trade's size in L-USDt base units, for the limits: what the taker gives when it buys, what it gets when it sells.
