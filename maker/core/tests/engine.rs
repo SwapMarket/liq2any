@@ -615,3 +615,15 @@ proptest! {
         }
     }
 }
+
+/// A swap an older engine marked lost comes back as `LockedLiquid` (store.rs, reopen_lost_p2l), and is judged again from both
+/// chains: refunded if the coin is still ours past the lock height, lost again only if the taker's claim confirmed.
+#[test]
+fn p2l_a_reopened_lost_swap_is_judged_again_from_both_chains() {
+    let t = terms(Direction::P2L);
+    let refunded = Some(EscrowView { state: EscrowState::Refunded, ..taker_escrow() });
+    let unspent = View { liquid_tip: t.lock_height, htlc: HtlcView::Unspent { confirmations: 9 }, escrow: refunded.clone(), ..view() };
+    assert_eq!(run(&t, &State::LockedLiquid, &unspent), (State::Refunding, vec![Action::RefundLiquid]));
+    let paid = View { htlc: HtlcView::SpentByClaim { secret: P, confirmed: true }, escrow: refunded, ..view() };
+    assert_eq!(run(&t, &State::LockedLiquid, &paid), (State::Done { outcome: Outcome::Lost }, vec![Action::Page(Page::Lost)]));
+}

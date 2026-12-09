@@ -236,3 +236,34 @@ fn trade_offers_hold_coins_for_their_minute_and_a_signed_trade_spends_them() {
     assert!(!again.abort_trade("three", std::slice::from_ref(&b)).unwrap(), "only once");
     assert!(!again.abort_trade("five", std::slice::from_ref(&d)).unwrap(), "an offer never signed isn't a trade to abort");
 }
+
+/// The audit's P2L-02: P→L swaps an older engine marked lost too early are watched again, once per database, and nothing else is.
+#[test]
+fn p2l_swaps_an_older_engine_marked_lost_are_reopened_once() {
+    let p = path("reopen-lost");
+    let lost = State::Done { outcome: Outcome::Lost };
+    let s = Store::open(&p).unwrap();
+    let p2l = terms(1);
+    let l2p = Terms { direction: Direction::L2P, ..terms(2) };
+    let done = terms(3);
+    for t in [&p2l, &l2p, &done] {
+        s.accept(t, &State::WatchLock).unwrap();
+    }
+    s.commit_step(&p2l.swap_id(), &lost, &[]).unwrap();
+    s.commit_step(&l2p.swap_id(), &lost, &[]).unwrap();
+    s.commit_step(&done.swap_id(), &State::Done { outcome: Outcome::Completed }, &[]).unwrap();
+    drop(s);
+    // As a database from before the migration: no mark that it ran.
+    rusqlite::Connection::open(&p).unwrap().execute("DELETE FROM flags WHERE name = 'reopened_lost_p2l'", []).unwrap();
+
+    let s = Store::open(&p).unwrap();
+    assert_eq!(s.state(&p2l.swap_id()).unwrap().unwrap().1, State::LockedLiquid, "watched again");
+    assert_eq!(s.state(&l2p.swap_id()).unwrap().unwrap().1, lost, "only P→L");
+    assert_eq!(s.state(&done.swap_id()).unwrap().unwrap().1, State::Done { outcome: Outcome::Completed });
+    assert_eq!(s.open_swaps().unwrap().iter().map(|(t, _)| t.swap_id()).collect::<Vec<_>>(), vec![p2l.swap_id()]);
+    // Lost for good this time, by the new engine: it stays so across restarts.
+    s.commit_step(&p2l.swap_id(), &lost, &[]).unwrap();
+    drop(s);
+    let s = Store::open(&p).unwrap();
+    assert_eq!(s.state(&p2l.swap_id()).unwrap().unwrap().1, lost, "once per database");
+}

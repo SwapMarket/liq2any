@@ -120,7 +120,41 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS last_tip (id INTEGER PRIMARY KEY CHECK (id = 1), height INTEGER NOT NULL, hash TEXT NOT NULL);",
         )?;
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.reopen_lost_p2l()?;
+        Ok(store)
+    }
+
+    /// Once per database: P→L swaps an engine before v0.09 marked lost go back to being watched. That engine called a swap lost
+    /// as soon as the taker's lock was refunded, even while the taker's Liquid claim was unconfirmed and could still drop, which
+    /// left our coin unwatched (the audit's P2L-02, 2026-12-10). Back in `LockedLiquid`, the engine judges each again from both
+    /// chains: lost once that claim confirms, or refunded at the lock height if the coin is still ours. The signer refunds only
+    /// once its own read shows the taker's lock refunded, so this can't take both sides.
+    fn reopen_lost_p2l(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let done: Option<i64> =
+            tx.query_row("SELECT value FROM flags WHERE name = 'reopened_lost_p2l'", [], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut lost = vec![];
+        {
+            let mut stmt = tx.prepare("SELECT swap, terms, state FROM swaps")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            for row in rows {
+                let (swap, t, s) = row?;
+                let terms: Terms = from_json(&t)?;
+                if terms.direction == Direction::P2L && from_json::<State>(&s)? == (State::Done { outcome: Outcome::Lost }) {
+                    lost.push(swap);
+                }
+            }
+        }
+        for swap in &lost {
+            tx.execute("UPDATE swaps SET state = ?1 WHERE swap = ?2", params![json(&State::LockedLiquid)?, swap])?;
+        }
+        tx.execute("INSERT INTO flags (name, value) VALUES ('reopened_lost_p2l', ?1)", params![lost.len() as i64])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Register a new swap. Refuses a payment swap ever seen before, forever: a used preimage is public.
