@@ -245,8 +245,9 @@ to be asked again; the script tries again for about five minutes, and a trade ne
 `hedge: ATTENTION … was never hedged`. The service should hedge each txid once, however often it is sent.
 
 `inventory.sh` runs after each reading of the maker's balances (every two minutes, and after each trade or swap) and posts
-`{"lbtc", "usdt", "lbtc_total", "usdt_total"}` to `http://127.0.0.1:1975/liq2any/inventory` (`INVENTORY_URL` sets another): the
-L-BTC sats and L-USDt base units free for trades, then all the maker holds of each on Liquid. A service can top the maker up from
+`{"lbtc", "usdt", "lbtc_total", "usdt_total", "usdt0", "pol_gwei"}` to `http://127.0.0.1:1975/liq2any/inventory` (`INVENTORY_URL`
+sets another): the L-BTC sats and L-USDt base units free for trades, then all the maker holds of each on Liquid, then its USDT0 on
+Polygon in base units (6 decimals) and its POL in gwei. A maker before v0.06 sends no `usdt0` or `pol_gwei`. A service can top the maker up from
 it, or count it in its books. Anything that sends the maker coins should take its address from its own configuration, as `report`
 gives it under "Deposit to", never from what is posted.
 

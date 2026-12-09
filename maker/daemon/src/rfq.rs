@@ -1060,12 +1060,21 @@ fn read_balances(signer: &mut Client, balances: &Mutex<(u64, u64)>, changed: &At
 /// Our inventory to the operator's command: free L-BTC in sats and L-USDt in base units, as firm offers count them, then all we
 /// hold of each on Liquid.
 fn report_inventory(signer: &mut Client, cmd: &std::path::Path) {
-    match signer.call(&Call::TradeTerms) {
-        Ok(Reply::TradeTerms { usdt_free, lbtc_free, usdt_total, lbtc_total, .. }) => {
-            run_detached(cmd, &[lbtc_free.to_string(), usdt_free.to_string(), lbtc_total.to_string(), usdt_total.to_string()]);
-        }
-        other => eprintln!("rfq: no inventory to report: {other:?}"),
-    }
+    let liquid = match signer.call(&Call::TradeTerms) {
+        Ok(Reply::TradeTerms { usdt_free, lbtc_free, usdt_total, lbtc_total, .. }) => [lbtc_free, usdt_free, lbtc_total, usdt_total],
+        other => return eprintln!("rfq: no inventory to report: {other:?}"),
+    };
+    let polygon = match signer.call(&Call::Balances) {
+        Ok(Reply::Balances { polygon_usdt, pol_wei, .. }) => [u128::from(polygon_usdt), pol_wei / 1_000_000_000],
+        other => return eprintln!("rfq: no Polygon inventory to report: {other:?}"),
+    };
+    run_detached(cmd, &inventory_args(liquid, polygon));
+}
+
+/// The inventory command's arguments: free L-BTC sats, free L-USDt units, all L-BTC sats, all L-USDt units, then USDT0 (6
+/// decimals) and POL in gwei, which a uint64 holds where wei wouldn't past 18.4 POL.
+fn inventory_args([lbtc, usdt, lbtc_total, usdt_total]: [u64; 4], [usdt0, pol_gwei]: [u128; 2]) -> Vec<String> {
+    [lbtc, usdt, lbtc_total, usdt_total].iter().map(u64::to_string).chain([usdt0, pol_gwei].iter().map(u128::to_string)).collect()
 }
 
 /// Start an operator's command and let it run, reaped on a thread of its own: one never waited for would linger as a zombie.
@@ -1170,5 +1179,19 @@ mod gas_drop_tests {
         assert!(pairs_problem(&[pair(Chain::Liquid, Chain::Polygon, 10u128.pow(17), true)], &engine).is_none());
         assert!(pairs_problem(&[pair(Chain::Liquid, Chain::Polygon, 0, true)], &engine).unwrap().contains("needs gas_drop"));
         assert!(pairs_problem(&[pair(Chain::Polygon, Chain::Liquid, 0, true)], &engine).unwrap().contains("only L→P"));
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn the_polygon_amounts_follow_the_liquid_ones_with_pol_in_gwei() {
+        // 25 POL in wei is past u64::MAX, which is why it goes out in gwei.
+        let pol_wei: u128 = 25 * 10u128.pow(18);
+        assert!(pol_wei > u128::from(u64::MAX));
+        let args = inventory_args([1, 2, 3, 4], [902_490_000, pol_wei / 1_000_000_000]);
+        assert_eq!(args, ["1", "2", "3", "4", "902490000", "25000000000"]);
     }
 }
