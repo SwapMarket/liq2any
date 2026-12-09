@@ -106,8 +106,8 @@ const MAINNET = {
   token: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
   tokenName: 'USDT0',
   faucet: null,
-  // Not until trades are tested on the test networks.
-  trades: false,
+  // On since 2026-12-09 (user's decision), once trades were tested on the test networks.
+  trades: true,
   // The most one swap may move, in USDT units of 10^-6, as liq2sol's 1000 USDT (decision P4).
   maxSwapUnits: 1000000000n,
   liquidConfirmations: 1,

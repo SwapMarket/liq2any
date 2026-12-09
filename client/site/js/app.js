@@ -2097,6 +2097,8 @@ form.el = h('div', { class: 'card' },
 
 function updateForm() {
   if (!form.el.isConnected) return;
+  const line = $('hero-line');
+  if (line && line.textContent !== heroLine()) line.textContent = heroLine();
   if (ui.trade) return updateTradeForm();
   // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
   const src = sourceOf();
@@ -4241,7 +4243,11 @@ function setTrustClaim(custodial) {
   el.classList.toggle('custodial', !!custodial);
 }
 
-const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.noLiquid }, h('h1', {}, 'Liquid Atomic Swaps'), h('p', {}, 'Swap USDt across chains while staying in full control. Nobody can link the two sides.'));
+// The hero's line, by what the form is doing: trading L-BTC, or swapping USDt. Set again on every form update, as the pair changes.
+const heroLine = () => (ui.trade
+  ? 'Trade Liquid BTC/USDt while staying in full control. A temporary key never leaves your browser.'
+  : 'Swap USDt across chains while staying in full control. Nobody can link the two sides.');
+const HERO = () => h('div', { class: 'hero', hidden: onward.ready && !!settings.noLiquid }, h('h1', {}, 'Liquid Atomic Swaps'), h('p', { id: 'hero-line' }, heroLine()));
 
 // The trade view's share of the page (client/site/js/trade.js).
 initTrade({
