@@ -671,6 +671,51 @@ on any chain Tether issues on that a route reaches, USDT0 on its other chains, U
   - Ranked as a leg out is: first, unless its fee in dollars (TRX at NEAR Intents' price) is more than what arrives.
 - Tested by hand on mainnet by the user, with no automated tests for these legs (the user's decision, 2026-11-25).
 
+### 6.8 Any to any, with no Liquid step (decision P16, 2026-12-10)
+
+Until now one side of the form was always L-USDt or USDT0 on Polygon (section 6.7, "No Liquid step"). Here either side can be any
+token the page lists, Polygon or not, as long as one route below reaches it. No maker, no book and no Liquid address are involved,
+as with a leg alone today; the hero and the atomic-swap wording step aside the same way.
+
+Three kinds of route, all quoted for each pair (the user's decision, 2026-12-10):
+
+- **C. Straight, without custody, through USDT0's own contracts.** The taker's wallet on the source chain sends in one transaction,
+  and nothing stops on Polygon:
+  - **USDT0 chain to USDT0 chain** (the 16 of `OFT_IN`, Ethereum's USDT through Tether's adapter included): `send` to the target's
+    endpoint id, to the recipient, the LayerZero fee in the source chain's gas, as the way in sends to Polygon today. Checked
+    2026-12-10: Arbitrum's OFT has a peer for each of the other 15 and for Polygon, each the OFT `OFT_IN` lists; samples between
+    other chains (OP to Mantle, Mantle to Sei, Plasma to Ink, Sei to Ethereum, Rootstock to MegaETH) also matched. Every pair
+    is read again from the source OFT's `peers` before a quote, and a pair without one isn't offered.
+  - **USDT0 chain to Tron, Solana or TON**: hop 1 to the composer on Arbitrum with hop 2 inside, as from Polygon today
+    (section 6.7); from Arbitrum itself, the mesh adapter directly, in one hop. The same mesh `credits` cap, margins and Solana rent.
+  - **Tron or Solana to a USDT0 chain**: the way in through the mesh, with hop 2's compose message naming the target's endpoint id
+    and the recipient instead of Polygon and the wallet. **UNVERIFIED**: that the composer sends hop 2 to any peer of the Arbitrum
+    OFT, not only Polygon; to be read in its source and tried on a fork before it is offered.
+  - Not Tron to Solana or the like: the mesh has no hop from one of its chains to another through the composer that we have seen.
+    That pair goes by A or B.
+- **A. Two legs through the taker's own Polygon wallet, without custody when both are.** The existing way in to the wallet, then
+  the existing way out of it: every pair where both legs exist, USDC and EURC through CCTP included.
+  - Quoted together: leg 1's quote, then leg 2's on what leg 1 delivers; the payout shown is leg 2's, and fees in POL, ETH or TRX
+    are summed in dollars where a price is known.
+  - Leg 2 needs the Polygon wallet's signature, so it can't start on its own. When leg 1 arrives, the card asks for it; if the page
+    was closed, it asks when reopened. The funds wait in the taker's wallet meanwhile, so a failed or never-sent leg 2 loses nothing.
+  - Leg 2 is quoted again when it starts. If it would deliver less than the first quote by more than its slippage, the card shows
+    the new figure and waits for the taker to accept it.
+  - The POL check before starting (section 6.7) covers leg 2's fee too.
+- **B. NEAR Intents, chain to chain, custodial.** One quote and one deposit address from the source chain to the target, as today's
+  routes into and out of Polygon but with neither end on it. Checked 2026-12-10 with dry quotes: Arbitrum USDT0 to Base USDC
+  (27 s), Solana USDC to Tron USDT (75 s), Tron USDT to Solana USDT (77 s; under $100 refused, "temporary swap limits"). Its
+  minimums and its refusals are shown as they are today. Marked in red, as every custodial route.
+
+**Ranking** (as section 6.7, "Non-custodial first"): C, then A, then B. Among routes without custody the one that delivers most
+after every fee in dollars goes first; any of them whose fees are more than what arrives ranks with B, by what the taker ends with.
+The others are shown as alternatives, as two routes to one token are today (P14).
+
+**Followed** on the card as today's legs are: LayerZero Scan for C and for A's bridge legs, 1Click's status for B, and A's two legs
+one after the other on one card, with leg 1's recovery (retry or refund of a hop 2) unchanged.
+
+**Not changed**: the atomic swap, Liquid, the maker and the escrow. Pairs with Liquid on one side keep today's flow.
+
 ## 7. What stays from liq2sol
 
 Unchanged, and to be copied rather than rewritten:
@@ -818,3 +863,12 @@ wallet's claim). Once the secret is out, no wallet prompt can be rejected, or st
 drop goes to the recipient, which is the wallet when one is connected, in time for an onward leg. Only when the drop is too small for
 the claim does a connected wallet claim, as before. The drop's size is the maker's, in `maker.json`.
 
+### P16. Any to any (2026-12-10)
+
+| Option | Trade-off |
+|---|---|
+| A. Two legs through the taker's Polygon wallet | Without custody where both legs are, and builds on what exists. But both legs' fees, two waits, POL for leg 2, and a second signature when leg 1 arrives. |
+| B. NEAR Intents chain to chain | One deposit and often cheapest for small amounts, but custodial for the whole trip, and nothing of liq2any's own is involved. |
+| C. USDT0's contracts straight between chains | Without custody, one transaction, nothing on Polygon. Only between USDT0 chains, and to or from Tron, Solana and TON through the mesh. |
+
+**All three, ranked C, A, B** (the user's decision, 2026-12-10; section 6.8).
