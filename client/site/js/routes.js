@@ -464,7 +464,7 @@ TARGETS.find((t) => t.id === 'usdc-pol').uniIn = true;
 // What a P→L swap can start from: USDT0 on Polygon itself, a token a route without custody brings in, or one NEAR Intents takes in.
 // NEAR Intents pays out to these but takes nothing in from them (2026-12-01): HyperEVM's USDC "is not supported as origin asset", and
 // Stellar's wants a deposit with a memo, which the page refuses (oneclick.js checkQuote).
-const ONECLICK_PAYS_ONLY = new Set(['usdc-hyperevm', 'usdc-stellar']);
+export const ONECLICK_PAYS_ONLY = new Set(['usdc-hyperevm', 'usdc-stellar']);
 export const SOURCES = TARGETS.filter((t) => (t.oneclick && !ONECLICK_PAYS_ONLY.has(t.id)) || t.cctpIn || t.uniIn);
 export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn || !!t.uniIn || !!t.meshIn;
 

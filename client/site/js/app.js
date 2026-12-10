@@ -4,6 +4,7 @@ import { NETWORK, checkGenesis, chooseNetwork, confirmationsFor, mainnetAvailabl
 import { Esplora, Polygon } from './chain.js';
 import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan.js';
 import * as R from './routes.js';
+import * as X from './cross.js';
 import * as OC from './oneclick.js';
 import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
@@ -34,7 +35,7 @@ const offers = new Map();
 const tradeOffers = new Map();
 // Fills being negotiated, by the throwaway Nostr key each one uses.
 const negotiations = new Map();
-const ui = { direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null, polygonTo: '' };
+const ui = { cross: null, direction: 'L2P', amount: '', to: '', selected: null, openOrder: null, quote: null, target: 'here', recipient: '', route: null, source: 'here', refund: '', inbound: null, inRoute: null, inboundFrom: null, polygonTo: '' };
 
 // ---- Small DOM helper. Text always goes in as text, so nothing from a relay can become markup. ----
 function h(tag, props = {}, ...children) {
@@ -89,6 +90,7 @@ const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, onecl
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
+if (onward.ready && settings.cross && ui.source === settings.source && R.TARGETS.some((t) => t.id === settings.cross)) ui.cross = settings.cross;
 // The direction last chosen, kept with the settings, so a reload comes back to it.
 if (settings.direction === 'P2L' || settings.direction === 'L2P') ui.direction = settings.direction;
 
@@ -128,7 +130,10 @@ const trades = !!NETWORK.trades;
 if (trades && (settings.trade === 'buy' || settings.trade === 'sell')) ui.trade = settings.trade;
 // The menus open where there is more than L-USDt and USDT0 to choose from.
 const picks = () => onward.ready || trades;
+// Any to any (design section 6.8): neither side L-USDt nor USDT0 on Polygon. `ui.cross` is the target's id, the source is `ui.source`.
+const crossing = () => onward.ready && !ui.trade && ui.direction === 'P2L' && !!ui.cross && !!settings.noLiquid;
 function currentPair() {
+  if (crossing()) return { from: ui.source, to: ui.cross };
   if (ui.trade) return ui.trade === 'buy' ? { from: 'liquid', to: 'lbtc' } : { from: 'lbtc', to: 'liquid' };
   if (ui.direction === 'L2P') return { from: settings.noLiquid && onward.ready ? 'here' : 'liquid', to: ui.target };
   return { from: ui.source, to: settings.noLiquid && onward.ready ? 'here' : 'liquid' };
@@ -142,15 +147,17 @@ function setPair(from, to) {
   }
   ui.trade = from === 'lbtc' ? 'sell' : to === 'lbtc' ? 'buy' : null;
   settings.trade = ui.trade;
+  onward.cross = null;
   if (ui.trade) {
     saveSettings(settings);
     updateForm();
     return;
   }
+  ui.cross = !isHub(from) && !isHub(to) ? to : null;
   if (from === 'liquid' || (from === 'here' && to !== 'liquid')) Object.assign(ui, { direction: 'L2P', target: to });
   else Object.assign(ui, { direction: 'P2L', source: from });
   settings.noLiquid = from !== 'liquid' && to !== 'liquid';
-  Object.assign(settings, { direction: ui.direction, target: ui.target, source: ui.source });
+  Object.assign(settings, { direction: ui.direction, target: ui.target, source: ui.source, cross: ui.cross });
   saveSettings(settings);
   Object.assign(ui, { route: null, inRoute: null, inboundFrom: null, selected: null });
   onward.leg = null;
@@ -180,7 +187,8 @@ function pickToken(side, id) {
     if (id === from) from = to;
     to = id;
   }
-  if (!isHub(from) && !isHub(to)) {
+  // Both off the hubs is any to any, where the source can be sent from and the target reached; otherwise the other side is Liquid.
+  if (!isHub(from) && !isHub(to) && !(R.SOURCES.some((t) => t.id === from) && R.TARGETS.some((t) => t.id === to))) {
     if (side === 'from') to = 'liquid';
     else from = 'liquid';
   }
@@ -500,8 +508,11 @@ function followInbound(id) {
       rec = loadInbound()[id];
     }
     try {
-      const st = OC.statusState(await OC.status(rec.deposit), (v) => `${R.cents(BigInt(v ?? 0), 6)} USDT0`);
-      if (st.state === 'delivered') st.text = `Delivered ${R.cents(BigInt(st.amountOut ?? 0), 6)} USDT0 to your Polygon wallet.`;
+      // To another chain (design section 6.8), in the target's token and decimals.
+      const dest = rec.dest && R.target(rec.dest.target);
+      const outText = (v) => (dest ? `${R.cents(BigInt(v ?? 0), rec.dest.decimals ?? 6)} ${dest.token}` : `${R.cents(BigInt(v ?? 0), 6)} USDT0`);
+      const st = OC.statusState(await OC.status(rec.deposit), outText);
+      if (st.state === 'delivered') st.text = `Delivered ${outText(st.amountOut)} ${dest ? `to ${short(rec.dest.recipient)} on ${dest.name}` : 'to your Polygon wallet'}.`;
       if (st.state !== rec.state || st.text !== rec.text) {
         saveInbound({ ...rec, state: st.state, text: st.text, amount_out: st.amountOut ?? rec.amount_out ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null });
         if (ui.inbound === id) render();
@@ -524,7 +535,7 @@ async function continueInbound(rec) {
   const arrived = BigInt(rec.amount_out ?? rec.expected);
   saveInbound({ ...rec, closed: true });
   // Kept with the swap, so its history shows what it came from.
-  Object.assign(ui, { inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held), inboundFrom: { source: rec.source, amount: rec.amount } });
+  Object.assign(ui, { cross: null, inbound: null, direction: 'P2L', source: 'here', to: rec.to, amount: show(arrived < held ? arrived : held), inboundFrom: { source: rec.source, amount: rec.amount } });
   settings.source = 'here';
   settings.direction = 'P2L';
   settings.noLiquid = false;
@@ -549,26 +560,31 @@ function inboundCard(rec) {
   // Paid from this wallet: the card leads with that, and keeps the address to one line; paying by hand is a tap away.
   const byWallet = (rec.by_wallet || rec.sent_hash) && !!wallet;
   setTrustClaim(true);
+  // To another chain (design section 6.8), or to this wallet on Polygon.
+  const dest = rec.dest && R.target(rec.dest.target);
+  const pays = dest ? `about ${R.cents(BigInt(rec.expected), rec.dest.decimals ?? 6)} ${dest.token}, at least ${R.cents(BigInt(rec.min_out), rec.dest.decimals ?? 6)}, to ${short(rec.dest.recipient)} on ${dest.name}`
+    : `about ${R.cents(BigInt(rec.expected), 6)} USDT0, at least ${R.cents(BigInt(rec.min_out), 6)}, to your Polygon wallet ${short(rec.owner)}`;
+  const trust = dest ? R.TRUST['oneclick-cross'] : trustIn('inbound', rec.direct);
   return h('div', { class: 'card inbound', id: 'inbound' },
-    h('h2', {}, arrived ? 'Arrived on Polygon' : `Pay ${amountText} ${src.token} on ${src.name}`),
+    h('h2', {}, arrived ? `Arrived on ${dest ? dest.name : 'Polygon'}` : `Pay ${amountText} ${src.token} on ${src.name}`),
     !arrived && rec.state !== 'refunded' && byWallet && [
-      h('p', { class: 'note' }, `This wallet sends ${amountText} ${src.token} on ${src.name} to NEAR Intents' one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}. NEAR Intents then pays about ${R.cents(BigInt(rec.expected), 6)} USDT0, at least ${R.cents(BigInt(rec.min_out), 6)}, to your Polygon wallet ${short(rec.owner)}.`),
+      h('p', { class: 'note' }, `This wallet sends ${amountText} ${src.token} on ${src.name} to NEAR Intents' one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}. NEAR Intents then pays ${pays}.`),
       !rec.sent_hash && rec.sent_note && h('p', { class: 'warn deposit-note' }, rec.sent_note),
       ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
       ...(rec.sent_hash ? [h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in this transaction:`), copyable('deposit-tx', rec.sent_hash, rec.sent_hash, 'Transaction')] : []),
       !rec.sent_hash && h('button', { class: 'link', id: 'deposit-by-hand', type: 'button', onclick: () => { saveInbound({ ...loadInbound()[rec.id], by_wallet: false, auto_send: false }); render(); } }, 'Pay from another wallet or exchange instead'),
-      h('p', { class: 'warn custodial-box' }, trustIn('inbound', rec.direct)),
+      h('p', { class: 'warn custodial-box' }, trust),
       h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
     ],
     !arrived && rec.state !== 'refunded' && !byWallet && [
-      h('p', { class: 'note' }, `Send exactly ${amountText} ${src.token} on ${src.name} to this address, from any wallet or exchange, before ${new Date(rec.deadline).toLocaleString()}. NEAR Intents then pays about ${R.cents(BigInt(rec.expected), 6)} USDT0, at least ${R.cents(BigInt(rec.min_out), 6)}, to your Polygon wallet ${short(rec.owner)}.`),
+      h('p', { class: 'note' }, `Send exactly ${amountText} ${src.token} on ${src.name} to this address, from any wallet or exchange, before ${new Date(rec.deadline).toLocaleString()}. NEAR Intents then pays ${pays}.`),
       copyable('deposit-address', rec.deposit, rec.deposit, 'Deposit address'),
       qr,
       copyable('deposit-amount', `${amountText} ${src.token}`, amountText, 'Amount'),
       !rec.sent_hash && rec.sent_note && h('p', { class: 'warn deposit-note' }, rec.sent_note),
       ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
       ...(rec.sent_hash ? [h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in this transaction:`), copyable('deposit-tx', rec.sent_hash, rec.sent_hash, 'Transaction')] : []),
-      h('p', { class: 'warn custodial-box' }, trustIn('inbound', rec.direct)),
+      h('p', { class: 'warn custodial-box' }, trust),
       h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
     ],
     h('p', { class: arrived ? 'good inbound-state' : rec.state === 'problem' || rec.state === 'refunded' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
@@ -861,11 +877,13 @@ function cctpInCard(rec) {
       !rec.here && ['Circle mints it to your Polygon wallet', !!rec.minted, rec.minted_at],
       ['Swap it to USDT0 on Uniswap', !!rec.amount_out, rec.swapped_at],
       !rec.direct && [`Swap to L-USDt, to ${short(rec.to)}`, false],
+      ...thenSteps(rec),
     ].filter(Boolean)),
     h('p', { class: 'note' }, trustIn(rec.here ? 'uniswap-in' : 'cctp-in', rec.direct)),
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     rec.state === 'delivered' && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    rec.state === 'delivered' && thenButton(rec),
     inboundCloseButton(rec));
 }
 
@@ -885,7 +903,9 @@ async function runUsdt0In(id, say) {
   const held = await reader.tokenBalance(c.token, rec.owner);
   if (held < amount) throw new Error(`Your wallet on ${c.name} holds ${show(held)} ${src.token}, less than ${show(amount)}. Nothing was sent.`);
   say('Checking the bridge fee…');
-  const fresh = await R.quoteUsdt0In(src, amount, rec.owner, { reader: readerFor, W });
+  // Straight to another chain (design section 6.8), or to this wallet on Polygon.
+  const dest = rec.dest && R.target(rec.dest.target);
+  const fresh = dest ? await X.quoteStraight(src, dest, amount, rec.dest.recipient, { reader: readerFor, W }) : await R.quoteUsdt0In(src, amount, rec.owner, { reader: readerFor, W });
   if (fresh.nativeFee > BigInt(rec.fee) + BigInt(rec.fee) / 5n) throw new Error(`The bridge fee rose to ${fresh.feeText.replace(/ for the bridge$/, '')}. Start again to see it. Nothing was sent.`);
   if ((await reader.balance(rec.owner)) <= fresh.nativeFee) throw new Error(`Your wallet on ${c.name} needs more than ${fresh.feeText.replace(/ for the bridge$/, '')}: the bridge fee, and a little more for gas. Nothing was sent.`);
   const steps = c.approval ? 2 : 1;
@@ -903,10 +923,11 @@ async function runUsdt0In(id, say) {
       await destMined(c, h1, 'approval');
     }
   }
-  const call = { to: c.oft, data: W.build_oft_send_call(R.POLYGON_EID, rec.owner, amount.toString(), fresh.nativeFee.toString(), rec.owner), value: `0x${fresh.nativeFee.toString(16)}`, ...ride };
+  const where = dest ? `${short(rec.dest.recipient)} on ${dest.name}` : 'your wallet on Polygon';
+  const call = { to: c.oft, data: W.build_oft_send_call(dest ? dest.eid : R.POLYGON_EID, dest ? rec.dest.recipient : rec.owner, amount.toString(), fresh.nativeFee.toString(), rec.owner), value: `0x${fresh.nativeFee.toString(16)}`, ...ride };
   await reader.simulate({ from: rec.owner, ...call });
-  say(`Step ${steps} of ${steps}, in ${wallet.name}, on ${c.name}: send ${show(amount)} ${src.token} to your wallet on Polygon through USDT0's bridge, with ${fresh.feeText}.`);
-  const hash = await wallet.send(call, { title: `USDT0 bridge from ${c.name}`, detail: `${show(amount)} ${src.token} to this wallet on Polygon, with ${fresh.feeText}.` });
+  say(`Step ${steps} of ${steps}, in ${wallet.name}, on ${c.name}: send ${show(amount)} ${src.token} to ${where} through USDT0's bridge, with ${fresh.feeText}.`);
+  const hash = await wallet.send(call, { title: `USDT0 bridge from ${c.name}`, detail: `${show(amount)} ${src.token} to ${dest ? where : 'this wallet on Polygon'}, with ${fresh.feeText}.` });
   save({ hash, sent_at: now(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…' });
 }
 
@@ -925,9 +946,12 @@ function followUsdt0In(id) {
     try {
       const m = await R.scanMessage(rec.hash);
       const st = R.scanState(m);
-      const text = st.state === 'delivered' ? `Arrived: ${show(BigInt(rec.amount))} USDT0 in your Polygon wallet.` : st.text;
+      const dest = rec.dest && R.target(rec.dest.target);
+      const text = st.state === 'delivered' ? (dest ? `Arrived: ${show(BigInt(rec.amount))} ${dest.token} to ${short(rec.dest.recipient)} on ${dest.name}.` : `Arrived: ${show(BigInt(rec.amount))} USDT0 in your Polygon wallet.`) : st.text;
       // Verified but not delivered: noted when first seen, so the card can offer to deliver it once the executor has had its time.
-      const stalled = st.state === 'verifying' && !!(await R.undeliveredCall(m, polygon, W).catch(() => null));
+      // Read on the chain it goes to, where the page knows one.
+      const destReader = !dest ? polygon : dest.oftIn ? readerFor(dest.oftIn) : null;
+      const stalled = st.state === 'verifying' && !!destReader && !!(await R.undeliveredCall(m, destReader, W).catch(() => null));
       const stalledAt = stalled ? rec.stalled_at ?? now() : null;
       if (st.state !== rec.state || text !== rec.text || stalledAt !== (rec.stalled_at ?? null)) {
         saveInbound({ ...rec, state: st.state, text, stalled_at: stalledAt, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { amount_out: rec.amount, delivered_at: now() } : {}) });
@@ -1007,19 +1031,21 @@ function usdt0InCard(rec) {
     }
     render();
   };
+  const dest = rec.dest && R.target(rec.dest.target);
   return h('div', { class: 'card inbound', id: 'inbound' },
-    h('h2', {}, `From ${R.label(src)}`),
+    h('h2', {}, dest ? `From ${R.label(src)} to ${R.label(dest)}` : `From ${R.label(src)}`),
     checklist(rec.created_at, [
       [`Send ${show(BigInt(rec.amount))} ${src.token} on ${c.name} through USDT0's bridge${c.approval ? ', after an approval' : ''}`, !!rec.hash, rec.sent_at],
-      ['LayerZero delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
-      !rec.direct && [`Swap to L-USDt, to ${short(rec.to)}`, false],
+      dest ? [`LayerZero delivers it to ${short(rec.dest.recipient)} on ${dest.name} as ${dest.token}`, delivered, rec.delivered_at] : ['LayerZero delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
+      ...thenSteps(rec),
     ].filter(Boolean)),
-    h('p', { class: 'note' }, trustIn('usdt0-in', rec.direct)),
+    h('p', { class: 'note' }, dest ? R.TRUST.straight : trustIn('usdt0-in', rec.direct)),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : rec.state === 'problem' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && h('p', { class: 'note' }, 'Follow it on ', scanTx(rec.hash), '.'),
-    !delivered && deliverView({ stalledAt: rec.stalled_at, hash: rec.hash, reader: polygon, where: 'Polygon', onSent: (tx) => saveInbound({ ...loadInbound()[rec.id], deliver_tx: tx }) }),
+    !delivered && (!dest || dest.oftIn) && deliverView({ stalledAt: rec.stalled_at, hash: rec.hash, reader: dest ? readerFor(dest.oftIn) : polygon, ...(dest ? { chain: dest.oftIn } : {}), where: dest ? dest.name : 'Polygon', onSent: (tx) => saveInbound({ ...loadInbound()[rec.id], deliver_tx: tx }) }),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    delivered && thenButton(rec),
     inboundCloseButton(rec));
 }
 
@@ -1276,6 +1302,7 @@ function meshInCard(rec) {
       ['Hop 1 reaches USDT0\'s composer on Arbitrum', !!rec.hop1_at || delivered, rec.hop1_at],
       ['Hop 2 delivers it to your Polygon wallet as USDT0', delivered, rec.delivered_at],
       !rec.direct && [`Swap to L-USDt, to ${short(rec.to)}`, false],
+      ...thenSteps(rec),
     ].filter(Boolean)),
     h('p', { class: 'note' }, trustIn('mesh-in', rec.direct)),
     h('p', { class: delivered || rec.state === 'refunded' ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'stuck'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
@@ -1286,6 +1313,7 @@ function meshInCard(rec) {
       h('button', { class: 'btn', id: 'connect-source-wallet', type: 'button', onclick: async () => { wallet = null; rememberWallet(null); await qrConnect(); render(); } }, `Connect your ${src.name} wallet with a QR code`),
     ], h('button', { class: 'btn', id: 'inbound-next', disabled: !canSign, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
     delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    delivered && thenButton(rec),
     inboundCloseButton(rec));
 }
 
@@ -1321,11 +1349,20 @@ const usd = (wei) => {
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
 // Why NEAR Intents didn't quote, in a few words, from the route errors; null if it wasn't asked or isn't offered here. Its own
 // "minimum swap amount is $100" reads as its minimum now; ours, "Too little for NEAR Intents: at least 1.83 USDT", as that least.
-function nearRefusal(errors = []) {
+const DOLLAR_TOKENS = new Set(['USDT', 'USDT0', 'USDC']);
+// EUR/USD as this order gets it: dollars paid or received for each EURC, after everything taken from the amount (gas paid
+// beside it isn't). `usd` in `usdDecimals`, `eur` in EURC's 6.
+function eurRate(usd, usdDecimals, eur) {
+  if (!usd || !eur || usd <= 0n || eur <= 0n) return null;
+  return Number(usd) / 10 ** usdDecimals / (Number(eur) / 1e6);
+}
+const rateRow = (r) => r && h('div', { id: 'eur-rate' }, h('dt', {}, 'Effective rate'), h('dd', {}, `1 EURC = ${r.toFixed(4)} USD`));
+function nearRefusal(errors = [], token = '') {
   const e = errors.find((x) => /^(Too little for )?NEAR Intents/.test(x));
   if (!e) return null;
   const min = /minimum swap amount is \$?([\d.,]+)/i.exec(e);
-  if (min) return `its minimum now: $${min[1]}`;
+  // In dollars at its own price for the token, which can be a little under $1: then the same number of a dollar token falls short.
+  if (min) return `its minimum now: $${min[1]} at its own price${DOLLAR_TOKENS.has(token) ? `, so a little more than ${min[1]} ${token}` : ''}`;
   const least = /^Too little for NEAR Intents: (at least .+)$/.exec(e);
   if (least) return least[1];
   return e.replace(/^NEAR Intents:\s*/, '').replace(/\.$/, '').replace(/^\w/, (c) => c.toLowerCase());
@@ -2043,7 +2080,7 @@ const form = {
   facts: h('div'),
   agree: h('div'),
   unfilled: h('div'),
-  go: h('button', { class: 'btn', id: 'go', onclick: () => (ui.trade ? beginTrade() : form.connects ? connectWallet() : sourceOf() !== R.HERE ? startInbound() : form.direct ? startDirect() : startQuote()) }),
+  go: h('button', { class: 'btn', id: 'go', onclick: () => (ui.trade ? beginTrade() : form.connects ? connectWallet() : crossing() ? startCross() : sourceOf() !== R.HERE ? startInbound() : form.direct ? startDirect() : startQuote()) }),
   connects: true,
   qr: h('button', { class: 'btn quiet walletconnect-qr', type: 'button', hidden: true, onclick: () => qrConnect() }, 'Or connect a phone wallet with a QR code'),
   limits: null,
@@ -2100,6 +2137,7 @@ function updateForm() {
   const line = $('hero-line');
   if (line && line.textContent !== heroLine()) line.textContent = heroLine();
   if (ui.trade) return updateTradeForm();
+  if (crossing()) return updateCrossForm();
   // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
   const src = sourceOf();
   const inbound = src !== R.HERE;
@@ -2238,10 +2276,15 @@ function updateForm() {
   const average = filled && effectivePrice(plan.fills).toFixed(4);
   const legKeyShown = leg ? `${leg.options.map((o) => `${o.route}${o.out}${o.feeWei}`).join()}|${leg.errors.join()}` : '';
   // NEAR Intents refusing while another route quotes: said in a quiet row, so it doesn't just vanish.
-  const nearOut = leg?.options.length && !leg.options.some((o) => o.route === 'oneclick') ? nearRefusal(leg.errors) : null;
-  const nearIn = inQuote?.options.length && !inQuote.options.some((o) => o.route === 'oneclick') ? nearRefusal(inQuote.errors) : null;
+  const nearOut = leg?.options.length && !leg.options.some((o) => o.route === 'oneclick') ? nearRefusal(leg.errors, 'USDT0') : null;
+  const nearIn = inQuote?.options.length && !inQuote.options.some((o) => o.route === 'oneclick') ? nearRefusal(inQuote.errors, src.token) : null;
   const refusedRow = (why) => why && h('div', { class: 'leg-other leg-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'NEAR Intents'), ` (${why})`));
-  slot(form.facts, `${direct}|${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}|${nearIn}`, () => filled && h('dl', { class: 'facts' },
+  // EURC on one side: what each EURC costs or brings in dollars, all told.
+  const eurShown = onwards && t.token === 'EURC' && best ? eurRate(direct ? legAmount : send - (plan.unfilled ?? 0n), 6, best.out)
+    // From EURC: only the share of it the book fills, if it can't fill all that arrives.
+    : inbound && src.token === 'EURC' && filled && srcAmount > 0n && inBest ? (direct ? eurRate(inBest.out, 6, srcAmount)
+      : eurRate(plan.receive, 6, (srcAmount * (planned - (plan.unfilled ?? 0n))) / (planned || 1n))) : null;
+  slot(form.facts, `${eurShown?.toFixed(4)}|${direct}|${filledBy}|${average}|${onwards}|${legKeyShown}|${!!standIn}|${best?.route}|${inQuote?.options.map((o) => `${o.route}${o.out}`).join()}|${inBest?.route}|${!!refundTo}|${nearIn}`, () => filled && h('dl', { class: 'facts' },
     !direct && h('div', {}, h('dt', {}, 'Filled by'), h('dd', {}, filledBy)),
     !direct && h('div', {}, h('dt', {}, 'Average price'), h('dd', {}, average)),
     onwards && !direct && h('div', {}, h('dt', {}, 'Atomic swap pays'), h('dd', {}, `${R.cents(plan.receive, 6)} USDT0 on Polygon`)),
@@ -2256,7 +2299,8 @@ function updateForm() {
     refusedRow(nearOut),
     leg && !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, leg.errors[0] ?? 'None now')),
     // Only where the address can change the quote: elsewhere a stand-in gives exactly what the taker's own would.
-    best && standIn && estimateNote(best, t) && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, estimateNote(best, t)))));
+    best && standIn && estimateNote(best, t) && h('div', { class: 'leg-estimate' }, h('dt', {}, 'Estimate'), h('dd', {}, estimateNote(best, t))),
+    rateRow(eurShown)));
   const partial = filled && plan.unfilled > 0n;
   slot(form.unfilled, partial ? `${planned}|${plan.unfilled}` : '', () => partial && h('p', { class: 'warn', id: 'unfilled' }, `The book can fill ${show(planned - plan.unfilled)} of this right now. ${show(plan.unfilled)} would stay unswapped.`));
   refreshWalletUsdt();
@@ -2380,6 +2424,219 @@ function updateTradeForm() {
   setText(form.go, label);
   form.go.disabled = !!(f.problem || !ui.to.trim() || toProblem);
   form.qr.hidden = true;
+}
+
+// ---- Any to any (design section 6.8): straight through USDT0, two legs through the Polygon wallet, or NEAR Intents ----
+
+const crossKey = (src, t, amount, recipient, refundTo) => `${src.id}|${t.id}|${amount}|${recipient}|${refundTo}|${wallet?.address ?? ''}`;
+function quoteCrossSoon(src, t, amount, recipient, refundTo) {
+  const key = crossKey(src, t, amount, recipient, refundTo);
+  if (onward.cross?.key === key || onward.crossPending === key) return;
+  clearTimeout(onward.crossTimer);
+  onward.crossTimer = setTimeout(async () => {
+    onward.crossPending = key;
+    // Before a wallet is connected, a stand-in is the Polygon wallet of two legs: a dry quote creates nothing.
+    const owner = wallet?.address ?? R.STAND_IN.evm;
+    try {
+      onward.cross = { key, ...(await X.quoteCross(src, t, amount, { owner, recipient, refundTo }, legDeps())) };
+    } catch (e) {
+      onward.cross = { key, options: [], errors: [e.message] };
+    } finally {
+      onward.crossPending = null;
+    }
+    if (form.el.isConnected) updateForm();
+  }, 700);
+}
+
+// A route of any to any, in one line: two legs say both.
+const crossText = (o) => (o.route === 'two'
+  ? `Two legs through your Polygon wallet: ${legText({ ...o.first, feeWei: 0n, kept: undefined })}, then ${legText(o.then)}`
+  : legText(o));
+const crossLine = (o, extra = '') => h('span', { class: X.isCustodial(o) ? 'custodial' : '', title: X.isCustodial(o) ? 'Custodial: an operator holds the funds in flight' : '' }, `${crossText(o)}${extra}`);
+
+function crossState() {
+  const src = R.SOURCES.find((t) => t.id === ui.source);
+  const t = R.target(ui.cross);
+  const amount = unitsIn(ui.amount, src.oneclick?.decimals ?? 6);
+  const ownRecipient = ownAddressOn(t);
+  const recipient = ui.recipient.trim() || ownRecipient;
+  const recipientProblem = recipient ? R.addressProblem(t, recipient, W.polygon_address_problem) : '';
+  const ownRefund = ownAddressOn(src);
+  const refundTo = ui.refund.trim() || ownRefund;
+  const refundProblem = refundTo ? R.addressProblem(src, refundTo, W.polygon_address_problem) : '';
+  // Estimates before an address is entered, for a stand-in: a dry quote creates nothing.
+  const quoteTo = recipient && !recipientProblem ? recipient : R.STAND_IN[t.format] ?? '';
+  const quoteRefund = refundTo && !refundProblem ? refundTo : R.STAND_IN[src.format] ?? '';
+  const q = onward.cross?.key === crossKey(src, t, amount, quoteTo, quoteRefund) ? onward.cross : null;
+  const best = q?.options.find((o) => o.route === ui.crossRoute) ?? q?.options[0];
+  return { src, t, amount, ownRecipient, recipient, recipientProblem, ownRefund, refundTo, refundProblem, quoteTo, quoteRefund, q, best };
+}
+
+function updateCrossForm() {
+  const { src, t, amount, ownRecipient, recipient, recipientProblem, ownRefund, refundTo, refundProblem, quoteTo, quoteRefund, q, best } = crossState();
+  const hasAmount = amount > 0n;
+  if (hasAmount && quoteTo) quoteCrossSoon(src, t, amount, quoteTo, quoteRefund);
+  const custodial = !!best && X.isCustodial(best);
+  const needsRefund = best?.route === 'oneclick-cross';
+  // Straight and two legs are sent by this wallet on the source chain: no more than it holds, with gas there for the fee.
+  const walletSends = !!best && best.route !== 'oneclick-cross';
+  const heldUnits = heldOf(src, () => form.el.isConnected && updateForm());
+  const overHeld = walletSends && heldUnits !== undefined && amount > heldUnits;
+  const first = best?.route === 'two' ? best.first : best;
+  const chain = sourceChain(src);
+  const gas = walletSends && chain ? gasOf(src, () => form.el.isConnected && updateForm()) : undefined;
+  const gasNeed = gas && gasNeeded(first.route === 'straight' ? 'usdt0-in' : first.route, gas, first.nativeFee ?? 0n);
+  const gasShort = gas && gas.wei < gasNeed ? { need: gasNeed, have: gas.wei } : null;
+  // Two legs: the second is sent from the Polygon wallet, which pays its bridge fee in POL. Told before the first starts.
+  const polNeed = best?.route === 'two' && best.then.feeWei > 0n ? best.then.feeWei + LEG_GAS_WEI : 0n;
+  const polShort = polNeed && wallet && walletUsdt.address === wallet.address && walletUsdt.wei !== null && walletUsdt.wei < polNeed ? polNeed : 0n;
+  refreshWalletUsdt();
+  const agreeKey = custodial ? `${src.id}|${t.id}|${best.route}` : '';
+  const agreed = !custodial || formAgreed.has(agreeKey);
+  // NEAR Intents needs no wallet: its deposit can be paid from any wallet or exchange, to the addresses typed in. The others are
+  // sent from the wallet.
+  form.connects = hasAmount && !wallet && !(q && !best) && best?.route !== 'oneclick-cross';
+  form.direct = true;
+  setText(form.title, 'Send across chains');
+  setText(form.sub, 'No swap with Liquid: from one chain to another, through the route shown.');
+  for (const el of document.querySelectorAll('.hero')) el.hidden = true;
+  setTrustClaim(custodial);
+  book.el.hidden = true;
+  tradeBookEl.hidden = true;
+  clearAmount.hidden = !ui.amount;
+  amountInput.setAttribute('aria-label', `You send, in ${R.label(src)}`);
+  form.receive.setAttribute('aria-label', `You receive, in ${R.label(t)}`);
+  const estimating = hasAmount && !q;
+  const received = estimating ? 'Estimating…' : best && hasAmount ? `${!recipient || recipientProblem ? '≈ ' : ''}${R.cents(best.out, best.decimals ?? 6)}` : '';
+  if (form.receive.value !== received) form.receive.value = received;
+  form.receive.classList.toggle('estimating', estimating);
+  slot(form.fromCoin, `${currentPair().from}|${picks()}`, () => tokenButton('from'));
+  slot(form.toCoin, `${currentPair().to}|${picks()}`, () => tokenButton('to'));
+  recipientInput.placeholder = ownRecipient ? `${short(ownRecipient)} (this wallet)` : R.addressHint(t);
+  refundInput.placeholder = ownRefund ? `${short(ownRefund)} (this wallet)` : R.addressHint(src);
+  slot(form.address, `cross|${t.id}|${!!ownRecipient}|${src.id}|${!!ownRefund}|${needsRefund}`, () => [
+    h('label', { class: 'field' }, h('span', {}, ownRecipient ? `Your ${t.token} address on ${t.name}, or leave it for this wallet` : `Your ${t.token} address on ${t.name}`), withScan(recipientInput, 'Scan an address'),
+      R.RECIPIENT_NOTE[t.format] && h('small', { class: 'note' }, R.RECIPIENT_NOTE[t.format])),
+    needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), withScan(refundInput, 'Scan a refund address')),
+  ]);
+  slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
+  slot(form.agree, agreeKey, () => custodial && [
+    h('p', { class: 'warn custodial-box' }, R.TRUST[best.route === 'two' ? best.then.route : best.route]),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'form-agree', checked: formAgreed.has(agreeKey), onchange: (e) => { if (e.target.checked) formAgreed.add(agreeKey); else formAgreed.delete(agreeKey); updateForm(); } }), ' I have read this'),
+  ]);
+  slot(form.unfilled, '', () => null);
+  const near = q?.options.length && !q.options.some((o) => o.route === 'oneclick-cross') ? nearRefusal(q.errors, src.token) : null;
+  // Before an amount, the routes this pair has, by name, a custodial one in red; the figures come with the amount.
+  const kinds = X.crossRoutes(src, t, onward);
+  const eurShown = !best || !hasAmount || (src.token === 'EURC') === (t.token === 'EURC') ? null
+    : src.token === 'EURC' ? eurRate(best.out, best.decimals ?? 6, amount) : eurRate(amount, src.oneclick?.decimals ?? 6, best.out);
+  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.route}${o.out}`).join()}|${best?.route}|${near}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
+    kinds.length ? kinds.map((k, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'Routes'), h('dd', {}, h('span', { class: k === 'oneclick-cross' ? 'custodial' : '' }, R.ROUTE_NAMES[k]))))
+      : h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`)))
+    : q && h('dl', { class: 'facts' },
+    best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
+    // A custodial route's terms are in the box above the tick instead.
+    best && best.route === 'straight' && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
+    best?.route === 'two' && [
+      h('div', { class: 'leg-trust' }, h('dt', {}, 'First'), h('dd', {}, trustIn(best.first.route, true))),
+      h('div', { class: 'leg-trust' }, h('dt', {}, 'Then'), h('dd', {}, R.TRUST[best.then.route])),
+    ],
+    q.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
+      h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.crossRoute = o.route; updateForm(); } }, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))),
+    near && h('div', { class: 'leg-other leg-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'NEAR Intents'), ` (${near})`)),
+    !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, q.errors[0] ?? 'None now')),
+    rateRow(eurShown))));
+  // What the wallet holds there, with Max; no book, so no other limit.
+  form.limits = null;
+  form.links.hidden = true;
+  form.held.hidden = heldUnits === undefined;
+  slot(form.held, `cross|${src.id}|${heldUnits}`, () => heldUnits !== undefined && [
+    h('span', {}, `In this wallet on ${src.name}: ${R.cents(heldUnits, 6)} ${src.token}`),
+    heldUnits > 0n && h('button', { class: 'send-limit', id: 'send-held', type: 'button', title: `Send all the ${src.token} this wallet holds on ${src.name}`,
+      onclick: () => { ui.amount = unitsText(heldUnits, 6).replaceAll(',', ''); amountInput.value = ui.amount; updateForm(); } }, 'Max'),
+  ]);
+  const ready = form.connects || (hasAmount && !!best && !!recipient && !recipientProblem && (!needsRefund || (refundTo && !refundProblem)) && !overHeld && !gasShort && !polShort && agreed);
+  const label = form.connects ? (src.format === 'evm' ? 'Connect an EVM wallet' : 'Connect a Polygon wallet')
+    : !hasAmount ? 'Enter an amount'
+    : !q ? 'Quoting the routes…'
+    : !best ? (q.errors[0] ?? 'No route can quote this now').replace(/\.$/, '')
+    : overHeld ? `This wallet holds ${R.cents(heldUnits, 6)} ${src.token} on ${src.name}`
+    : gasShort ? `Needs about ${nativeText(gasShort.need, chain.symbol)} on ${chain.name} for gas`
+    : polShort ? `Needs about ${(Number(polShort) / 1e18).toFixed(2)} POL in this wallet for the step to ${t.name}`
+    : !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '')
+    : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '')
+    : !agreed ? 'Tick that you have read this'
+    : best.route === 'oneclick-cross' ? 'Get a deposit address' : `Send to ${R.label(t)}`;
+  setText(form.go, label);
+  form.go.disabled = !ready;
+  form.qr.hidden = true;
+}
+
+const newId = () => JSON.parse(W.new_nostr_key()).secret.slice(0, 16);
+
+async function startCross() {
+  const { src, t, amount, recipient, refundTo, best } = crossState();
+  if (!best || (!wallet && best.route !== 'oneclick-cross')) return;
+  try {
+    const dest = { target: t.id, recipient };
+    let rec;
+    if (best.route === 'straight') {
+      rec = {
+        id: newId(), route: 'usdt0-in', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
+        expected: best.out.toString(), fee: best.nativeFee.toString(), created_at: now(), state: 'start',
+        text: `Ready: send it straight to ${short(recipient)} on ${t.name} through USDT0's bridge.`,
+      };
+    } else if (best.route === 'two') {
+      // The way in, as from the form, with the way on kept for when it arrives.
+      onward.inbound = { key: 'cross', options: [best.first], errors: [] };
+      ui.inRoute = best.first.route;
+      form.direct = true;
+      await startInbound();
+      const started = loadInbound()[ui.inbound];
+      if (started) saveInbound({ ...started, then: { ...dest, route: best.then.route, expected: best.out.toString() } });
+      render();
+      return;
+    } else {
+      const req = OC.request({ origin: src.oneclick.id, destination: t.oneclick.id, amount: amount.toString(), recipient, refundTo, dry: false });
+      const resp = await OC.quote(req);
+      // At most 1% under what the form showed, or nothing is shown to pay.
+      const q = OC.checkQuote(resp, req, { minOut: best.out - best.out / 100n, ours: [wallet?.address, refundTo, recipient].filter(Boolean), depositOk: (a) => !!a && !R.addressProblem(src, a, W.polygon_address_problem) });
+      const held = heldOf(src, () => {});
+      const walletPays = !!wallet && held !== undefined && held >= amount
+        && (src.format === 'evm' ? !!sourceChain(src) : !!(src.format === 'solana' ? wallet.signSolana : src.format === 'tron' ? wallet.signTron : null));
+      rec = {
+        id: newId(), source: src.id, amount: amount.toString(), deposit: q.depositAddress, deadline: q.deadline, dest: { ...dest, decimals: t.oneclick.decimals },
+        expected: q.amountOut, min_out: q.minAmountOut, refund_to: refundTo, owner: wallet?.address ?? null, to: '', direct: true, response: resp, created_at: now(),
+        state: 'waiting', text: 'Waiting for your deposit…', auto_send: walletPays, by_wallet: walletPays,
+      };
+    }
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// Two legs (design section 6.8): the way on, on the card of the way in.
+const thenSteps = (rec) => (rec.then ? [[`Then send it on to ${short(rec.then.recipient)} as ${R.label(R.target(rec.then.target))}, from your Polygon wallet`, false]] : []);
+const thenButton = (rec) => rec.then && [
+  h('p', { class: 'note' }, `Now send it on to ${R.label(R.target(rec.then.target))}. The route is quoted again, so you see what it pays before your wallet signs.`),
+  h('button', { class: 'btn', id: 'inbound-then', onclick: () => continueOnward(rec) }, `Send it on to ${R.label(R.target(rec.then.target))}`),
+];
+
+// Two legs: the first arrived in the Polygon wallet, so the form takes the second, from that wallet, quoted afresh. The taker sees
+// what it pays now and sends it, or not.
+async function continueOnward(rec) {
+  const held = await polygon.tokenBalance(NETWORK.token, rec.owner);
+  const arrived = BigInt(rec.amount_out ?? rec.expected);
+  saveInbound({ ...rec, closed: true });
+  Object.assign(ui, { cross: null, inbound: null, direction: 'L2P', target: rec.then.target, recipient: rec.then.recipient, route: null, amount: show(arrived < held ? arrived : held) });
+  Object.assign(settings, { direction: 'L2P', target: rec.then.target, noLiquid: true, cross: null });
+  saveSettings(settings);
+  amountInput.value = ui.amount;
+  recipientInput.value = ui.recipient;
+  render();
 }
 
 function beginTrade() {
@@ -3999,8 +4256,13 @@ function legRows(swaps) {
     if (!src || (!rec.direct && swaps.some((s) => s.inbound?.source === rec.source && s.inbound?.amount === rec.amount))) continue;
     if (!rec.sent_hash && !rec.burn_hash && !rec.hash && !rec.minted && ['waiting', 'start'].includes(rec.state)) continue;
     const decimals = src.oneclick?.decimals ?? 6;
-    out.push(row(rec.id, rec.created_at, `${unitsText(rec.amount, decimals)} ${R.label(src)}`, NETWORK.tokenName, rec.state, [
-      fact('Route', R.ROUTE_NAMES[rec.route ?? 'oneclick'] ?? rec.route),
+    // To another chain (design section 6.8): straight or through NEAR Intents to `dest`, or two legs with `then` after Polygon.
+    const dest = rec.dest && R.target(rec.dest.target);
+    const route = dest ? (rec.route === 'usdt0-in' ? 'straight' : 'oneclick-cross') : rec.route ?? 'oneclick';
+    out.push(row(rec.id, rec.created_at, `${unitsText(rec.amount, decimals)} ${R.label(src)}`, dest ? R.label(dest) : NETWORK.tokenName, rec.state, [
+      fact('Route', R.ROUTE_NAMES[route] ?? route),
+      dest && fact('To', h('span', { class: 'mono' }, short(rec.dest.recipient))),
+      rec.then && fact('Then', `On to ${R.label(R.target(rec.then.target))}, from your Polygon wallet`),
       rec.text && fact('Status', rec.text),
     ], () => { ui.inbound = rec.id; }, inboundFinished(rec) && (() => forgetInbound(rec.id))));
   }

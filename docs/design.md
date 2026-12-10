@@ -716,6 +716,19 @@ one after the other on one card, with leg 1's recovery (retry or refund of a hop
 
 **Not changed**: the atomic swap, Liquid, the maker and the escrow. Pairs with Liquid on one side keep today's flow.
 
+**The form** (the user's review, 2026-12-10):
+- Before an amount, it lists the routes the pair has, by name, NEAR Intents in red; the figures come with the amount.
+- With no amount, or 0, the button says to enter one; a wallet is asked for only once there is an amount and the route chosen is
+  sent by the wallet.
+- NEAR Intents needs no wallet: the deposit can be paid from anywhere, to the recipient and refund addresses typed in.
+- NEAR Intents' minimum is in dollars at its own price for the token, which can be a little under $1, so its refusal says a
+  little more than that number of a dollar token is needed (on every form).
+- Wherever EURC is on one side, on every form, the effective rate: dollars per EURC after everything taken from the amount.
+
+**Built** (2026-12-10): straight between USDT0 chains, two legs, and NEAR Intents chain to chain (`client/site/js/cross.js`).
+Not yet: the Legacy Mesh from a USDT0 chain to Tron, Solana or TON and back without passing through Polygon (above); those pairs
+go by two legs or NEAR Intents until it is verified.
+
 ## 7. What stays from liq2sol
 
 Unchanged, and to be copied rather than rewritten:
