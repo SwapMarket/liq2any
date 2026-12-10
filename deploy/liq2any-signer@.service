@@ -18,6 +18,9 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/liq2any/%i
+# Where the signer may write its encrypted backup (backup.dir in signer.json). `-`: it needn't exist. A folder on another disk
+# is added with a drop-in (deploy/README.md, "The databases and backup on another disk").
+ReadWritePaths=-/var/backups/liq2any
 UMask=0077
 
 [Install]

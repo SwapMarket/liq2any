@@ -406,5 +406,93 @@ both configs.
 
 ## Back up
 
-`keys/` and both `.db` files. With `fresh_addresses` on, `signer.db` is also how the signer finds the coins at its newer
-addresses. Restart both services after changing a config.
+What matters is `keys/` and both databases. With `fresh_addresses` on, `signer.db` is also how the signer finds the coins at its
+newer addresses. Restart both services after changing a config.
+
+The signer can keep the backup itself: one file holding `keys/`, both databases (a consistent copy, wherever their configs put
+them), the configs and `hooks.conf`. It is replaced within seconds when a key, a config or the signer's ledger changes, and when
+only the maker's database does, at most every `maker_every_secs` (300 unless set), to spare the disk. It is encrypted with
+[age](https://age-encryption.org) to a public key whose private key stays on the machine that keeps the backups, so the file is
+mode 644 and any user can copy it off.
+
+1. **On the machine that keeps the backups:** `sudo apt install age`, then `age-keygen -o ~/liq2any-backup.key`. It prints the
+   public key, `age1…`. The key file opens every backup: keep it private, and a copy of it somewhere else, since without it the
+   backups can't be opened.
+2. **On the maker's machine:** a folder for the backup, and in `signer.json`, at the top level:
+
+   ```sh
+   sudo install -d -m 755 -o liq2any -g liq2any /var/backups/liq2any
+   ```
+
+   ```json
+   "backup": { "dir": "/var/backups/liq2any", "recipient": "age1…" }
+   ```
+
+   Then `sudo systemctl restart liq2any-signer@main`. Its log says `backup written to /var/backups/liq2any/liq2any-main.zip.age`.
+   A recipient that isn't an age public key, or a folder that doesn't exist, stops the signer at once, with the reason in its log.
+   Another folder needs a drop-in, as in the next section.
+3. **Copy it off,** from the machine that keeps the backups, with a dated copy a day (unchanged days share their file):
+
+   ```sh
+   #!/bin/sh
+   # ~/bin/liq2any-pull, from cron: */5 * * * * ~/bin/liq2any-pull
+   set -eu
+   dest=~/liq2any-backup; today=$(date +%F)
+   mkdir -p "$dest"
+   rsync -a --link-dest="$dest/latest" dietpi@<the maker's machine>:/var/backups/liq2any/ "$dest/$today/"
+   ln -sfn "$today" "$dest/latest"
+   ```
+
+### Restore
+
+Into a maker folder with no keys, databases or configs: the restore never overwrites any. Restore the newest backup: the signer's
+ledger is what stops it reusing coins and locking twice.
+
+1. On the machine that keeps the backups, decrypt it, so the key file never leaves that machine, and copy the zip over:
+   `age -d -i ~/liq2any-backup.key ~/liq2any-backup/latest/liq2any-main.zip.age > main.zip`.
+2. On the maker's machine, with the services stopped (`sudo systemctl stop liq2any-maker@main liq2any-signer@main`) and the old
+   folder's keys, databases and configs moved away if there are any:
+
+   ```sh
+   sudo /opt/liq2any/liq2any-signer restore main.zip /var/lib/liq2any/main
+   sudo chown -R liq2any:liq2any /var/lib/liq2any
+   shred -u main.zip
+   ```
+
+   It checks every name in the zip and every database's integrity before putting anything in place. Each database goes where its
+   restored config says; if that is on another disk, the disk must be mounted and the folder there (owned by `liq2any`) must
+   exist, or nothing is restored. Then `sudo chown -R liq2any:liq2any` that folder too, and start the signer, then the maker. The
+   `.zip.age` file restores too, given the key file as a third argument, if the key may be on this machine.
+
+## The databases and backup on another disk
+
+On a Raspberry Pi that boots from a flash drive or an SD card, the databases, which are written at every swap, last longer on an
+SSD. Say it is mounted at `/mnt/ssd` (in `/etc/fstab`):
+
+1. Stop the maker and the signer: `sudo systemctl stop liq2any-maker@main liq2any-signer@main`.
+2. Make the folders, and move both databases with their `-wal` and `-shm` files:
+
+   ```sh
+   sudo install -d -m 755 -o liq2any -g liq2any /mnt/ssd/liq2any /mnt/ssd/liq2any/backups
+   sudo install -d -m 700 -o liq2any -g liq2any /mnt/ssd/liq2any/main
+   sudo sh -c 'mv /var/lib/liq2any/main/signer.db* /var/lib/liq2any/main/maker.db* /mnt/ssd/liq2any/main/'
+   ```
+
+3. Point the configs there: in `signer.json`, `"ledger": "/mnt/ssd/liq2any/main/signer.db"` and, for the backup,
+   `"dir": "/mnt/ssd/liq2any/backups"`; in `maker.json`, `"db": "/mnt/ssd/liq2any/main/maker.db"`.
+4. Let both services write there, and start them only once the SSD is mounted. The services may write only to their own folder
+   otherwise. A drop-in, which updates leave alone:
+
+   ```sh
+   for s in signer maker; do
+     sudo mkdir -p /etc/systemd/system/liq2any-$s@main.service.d
+     printf '[Unit]\nRequiresMountsFor=/mnt/ssd\n\n[Service]\nReadWritePaths=/mnt/ssd/liq2any\n' |
+       sudo tee /etc/systemd/system/liq2any-$s@main.service.d/ssd.conf
+   done
+   sudo systemctl daemon-reload
+   sudo systemctl start liq2any-signer@main liq2any-maker@main
+   ```
+
+If the SSD isn't mounted, the services don't start, and even started by hand they couldn't open `/mnt/ssd/liq2any/main/`, which
+isn't there without the SSD: a maker never starts on an empty database by mistake. Copy the backups off with
+`dietpi@<the maker's machine>:/mnt/ssd/liq2any/backups/` in place of `/var/backups/liq2any/`.

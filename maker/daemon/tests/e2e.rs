@@ -1453,6 +1453,7 @@ fn build_world(root: &Path) -> World {
         fresh_addresses: true,
         withdraw_to: Default::default(),
         trade: None,
+        backup: None,
     };
     let signer_path = root.join("signer.json");
     std::fs::write(&signer_path, serde_json::to_string(&signer_cfg).unwrap()).unwrap();

@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -23,34 +25,39 @@ use std::sync::{Arc, Mutex};
 use liq2any_chain::esplora::{Esplora, Rpc};
 use liq2any_chain::evm::{self, address_of, calldata, keccak256, Address as EvmAddress, Tx, Word};
 use liq2any_chain::liquid::{
-    self, keypair_from, sign_keypath, usdt, use_network, NetworkConfig, Payment, SecretCoin, Wallet, FEE,
+    self, keypair_from, sign_keypath, usdt, use_network, NetworkConfig, Payment, SecretCoin,
+    Wallet, FEE,
 };
 use liq2any_chain::polygon::{
-    self, approve_call, claim_call, extend_call, lock_call, lock_id, refund_call, release_call, vault_lock_call,
-    Rpc as PolygonRpc, State as LockState,
+    self, approve_call, claim_call, extend_call, lock_call, lock_id, refund_call, release_call,
+    vault_lock_call, Rpc as PolygonRpc, State as LockState,
 };
-use liq2any_chain::swap::{check_claim_shape, spent_outputs, swap_address, swap_output, taker_fee_address};
+use liq2any_chain::swap::{
+    check_claim_shape, spent_outputs, swap_address, swap_output, taker_fee_address,
+};
+use liq2any_chain::trade::{self, Side as TradeSideCoins, Terms as TradeTermsTx};
 use liq2any_maker_core::engine::Direction;
 use liq2any_maker_core::policy::{
     self, secs_left, CoinEvidence, EscrowEvidence, Ledger, Limits, PolygonClock, Refusal, Request,
 };
 use liq2any_maker_core::store::{SignedCall, SignerLedger};
 use liq2any_maker_core::{CompressedKey, LockPoint};
-use liq2any_swapkey::{
-    adaptor_bytes, adaptor_from, combine, complete, extract_secret, key_spend_sighash, nonce_bytes, nonce_from,
-    polygon_address_of, polygon_value, set_key_spend_witness, share_bytes, share_from, verify_share, Nonce, Session,
-    SwapOutput,
-};
-use liq2any_chain::trade::{self, Side as TradeSideCoins, Terms as TradeTermsTx};
 use liq2any_rfq::bitfinex::Live;
 use liq2any_rfq::book::FeedConfig;
 use liq2any_rfq::messages::{TradeCoin, TradeSide, TradeSigned, Units};
 use liq2any_rfq::rules::{check_trade_price, trade_get, TRADE_HOLD_SECS};
+use liq2any_swapkey::{
+    adaptor_bytes, adaptor_from, combine, complete, extract_secret, key_spend_sighash, nonce_bytes,
+    nonce_from, polygon_address_of, polygon_value, set_key_spend_witness, share_bytes, share_from,
+    verify_share, Nonce, Session, SwapOutput,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simplicityhl::elements::encode::{deserialize, serialize, serialize_hex};
 use simplicityhl::elements::secp256k1_zkp::{Keypair as LiquidKey, Message, Secp256k1, SecretKey};
-use simplicityhl::elements::{Address, AddressParams, AssetId, BlockHash, Sequence, Transaction as LiquidTx};
+use simplicityhl::elements::{
+    Address, AddressParams, AssetId, BlockHash, Sequence, Transaction as LiquidTx,
+};
 
 /// Longest accepted request line. The largest real request carries a blinded claim, about 12 KB as hex.
 pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -81,7 +88,10 @@ const POL_KEPT_PER_P2L_LOCK: u128 = 500_000_000_000_000_000;
 pub enum LiquidSource {
     /// One Esplora API, or several serving the same chain, tried in turn (`esplora::Hosts`).
     Esplora(Urls),
-    Node { cli: String, args: Vec<String> },
+    Node {
+        cli: String,
+        args: Vec<String>,
+    },
 }
 
 /// A URL, or a list of them: a config written for one still reads.
@@ -133,7 +143,10 @@ pub struct PolygonFees {
 
 impl Default for PolygonFees {
     fn default() -> Self {
-        Self { priority_floor_gwei: 30, max_fee_cap_gwei: 3_000 }
+        Self {
+            priority_floor_gwei: 30,
+            max_fee_cap_gwei: 3_000,
+        }
     }
 }
 
@@ -165,6 +178,9 @@ pub struct Config {
     /// Trades of L-BTC against L-USDt in one Liquid transaction (docs/lbtc.md). Off unless set.
     #[serde(default)]
     pub trade: Option<TradeConfig>,
+    /// An encrypted backup of the keys, databases and configs, replaced whenever they change (`backup.rs`). Off unless set.
+    #[serde(default)]
+    pub backup: Option<backup::BackupConfig>,
 }
 
 /// What the signer allows in trades. It checks every trade itself, against its own live feed of Bitfinex's book, so a compromised
@@ -240,7 +256,12 @@ impl SwapTerms {
 
     /// Who may refund: the party that funded the coin.
     pub fn output(&self, maker_key: &CompressedKey) -> Result<SwapOutput, String> {
-        swap_output(&maker_key.0, &self.taker_key.0, self.direction == Direction::L2P, self.lock_height)
+        swap_output(
+            &maker_key.0,
+            &self.taker_key.0,
+            self.direction == Direction::L2P,
+            self.lock_height,
+        )
     }
 
     /// The confidential address to fund. Both parties derive it, and neither takes it from the other.
@@ -260,19 +281,31 @@ impl SwapTerms {
 
 /// The Polygon form of a lock point: the address the escrow stores.
 fn lock_address(lock_point: &LockPoint) -> Result<EvmAddress, String> {
-    Ok(EvmAddress(polygon_address_of(&lock_point.0).map_err(|e| e.to_string())?))
+    Ok(EvmAddress(
+        polygon_address_of(&lock_point.0).map_err(|e| e.to_string())?,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Call {
     Identity,
     /// L→P: never lock this swap, so its refund can be signed later. Nothing is signed now.
-    Cancel { terms: SwapTerms },
+    Cancel {
+        terms: SwapTerms,
+    },
     /// L→P: sign the taker's early refund, and never lock this swap.
-    EarlyRefund { terms: SwapTerms, tx: String, taker_nonce: String },
-    SwapKey { swap_id: [u8; 32] },
+    EarlyRefund {
+        terms: SwapTerms,
+        tx: String,
+        taker_nonce: String,
+    },
+    SwapKey {
+        swap_id: [u8; 32],
+    },
     /// Whether a checked adapter signature is stored for this swap.
-    AdaptorHeld { swap_id: [u8; 32] },
+    AdaptorHeld {
+        swap_id: [u8; 32],
+    },
     /// Keep a pool of fee coins ready. Only ever pays our own wallet.
     TopUpFeeCoins,
     /// Let the escrow take our USDT0 for our own locks. The escrow only ever pulls from whoever calls `lock`.
@@ -282,38 +315,96 @@ pub enum Call {
     /// Everything the wallets hold, for the operator's report. Nothing is signed.
     Balances,
     /// L→P, step one: check the taker's coin, build our claim, and start a signing session on it.
-    PrepareClaim { terms: SwapTerms },
+    PrepareClaim {
+        terms: SwapTerms,
+    },
     /// L→P, step two: check the taker's share, and keep the adapter signature for the claim.
-    StoreAdaptor { terms: SwapTerms, taker_nonce: String, taker_share: String },
-    LockPolygon { terms: SwapTerms, deadline_time: u64, deadline_block: u64 },
-    LockLiquid { terms: SwapTerms },
+    StoreAdaptor {
+        terms: SwapTerms,
+        taker_nonce: String,
+        taker_share: String,
+    },
+    LockPolygon {
+        terms: SwapTerms,
+        deadline_time: u64,
+        deadline_block: u64,
+    },
+    LockLiquid {
+        terms: SwapTerms,
+    },
     /// P→L, step one: the taker's claim and nonce. Replies with our nonce.
-    OpenSession { terms: SwapTerms, claim_tx: String, taker_nonce: String },
+    OpenSession {
+        terms: SwapTerms,
+        claim_tx: String,
+        taker_nonce: String,
+    },
     /// P→L, step two: the taker's share. We keep the adapter signature first, and only then reply with our share.
-    FinishSession { terms: SwapTerms, taker_share: String },
+    FinishSession {
+        terms: SwapTerms,
+        taker_share: String,
+    },
     /// P→L: the secret, from the signature the taker published.
-    ExtractSecret { lock_point: LockPoint, signature: String },
-    ClaimLiquid { terms: SwapTerms, secret: [u8; 32] },
-    ClaimPolygon { taker_polygon: String, lock_point: LockPoint, secret: [u8; 32] },
-    RefundLiquid { terms: SwapTerms },
-    RefundPolygon { lock_point: LockPoint },
+    ExtractSecret {
+        lock_point: LockPoint,
+        signature: String,
+    },
+    ClaimLiquid {
+        terms: SwapTerms,
+        secret: [u8; 32],
+    },
+    ClaimPolygon {
+        taker_polygon: String,
+        lock_point: LockPoint,
+        secret: [u8; 32],
+    },
+    RefundLiquid {
+        terms: SwapTerms,
+    },
+    RefundPolygon {
+        lock_point: LockPoint,
+    },
     /// The operator's withdrawal, in the chain's base units, or all of it. It always goes to `withdraw_to` in the config: this
     /// carries no destination, so a compromised caller can at worst move funds to the operator's own address. 128 bits, since
     /// 64 bits of wei is only 18.4 POL.
-    Withdraw { chain: Chain, asset: Asset, amount: Option<u128> },
-    Extend { taker_polygon: String, lock_point: LockPoint, new_time: u64, new_block: u64 },
-    Release { taker_polygon: String, lock_point: LockPoint },
+    Withdraw {
+        chain: Chain,
+        asset: Asset,
+        amount: Option<u128>,
+    },
+    Extend {
+        taker_polygon: String,
+        lock_point: LockPoint,
+        new_time: u64,
+        new_block: u64,
+    },
+    Release {
+        taker_polygon: String,
+        lock_point: LockPoint,
+    },
     /// Trades: our spreads and limits, for the daemon's offer. Nothing is signed.
     TradeTerms,
     /// Trades: hold our coins for a firm offer of a minute, and give them with their secrets. Nothing is signed.
-    TradeCoins { side: TradeSide, give: u64 },
+    TradeCoins {
+        side: TradeSide,
+        give: u64,
+    },
     /// A firm offer its taker replaced with a new one: its coins freed at once. Not a signed one.
-    ReleaseTrade { id: String },
+    ReleaseTrade {
+        id: String,
+    },
     /// A signed trade the daemon couldn't broadcast: freed only if the chain shows it can never confirm, one of its coins spent in a
     /// confirmed transaction of another. The daemon's word isn't enough: a trade it held back could still go out later.
-    AbortTrade { id: String },
+    AbortTrade {
+        id: String,
+    },
     /// Trades: check the taker-signed trade against the offer and against our own book at its moment, then sign our inputs.
-    SignTrade { id: String, tx: String, get: u64, price: u64, at: u64 },
+    SignTrade {
+        id: String,
+        tx: String,
+        get: u64,
+        price: u64,
+        at: u64,
+    },
     /// Trades for the operator's report: by day and side, what is held or not yet confirmed, and the limits. Nothing is signed.
     TradeReport,
     /// Every Polygon transaction signed and not yet mined, lowest nonce first, re-signed at a higher fee where the network's has
@@ -359,11 +450,21 @@ pub enum Reply {
     TradeReport(TradeReport),
     /// `polygon` holds USDT0 in swaps: the vault's address when there is one. `polygon_key` is our key's, which pays gas, so POL
     /// goes there; the same address without a vault.
-    Identity { liquid_address: String, polygon: String, polygon_key: String, fee_coin_sats: u64 },
-    SwapKey { key: CompressedKey },
+    Identity {
+        liquid_address: String,
+        polygon: String,
+        polygon_key: String,
+        fee_coin_sats: u64,
+    },
+    SwapKey {
+        key: CompressedKey,
+    },
     Held(bool),
     /// In base units of each chain's token.
-    Capacity { polygon_units: u64, liquid_units: u64 },
+    Capacity {
+        polygon_units: u64,
+        liquid_units: u64,
+    },
     /// Our wallets, for the report. Liquid in its base units, fee coins counted apart from the rest of the L-BTC.
     Balances {
         liquid_usdt: u64,
@@ -394,14 +495,27 @@ pub enum Reply {
         lbtc_total: u64,
     },
     /// A firm offer: its id, our coins with their secrets, our address, the fee we pay, and until when (seconds).
-    TradeReady { id: String, coins: Vec<TradeCoin>, pay_to: String, change_to: String, fee: u64, valid_until: u64 },
+    TradeReady {
+        id: String,
+        coins: Vec<TradeCoin>,
+        pay_to: String,
+        change_to: String,
+        fee: u64,
+        valid_until: u64,
+    },
     /// The trade, signed by both, as hex: for the daemon to broadcast.
     SignedTrade(String),
     /// L→P: our unsigned claim and nonce, for the taker to sign.
-    ClaimTemplate { tx: String, nonce: String },
+    ClaimTemplate {
+        tx: String,
+        nonce: String,
+    },
     /// P→L: our nonce, for the taker's claim.
     Nonce(String),
-    EarlyRefundShare { nonce: String, share: String },
+    EarlyRefundShare {
+        nonce: String,
+        share: String,
+    },
     /// P→L: our share. The same bytes on every repeat.
     Share(String),
     Secret([u8; 32]),
@@ -410,7 +524,11 @@ pub enum Reply {
     /// An earlier Liquid withdrawal, signed and not yet seen confirmed: the same bytes, to send again. Nothing new was signed.
     EarlierWithdrawal(String),
     /// A signed Polygon transaction, in hex, with its nonce and hash. The caller broadcasts it.
-    Polygon { raw: String, nonce: u64, hash: String },
+    Polygon {
+        raw: String,
+        nonce: u64,
+        hash: String,
+    },
     /// Signed Polygon transactions not yet mined, lowest nonce first.
     PolygonPending(Vec<String>),
     Refused(Refusal),
@@ -445,7 +563,9 @@ pub fn unhex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err("odd hex".into());
     }
-    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())).collect()
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string()))
+        .collect()
 }
 
 /// Our wallet at an index. 0 is the key files themselves. Each other index has its own spend and blinding keys, derived
@@ -455,11 +575,22 @@ fn wallet_at(secrets: &([u8; 32], [u8; 32]), idx: u32) -> Result<Wallet, String>
         (secrets.0, secrets.1)
     } else {
         let derive = |tag: &[u8], secret: &[u8; 32]| -> [u8; 32] {
-            Sha256::new().chain_update(tag).chain_update(secret).chain_update(idx.to_le_bytes()).finalize().into()
+            Sha256::new()
+                .chain_update(tag)
+                .chain_update(secret)
+                .chain_update(idx.to_le_bytes())
+                .finalize()
+                .into()
         };
-        (derive(b"liq2any-wallet-spend-v1", &secrets.0), derive(b"liq2any-wallet-blinding-v1", &secrets.1))
+        (
+            derive(b"liq2any-wallet-spend-v1", &secrets.0),
+            derive(b"liq2any-wallet-blinding-v1", &secrets.1),
+        )
     };
-    Ok(Wallet { key: keypair_from(&spend)?, blinding: SecretKey::from_slice(&blinding).map_err(|e| e.to_string())? })
+    Ok(Wallet {
+        key: keypair_from(&spend)?,
+        blinding: SecretKey::from_slice(&blinding).map_err(|e| e.to_string())?,
+    })
 }
 
 fn load_or_create_secret(path: &Path) -> Result<[u8; 32], String> {
@@ -467,9 +598,13 @@ fn load_or_create_secret(path: &Path) -> Result<[u8; 32], String> {
         let mut secret = [0u8; 32];
         getrandom::getrandom(&mut secret).map_err(|e| e.to_string())?;
         std::fs::write(path, secret).map_err(|e| e.to_string())?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
     }
-    std::fs::read(path).map_err(|e| e.to_string())?.try_into().map_err(|_| "bad key file".to_string())
+    std::fs::read(path)
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "bad key file".to_string())
 }
 
 fn outpoint_text(c: &SecretCoin) -> String {
@@ -477,7 +612,10 @@ fn outpoint_text(c: &SecretCoin) -> String {
 }
 
 fn spends_of(tx: &LiquidTx) -> Vec<String> {
-    tx.input.iter().map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout)).collect()
+    tx.input
+        .iter()
+        .map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout))
+        .collect()
 }
 
 /// What identifies a Polygon call for the nonce rule: its destination, value and data.
@@ -558,17 +696,33 @@ impl Signer {
         }
         let chain = match &cfg.liquid {
             LiquidSource::Esplora(urls) => Esplora::http(urls.list()),
-            LiquidSource::Node { cli, args } => Esplora::Node(Rpc { cli: cli.clone(), args: args.clone() }),
+            LiquidSource::Node { cli, args } => Esplora::Node(Rpc {
+                cli: cli.clone(),
+                args: args.clone(),
+            }),
         };
         let polygon = PolygonRpc::new(&cfg.polygon.rpc);
         let genesis = chain.genesis()?;
         let parse = |what: &str, s: &Option<String>| -> Result<Option<EvmAddress>, String> {
-            s.as_deref().map(|a| EvmAddress::parse(a).map_err(|e| format!("refusing to start: polygon.{what}: {e}"))).transpose()
+            s.as_deref()
+                .map(|a| {
+                    EvmAddress::parse(a)
+                        .map_err(|e| format!("refusing to start: polygon.{what}: {e}"))
+                })
+                .transpose()
         };
-        let test_ids = match (parse("escrow", &cfg.polygon.escrow)?, parse("token", &cfg.polygon.token)?) {
+        let test_ids = match (
+            parse("escrow", &cfg.polygon.escrow)?,
+            parse("token", &cfg.polygon.token)?,
+        ) {
             (Some(escrow), Some(token)) => Some((escrow, token)),
             (None, None) => None,
-            _ => return Err("refusing to start: set both polygon.escrow and polygon.token, or neither".into()),
+            _ => {
+                return Err(
+                    "refusing to start: set both polygon.escrow and polygon.token, or neither"
+                        .into(),
+                )
+            }
         };
         // Before any key is loaded.
         polygon::enter(
@@ -581,7 +735,9 @@ impl Signer {
         )?;
         let ids = polygon::ids();
         if polygon.code(&ids.escrow)?.is_empty() {
-            return Err("refusing to start: there is no escrow contract at the configured address".into());
+            return Err(
+                "refusing to start: there is no escrow contract at the configured address".into(),
+            );
         }
         if let Some((usdt_id, lbtc_id)) = &cfg.regtest_assets {
             use_network(NetworkConfig {
@@ -591,28 +747,41 @@ impl Signer {
             });
         }
         // A bad address is a mistake in the config, not an outage, so it refuses: anything else is retried for ever.
-        let withdraw_liquid = cfg.withdraw_to.liquid.as_deref().map(withdrawal_address).transpose()?;
+        let withdraw_liquid = cfg
+            .withdraw_to
+            .liquid
+            .as_deref()
+            .map(withdrawal_address)
+            .transpose()?;
         let withdraw_polygon = cfg
             .withdraw_to
             .polygon
             .as_deref()
-            .map(|s| EvmAddress::parse(s).map_err(|e| format!("refusing to start: withdraw_to.polygon: {e}")))
+            .map(|s| {
+                EvmAddress::parse(s)
+                    .map_err(|e| format!("refusing to start: withdraw_to.polygon: {e}"))
+            })
             .transpose()?;
         std::fs::create_dir_all(&cfg.keys_dir).map_err(|e| e.to_string())?;
-        std::fs::set_permissions(&cfg.keys_dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&cfg.keys_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
         let wallet_secrets = (
             load_or_create_secret(&cfg.keys_dir.join("liquid-wallet.key"))?,
             load_or_create_secret(&cfg.keys_dir.join("liquid-blinding.key"))?,
         );
         let wallet = wallet_at(&wallet_secrets, 0)?;
         let swap_seed = load_or_create_secret(&cfg.keys_dir.join("swap-seed.key"))?;
-        let polygon_key = evm::SecretKeyEvm::from_slice(&load_or_create_secret(&cfg.keys_dir.join("polygon.key"))?)
-            .map_err(|e| format!("bad Polygon key: {e}"))?;
+        let polygon_key = evm::SecretKeyEvm::from_slice(&load_or_create_secret(
+            &cfg.keys_dir.join("polygon.key"),
+        )?)
+        .map_err(|e| format!("bad Polygon key: {e}"))?;
         let me = address_of(&polygon_key);
         let vault = parse("maker_vault", &cfg.polygon.maker_vault)?;
         if let Some(vault) = &vault {
             check_vault(
-                &polygon.vault_state(vault).map_err(|e| format!("refusing to start: polygon.maker_vault: {e}"))?,
+                &polygon
+                    .vault_state(vault)
+                    .map_err(|e| format!("refusing to start: polygon.maker_vault: {e}"))?,
                 &ids,
                 &me,
             )?;
@@ -637,7 +806,12 @@ impl Signer {
             orphaned: HashMap::new(),
             withdraw_liquid,
             withdraw_polygon,
-            trade: cfg.trade.clone().map(|t| (t, Live::start(liq2any_rfq::bitfinex::URL, FeedConfig::default()))),
+            trade: cfg.trade.clone().map(|t| {
+                (
+                    t,
+                    Live::start(liq2any_rfq::bitfinex::URL, FeedConfig::default()),
+                )
+            }),
         })
     }
 
@@ -660,14 +834,27 @@ impl Signer {
     fn swap_coin(&self, t: &SwapTerms) -> Result<Option<SecretCoin>, String> {
         let address = t.address(&self.maker_key(&t.swap_id())?)?;
         let coins = self.chain.secret_coins(&address, &t.blinding()?)?;
-        Ok(liquid::exact_secret_coin(&coins, usdt(), t.liquid_amount, self.chain.tip()?, 0))
+        Ok(liquid::exact_secret_coin(
+            &coins,
+            usdt(),
+            t.liquid_amount,
+            self.chain.tip()?,
+            0,
+        ))
     }
 
     /// Our own blinded coins. An explicit coin is ignored, whoever sent it: spending one would bound our blinded outputs.
     fn wallet_coins(&self) -> Result<Vec<SecretCoin>, String> {
-        let at: Vec<_> = self.wallets()?.iter().map(|w| (w.address(), w.blinding)).collect();
+        let at: Vec<_> = self
+            .wallets()?
+            .iter()
+            .map(|w| (w.address(), w.blinding))
+            .collect();
         let coins = self.chain.secret_coins_at(&at)?;
-        Ok(coins.into_iter().filter(|c| !c.coin.out.asset.is_explicit() && !c.coin.out.value.is_explicit()).collect())
+        Ok(coins
+            .into_iter()
+            .filter(|c| !c.coin.out.asset.is_explicit() && !c.coin.out.value.is_explicit())
+            .collect())
     }
 
     /// Every address we hold coins at: just the first, unless fresh addresses are on.
@@ -686,7 +873,10 @@ impl Signer {
         wallets: &[Wallet],
         script: &simplicityhl::elements::Script,
     ) -> Option<simplicityhl::elements::schnorr::Keypair> {
-        wallets.iter().find(|w| w.address().script_pubkey() == *script).map(|w| w.key)
+        wallets
+            .iter()
+            .find(|w| w.address().script_pubkey() == *script)
+            .map(|w| w.key)
     }
 
     /// Where to pay ourselves. A swap keeps one address, so a retry pays the same one. Recorded before it is used.
@@ -701,13 +891,24 @@ impl Signer {
     /// Pay from our own coins, with change to `change`.
     fn pay(&self, payments: Vec<Payment>, change: &Address) -> Result<LiquidTx, String> {
         let wallets = self.wallets()?;
-        liquid::pay_from_coins_with(&self.payable_coins()?, change, |s| Self::key_for(&wallets, s), payments, self.genesis)
+        liquid::pay_from_coins_with(
+            &self.payable_coins()?,
+            change,
+            |s| Self::key_for(&wallets, s),
+            payments,
+            self.genesis,
+        )
     }
 
     /// Sign the fee coin, input 1 of a swap spend, with the key of the address it is at.
-    fn sign_fee_coin(&self, tx: &mut LiquidTx, utxos: &[simplicityhl::elements::TxOut]) -> Result<(), String> {
+    fn sign_fee_coin(
+        &self,
+        tx: &mut LiquidTx,
+        utxos: &[simplicityhl::elements::TxOut],
+    ) -> Result<(), String> {
         let script = &utxos.get(1).ok_or("no fee coin input")?.script_pubkey;
-        let key = Self::key_for(&self.wallets()?, script).ok_or("the fee coin isn't at one of our addresses")?;
+        let key = Self::key_for(&self.wallets()?, script)
+            .ok_or("the fee coin isn't at one of our addresses")?;
         sign_keypath(tx, utxos, 1, &key, self.genesis)
     }
 
@@ -718,7 +919,12 @@ impl Signer {
     fn free_fee_coins(&self, coins: Vec<SecretCoin>) -> Result<Vec<SecretCoin>, String> {
         let mut free = vec![];
         for c in coins {
-            if self.is_fee_coin(&c) && !self.ledger.is_reserved(&outpoint_text(&c)).map_err(|e| e.to_string())? {
+            if self.is_fee_coin(&c)
+                && !self
+                    .ledger
+                    .is_reserved(&outpoint_text(&c))
+                    .map_err(|e| e.to_string())?
+            {
                 free.push(c);
             }
         }
@@ -729,7 +935,12 @@ impl Signer {
     fn payable_coins(&self) -> Result<Vec<SecretCoin>, String> {
         let mut coins = vec![];
         for c in self.wallet_coins()? {
-            if !self.is_fee_coin(&c) && !self.ledger.is_used(&outpoint_text(&c)).map_err(|e| e.to_string())? {
+            if !self.is_fee_coin(&c)
+                && !self
+                    .ledger
+                    .is_used(&outpoint_text(&c))
+                    .map_err(|e| e.to_string())?
+            {
                 coins.push(c);
             }
         }
@@ -741,11 +952,21 @@ impl Signer {
     fn fee_coin_for(&self, swap_id: &[u8; 32]) -> Result<SecretCoin, String> {
         let coins = self.wallet_coins()?;
         if let Some(text) = self.ledger.fee_coin(swap_id).map_err(|e| e.to_string())? {
-            return coins.into_iter().find(|c| outpoint_text(c) == text).ok_or_else(|| "this swap's fee coin is gone".to_string());
+            return coins
+                .into_iter()
+                .find(|c| outpoint_text(c) == text)
+                .ok_or_else(|| "this swap's fee coin is gone".to_string());
         }
         let free = self.free_fee_coins(coins)?;
-        let coin = free.into_iter().find(|c| c.coin.height.is_some()).ok_or("no confirmed fee coin is ready")?;
-        if !self.ledger.reserve_fee_coin(swap_id, &outpoint_text(&coin)).map_err(|e| e.to_string())? {
+        let coin = free
+            .into_iter()
+            .find(|c| c.coin.height.is_some())
+            .ok_or("no confirmed fee coin is ready")?;
+        if !self
+            .ledger
+            .reserve_fee_coin(swap_id, &outpoint_text(&coin))
+            .map_err(|e| e.to_string())?
+        {
             return Err("the fee coin was taken".into());
         }
         Ok(coin)
@@ -759,17 +980,26 @@ impl Signer {
             if !self.chain.is_confirmed(&tx.txid()).unwrap_or(false) {
                 return Ok(Reply::Liquid(hex(&raw)));
             }
-            self.ledger.clear_pending_top_up().map_err(|e| e.to_string())?;
+            self.ledger
+                .clear_pending_top_up()
+                .map_err(|e| e.to_string())?;
         }
         if self.free_fee_coins(self.wallet_coins()?)?.len() >= FEE_COINS_LOW {
             return Ok(Reply::Nothing);
         }
         let to = self.receive_address(None)?;
-        let payments =
-            (0..FEE_COINS_TOP_UP).map(|_| Payment { asset: liquid::lbtc(), amount: self.fee_coin_sats, address: to.clone() }).collect();
+        let payments = (0..FEE_COINS_TOP_UP)
+            .map(|_| Payment {
+                asset: liquid::lbtc(),
+                amount: self.fee_coin_sats,
+                address: to.clone(),
+            })
+            .collect();
         let tx = self.pay(payments, &to)?;
         let raw = serialize(&tx);
-        self.ledger.set_pending_top_up(&raw, &spends_of(&tx)).map_err(|e| e.to_string())?;
+        self.ledger
+            .set_pending_top_up(&raw, &spends_of(&tx))
+            .map_err(|e| e.to_string())?;
         self.chain.remember(&tx);
         Ok(Reply::Liquid(hex(&raw)))
     }
@@ -780,14 +1010,18 @@ impl Signer {
     }
 
     fn polygon_usdt(&self) -> Result<u64, String> {
-        let balance = self.polygon.token_balance(&self.ids.token, &self.holder(), "latest")?;
+        let balance = self
+            .polygon
+            .token_balance(&self.ids.token, &self.holder(), "latest")?;
         u64::try_from(balance).map_err(|_| "a USDT0 balance over 64 bits".to_string())
     }
 
     // ---- Trades on Liquid (docs/lbtc.md) ----
 
     fn trading(&self) -> Result<&(TradeConfig, Live), Stop> {
-        self.trade.as_ref().ok_or(Stop::Refused(Refusal::TradeUnknown))
+        self.trade
+            .as_ref()
+            .ok_or(Stop::Refused(Refusal::TradeUnknown))
     }
 
     /// Coins a firm offer may use: confirmed, or the change of a trade we signed ourselves, which counts at once (the user's
@@ -821,12 +1055,22 @@ impl Signer {
                 lbtc_total = lbtc_total.saturating_add(c.secrets.value);
             }
             // As payable_coins picks them: not a fee coin, not spent by something we signed.
-            if !self.is_fee_coin(&c) && !self.ledger.is_used(&outpoint_text(&c)).map_err(|e| e.to_string())? {
+            if !self.is_fee_coin(&c)
+                && !self
+                    .ledger
+                    .is_used(&outpoint_text(&c))
+                    .map_err(|e| e.to_string())?
+            {
                 payable.push(c);
             }
         }
         for c in payable {
-            if usable(&c) && !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
+            if usable(&c)
+                && !self
+                    .ledger
+                    .is_trade_held(&outpoint_text(&c), now)
+                    .map_err(|e| e.to_string())?
+            {
                 if c.secrets.asset == usdt() {
                     usdt_free = usdt_free.saturating_add(c.secrets.value);
                 } else if c.secrets.asset == liquid::lbtc() {
@@ -837,18 +1081,45 @@ impl Signer {
         let fee = trade::trade_fee(8, 6);
         let (buy_max, sell_max) = match top.as_ref() {
             Some(top) => (
-                top.asks.first().map_or(0, |a| liq2any_rfq::rules::trade_capacity(TradeSide::Buy, usdt_free, lbtc_free, a.0, t.buy_spread_bps, fee)),
-                top.bids.first().map_or(0, |b| liq2any_rfq::rules::trade_capacity(TradeSide::Sell, usdt_free, lbtc_free, b.0, t.sell_spread_bps, fee)),
+                top.asks.first().map_or(0, |a| {
+                    liq2any_rfq::rules::trade_capacity(
+                        TradeSide::Buy,
+                        usdt_free,
+                        lbtc_free,
+                        a.0,
+                        t.buy_spread_bps,
+                        fee,
+                    )
+                }),
+                top.bids.first().map_or(0, |b| {
+                    liq2any_rfq::rules::trade_capacity(
+                        TradeSide::Sell,
+                        usdt_free,
+                        lbtc_free,
+                        b.0,
+                        t.sell_spread_bps,
+                        fee,
+                    )
+                }),
             ),
             None => (0, 0),
         };
         // No more than a firm offer would allow: the limit per trade and what is left of the hour's, both in L-USDt. A sale's
         // size moves with the price while the taker deposits, so its cap in sats keeps 2% in hand.
-        let hour = self.ledger.traded_since(now.saturating_sub(3_600)).map_err(|e| e.to_string())?;
-        let limit = t.max_per_trade.min(self.limits.max_per_swap.saturating_mul(100)).min(t.max_per_hour.saturating_sub(hour));
+        let hour = self
+            .ledger
+            .traded_since(now.saturating_sub(3_600))
+            .map_err(|e| e.to_string())?;
+        let limit = t
+            .max_per_trade
+            .min(self.limits.max_per_swap.saturating_mul(100))
+            .min(t.max_per_hour.saturating_sub(hour));
         let buy_max = buy_max.min(limit);
         let sell_max = match top.as_ref().and_then(|top| top.mid()) {
-            Some(mid) if mid > 0 => sell_max.min(u64::try_from(u128::from(limit) * 100_000_000 * 98 / 100 / u128::from(mid)).unwrap_or(u64::MAX)),
+            Some(mid) if mid > 0 => sell_max.min(
+                u64::try_from(u128::from(limit) * 100_000_000 * 98 / 100 / u128::from(mid))
+                    .unwrap_or(u64::MAX),
+            ),
             _ => 0,
         };
         Ok(Reply::TradeTerms {
@@ -887,10 +1158,16 @@ impl Signer {
         let get = trade_get(side, give, mid, spread).ok_or(Stop::Refused(Refusal::BadPrice))?;
         let size = Self::trade_size(side, give, get);
         let now = now_secs();
-        if size > t.max_per_trade.min(self.limits.max_per_swap.saturating_mul(100)) {
+        if size
+            > t.max_per_trade
+                .min(self.limits.max_per_swap.saturating_mul(100))
+        {
             return Err(Stop::Refused(Refusal::OverSwapLimit));
         }
-        let hour = self.ledger.traded_since(now.saturating_sub(3_600)).map_err(|e| e.to_string())?;
+        let hour = self
+            .ledger
+            .traded_since(now.saturating_sub(3_600))
+            .map_err(|e| e.to_string())?;
         if hour.saturating_add(size) > t.max_per_hour {
             return Err(Stop::Refused(Refusal::OverWindowLimit));
         }
@@ -905,7 +1182,11 @@ impl Signer {
             if !usable(&c) {
                 continue;
             }
-            if !self.ledger.is_trade_held(&outpoint_text(&c), now).map_err(|e| e.to_string())? {
+            if !self
+                .ledger
+                .is_trade_held(&outpoint_text(&c), now)
+                .map_err(|e| e.to_string())?
+            {
                 free.push(c);
             } else if c.secrets.asset == asset {
                 held = held.saturating_add(c.secrets.value);
@@ -914,10 +1195,14 @@ impl Signer {
         // The smallest coins first, combined until they cover it with the margin (the user's decision, 2026-12-02): each trade
         // spends small coins into one change output, so the wallet's coins don't multiply. Should that take more coins than an
         // offer may bring, the largest first instead.
-        let pick_from = |free: &[SecretCoin], largest: bool, wants: &[(simplicityhl::elements::AssetId, u64)]| -> Option<Vec<SecretCoin>> {
+        let pick_from = |free: &[SecretCoin],
+                         largest: bool,
+                         wants: &[(simplicityhl::elements::AssetId, u64)]|
+         -> Option<Vec<SecretCoin>> {
             let mut chosen: Vec<SecretCoin> = vec![];
             for (asset, need) in wants {
-                let mut these: Vec<&SecretCoin> = free.iter().filter(|c| c.secrets.asset == *asset).collect();
+                let mut these: Vec<&SecretCoin> =
+                    free.iter().filter(|c| c.secrets.asset == *asset).collect();
                 these.sort_by_key(|c| c.secrets.value);
                 if largest {
                     these.reverse();
@@ -936,7 +1221,11 @@ impl Signer {
             }
             Some(chosen)
         };
-        let wants = if asset == liquid::lbtc() { vec![(asset, need + fee)] } else { vec![(asset, need), (liquid::lbtc(), fee)] };
+        let wants = if asset == liquid::lbtc() {
+            vec![(asset, need + fee)]
+        } else {
+            vec![(asset, need), (liquid::lbtc(), fee)]
+        };
         let chosen = match pick_from(&free, false, &wants) {
             Some(c) if c.len() <= liq2any_rfq::rules::MAX_TRADE_COINS => c,
             _ => pick_from(&free, true, &wants).ok_or(Stop::Refused(Refusal::TradeNoFreeCoins))?,
@@ -946,8 +1235,16 @@ impl Signer {
         }
         // Firm offers cost a taker nothing, so with others already out, no more than half our coins of this asset are held at
         // once: many keys asking together can't hold them all and take our offer down (audit H-1, 2026-12-03).
-        let total = free.iter().filter(|c| c.secrets.asset == asset).map(|c| c.secrets.value).fold(held, u64::saturating_add);
-        let taking: u64 = chosen.iter().filter(|c| c.secrets.asset == asset).map(|c| c.secrets.value).sum();
+        let total = free
+            .iter()
+            .filter(|c| c.secrets.asset == asset)
+            .map(|c| c.secrets.value)
+            .fold(held, u64::saturating_add);
+        let taking: u64 = chosen
+            .iter()
+            .filter(|c| c.secrets.asset == asset)
+            .map(|c| c.secrets.value)
+            .sum();
         if held > 0 && held.saturating_add(taking) > total / 2 {
             return Err(Stop::Refused(Refusal::TradeNoFreeCoins));
         }
@@ -956,9 +1253,23 @@ impl Signer {
         // With fresh addresses, a new one for our payment and another for our change, each trade: no address is used twice.
         let (pay_to, change_to) = (self.receive_address(None)?, self.receive_address(None)?);
         let outpoints: Vec<String> = chosen.iter().map(outpoint_text).collect();
-        let body = serde_json::to_string(&(side, give, fee, &outpoints, pay_to.to_string(), change_to.to_string())).map_err(|e| e.to_string())?;
-        if !self.ledger.hold_trade_coins(&id, &body, &outpoints, now, valid_until).map_err(|e| e.to_string())? {
-            return Err("another offer took a coin meanwhile; ask again".to_string().into());
+        let body = serde_json::to_string(&(
+            side,
+            give,
+            fee,
+            &outpoints,
+            pay_to.to_string(),
+            change_to.to_string(),
+        ))
+        .map_err(|e| e.to_string())?;
+        if !self
+            .ledger
+            .hold_trade_coins(&id, &body, &outpoints, now, valid_until)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("another offer took a coin meanwhile; ask again"
+                .to_string()
+                .into());
         }
         let coins = chosen
             .iter()
@@ -971,7 +1282,14 @@ impl Signer {
                 value_bf: c.secrets.value_bf.to_string(),
             })
             .collect();
-        Ok(Reply::TradeReady { id, coins, pay_to: pay_to.to_string(), change_to: change_to.to_string(), fee, valid_until })
+        Ok(Reply::TradeReady {
+            id,
+            coins,
+            pay_to: pay_to.to_string(),
+            change_to: change_to.to_string(),
+            fee,
+            valid_until,
+        })
     }
 
     /// The taker-signed trade: the offer it fills must be ours and unexpired at its acceptance; the transaction must pay us exactly
@@ -982,9 +1300,21 @@ impl Signer {
         if let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? {
             return Ok(Reply::SignedTrade(hex(&raw)));
         }
-        let (body, until) = self.ledger.trade_offer(id).map_err(|e| e.to_string())?.ok_or(Stop::Refused(Refusal::TradeUnknown))?;
-        let (side, give, fee, outpoints, pay_to, change_to): (TradeSide, u64, u64, Vec<String>, String, String) = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        let ours = |a: &str| simplicityhl::elements::Address::from_str(a).map_err(|e| e.to_string());
+        let (body, until) = self
+            .ledger
+            .trade_offer(id)
+            .map_err(|e| e.to_string())?
+            .ok_or(Stop::Refused(Refusal::TradeUnknown))?;
+        let (side, give, fee, outpoints, pay_to, change_to): (
+            TradeSide,
+            u64,
+            u64,
+            Vec<String>,
+            String,
+            String,
+        ) = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let ours =
+            |a: &str| simplicityhl::elements::Address::from_str(a).map_err(|e| e.to_string());
         let (pay_to, change_to) = (ours(&pay_to)?, ours(&change_to)?);
         if at > until.saturating_mul(1_000) {
             return Err(Stop::Refused(Refusal::TradeUnknown));
@@ -1000,25 +1330,59 @@ impl Signer {
             TradeSide::Sell => top.walk(false, give),
         }
         .ok_or(Stop::Refused(Refusal::TradeNoBook))?;
-        let now_ms = live.bitfinex_now().ok_or(Stop::Refused(Refusal::TradeNoBook))?;
-        let signed = TradeSigned { get: Units(get), price: Units(price), at, ..Default::default() };
-        check_trade_price(side, give, &signed, spread, hedge, t.tolerance_bps, now_ms).map_err(|e| Stop::Refused(Refusal::TradeMismatch(format!("price: {e:?}"))))?;
+        let now_ms = live
+            .bitfinex_now()
+            .ok_or(Stop::Refused(Refusal::TradeNoBook))?;
+        let signed = TradeSigned {
+            get: Units(get),
+            price: Units(price),
+            at,
+            ..Default::default()
+        };
+        check_trade_price(side, give, &signed, spread, hedge, t.tolerance_bps, now_ms)
+            .map_err(|e| Stop::Refused(Refusal::TradeMismatch(format!("price: {e:?}"))))?;
 
         let mut tx: LiquidTx = deserialize(&unhex(tx_hex)?).map_err(|e| e.to_string())?;
         let wallet_coins = self.wallet_coins()?;
         let mine: Vec<SecretCoin> = outpoints
             .iter()
-            .map(|o| wallet_coins.iter().find(|c| outpoint_text(c) == *o).cloned().ok_or_else(|| format!("our coin {o} is gone")))
+            .map(|o| {
+                wallet_coins
+                    .iter()
+                    .find(|c| outpoint_text(c) == *o)
+                    .cloned()
+                    .ok_or_else(|| format!("our coin {o} is gone"))
+            })
             .collect::<Result<_, String>>()?;
         let (give_asset, get_asset) = match side {
             TradeSide::Buy => (usdt(), liquid::lbtc()),
             TradeSide::Sell => (liquid::lbtc(), usdt()),
         };
-        let terms = TradeTermsTx { give_asset, give, get_asset, get, fee };
+        let terms = TradeTermsTx {
+            give_asset,
+            give,
+            get_asset,
+            get,
+            fee,
+        };
         // Paid at the addresses this offer named, which our check reads with our blinding key.
-        let me = TradeSideCoins { coins: mine.clone(), pay_to, change_to };
-        let keys: Vec<SecretKey> = self.wallets()?.iter().filter(|w| [&me.pay_to, &me.change_to].iter().any(|a| a.script_pubkey() == w.address().script_pubkey())).map(|w| w.blinding).collect();
-        trade::maker_check(&tx, &terms, &me, &keys).map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
+        let me = TradeSideCoins {
+            coins: mine.clone(),
+            pay_to,
+            change_to,
+        };
+        let keys: Vec<SecretKey> = self
+            .wallets()?
+            .iter()
+            .filter(|w| {
+                [&me.pay_to, &me.change_to]
+                    .iter()
+                    .any(|a| a.script_pubkey() == w.address().script_pubkey())
+            })
+            .map(|w| w.blinding)
+            .collect();
+        trade::maker_check(&tx, &terms, &me, &keys)
+            .map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
 
         // The outputs every input spends: ours from our wallet, the taker's from the chain.
         let mut utxos = vec![];
@@ -1029,19 +1393,35 @@ impl Signer {
                 None => {
                     // Confirmed only: a payment still in the mempool could be replaced once we had hedged, undoing the trade.
                     if !self.chain.is_confirmed(&prev.txid).unwrap_or(false) {
-                        return Err(Stop::Refused(Refusal::TradeMismatch("a taker's coin isn't confirmed yet".into())));
+                        return Err(Stop::Refused(Refusal::TradeMismatch(
+                            "a taker's coin isn't confirmed yet".into(),
+                        )));
                     }
-                    utxos.push(self.chain.tx(&prev.txid)?.output.get(prev.vout as usize).cloned().ok_or("a taker's coin isn't there")?)
+                    utxos.push(
+                        self.chain
+                            .tx(&prev.txid)?
+                            .output
+                            .get(prev.vout as usize)
+                            .cloned()
+                            .ok_or("a taker's coin isn't there")?,
+                    )
                 }
             }
         }
         let wallets = self.wallets()?;
         let ours: Vec<_> = mine.iter().map(|c| c.coin.outpoint).collect();
         // The taker's signatures, verified: nothing is committed for a trade no node would take.
-        trade::check_signed(&tx, &utxos, &ours, self.genesis).map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
+        trade::check_signed(&tx, &utxos, &ours, self.genesis)
+            .map_err(|e| Stop::Refused(Refusal::TradeMismatch(e)))?;
         // Sign a copy first: the record is committed before any signature can leave.
         let mut signed_tx = tx.clone();
-        trade::sign(&mut signed_tx, &utxos, &ours, |s| Self::key_for(&wallets, s), self.genesis)?;
+        trade::sign(
+            &mut signed_tx,
+            &utxos,
+            &ours,
+            |s| Self::key_for(&wallets, s),
+            self.genesis,
+        )?;
         let raw = serialize(&signed_tx);
         let kept = liq2any_maker_core::store::TradeTerms {
             side: match side {
@@ -1051,10 +1431,23 @@ impl Signer {
             give,
             got: get,
             // What the transaction pays, its last output: the offer's fee is only the most it may.
-            fee: signed_tx.output.last().and_then(|o| o.value.explicit()).unwrap_or(fee),
+            fee: signed_tx
+                .output
+                .last()
+                .and_then(|o| o.value.explicit())
+                .unwrap_or(fee),
             hedge,
         };
-        self.ledger.commit_trade(id, now_secs(), Self::trade_size(side, give, get), &raw, &outpoints, &kept).map_err(|e| e.to_string())?;
+        self.ledger
+            .commit_trade(
+                id,
+                now_secs(),
+                Self::trade_size(side, give, get),
+                &raw,
+                &outpoints,
+                &kept,
+            )
+            .map_err(|e| e.to_string())?;
         // Its change is ours at once (trade_usable): kept, so reading our coins doesn't wait for the APIs to serve it.
         self.chain.remember(&signed_tx);
         tx = signed_tx;
@@ -1066,7 +1459,8 @@ impl Signer {
     /// L-BTC change and the fee. `None` if its offer is gone or a coin can't be read.
     fn trade_from_tx(&self, id: &str, raw: &[u8]) -> Option<(String, u64, u64)> {
         let (body, _) = self.ledger.trade_offer(id).ok()??;
-        let (side, give, _, outpoints, _, _): (TradeSide, u64, u64, Vec<String>, String, String) = serde_json::from_str(&body).ok()?;
+        let (side, give, _, outpoints, _, _): (TradeSide, u64, u64, Vec<String>, String, String) =
+            serde_json::from_str(&body).ok()?;
         let tx: LiquidTx = deserialize(raw).ok()?;
         let fee = tx.output.last()?.value.explicit()?;
         let side_name = match side {
@@ -1077,7 +1471,12 @@ impl Signer {
             return Some((side_name.into(), give, fee));
         }
         let keys: Vec<SecretKey> = self.wallets().ok()?.iter().map(|w| w.blinding).collect();
-        let ours = |out: &simplicityhl::elements::TxOut| keys.iter().find_map(|k| liquid::read_output(out, k)).filter(|s| s.asset == liquid::lbtc()).map(|s| s.value);
+        let ours = |out: &simplicityhl::elements::TxOut| {
+            keys.iter()
+                .find_map(|k| liquid::read_output(out, k))
+                .filter(|s| s.asset == liquid::lbtc())
+                .map(|s| s.value)
+        };
         let mut spent = 0u64;
         for input in &tx.input {
             let prev = input.previous_output;
@@ -1087,8 +1486,17 @@ impl Signer {
             }
         }
         // Our change is blinded: an explicit output, the fee, reads with any key and isn't ours.
-        let change: u64 = tx.output.iter().filter(|o| !o.value.is_explicit()).filter_map(ours).sum();
-        Some((side_name.into(), spent.checked_sub(change)?.checked_sub(fee)?, fee))
+        let change: u64 = tx
+            .output
+            .iter()
+            .filter(|o| !o.value.is_explicit())
+            .filter_map(ours)
+            .sum();
+        Some((
+            side_name.into(),
+            spent.checked_sub(change)?.checked_sub(fee)?,
+            fee,
+        ))
     }
 
     fn trade_report(&self) -> Outcome {
@@ -1103,17 +1511,28 @@ impl Signer {
                 Some(k) if k.side == "buy" => (k.side.clone(), k.got, k.fee),
                 Some(k) => (k.side.clone(), k.give, k.fee),
                 // Signed before their terms were kept (2026-12-03): worked out from the offer and the transaction.
-                None => self.trade_from_tx(&row.id, &row.raw_tx).unwrap_or(("?".into(), 0, 0)),
+                None => self
+                    .trade_from_tx(&row.id, &row.raw_tx)
+                    .unwrap_or(("?".into(), 0, 0)),
             };
             // What we kept over the hedge at the moment of signing, in L-USDt base units.
             let edge = terms.as_ref().map(|k| {
-                let worth = |sats: u64| (u128::from(sats) * u128::from(k.hedge) / 100_000_000) as i64;
-                if k.side == "buy" { k.give as i64 - worth(k.got) } else { worth(k.give) - k.got as i64 }
+                let worth =
+                    |sats: u64| (u128::from(sats) * u128::from(k.hedge) / 100_000_000) as i64;
+                if k.side == "buy" {
+                    k.give as i64 - worth(k.got)
+                } else {
+                    worth(k.give) - k.got as i64
+                }
             });
             let line = match days.iter_mut().find(|d| d.day == day && d.side == side) {
                 Some(d) => d,
                 None => {
-                    days.push(TradeDay { day: day.clone(), side: side.clone(), ..Default::default() });
+                    days.push(TradeDay {
+                        day: day.clone(),
+                        side: side.clone(),
+                        ..Default::default()
+                    });
                     days.last_mut().expect("just pushed")
                 }
             };
@@ -1130,12 +1549,19 @@ impl Signer {
             if row.at_secs + 2 * 86_400 >= now {
                 if let Ok(tx) = deserialize::<LiquidTx>(&row.raw_tx) {
                     if !self.chain.is_confirmed(&tx.txid()).unwrap_or(false) {
-                        unconfirmed.push(format!("{} signed {}", tx.txid(), liq2any_maker_core::store::day_of(row.at_secs)));
+                        unconfirmed.push(format!(
+                            "{} signed {}",
+                            tx.txid(),
+                            liq2any_maker_core::store::day_of(row.at_secs)
+                        ));
                     }
                 }
             }
         }
-        let held = self.ledger.held_trade_coins(now).map_err(|e| e.to_string())?;
+        let held = self
+            .ledger
+            .held_trade_coins(now)
+            .map_err(|e| e.to_string())?;
         let (mut held_usdt, mut held_sats) = (0u64, 0u64);
         for c in self.payable_coins()? {
             if held.contains(&outpoint_text(&c)) {
@@ -1146,16 +1572,29 @@ impl Signer {
                 }
             }
         }
-        let Reply::TradeTerms { buy_max, sell_max, live, .. } = self.trade_terms()? else { return Err("trade terms".to_string().into()) };
+        let Reply::TradeTerms {
+            buy_max,
+            sell_max,
+            live,
+            ..
+        } = self.trade_terms()?
+        else {
+            return Err("trade terms".to_string().into());
+        };
         Ok(Reply::TradeReport(TradeReport {
             days,
             unconfirmed,
             held_coins: held.len() as u64,
             held_usdt,
             held_sats,
-            per_trade: t.max_per_trade.min(self.limits.max_per_swap.saturating_mul(100)),
+            per_trade: t
+                .max_per_trade
+                .min(self.limits.max_per_swap.saturating_mul(100)),
             per_hour: t.max_per_hour,
-            hour_used: self.ledger.traded_since(now.saturating_sub(3_600)).map_err(|e| e.to_string())?,
+            hour_used: self
+                .ledger
+                .traded_since(now.saturating_sub(3_600))
+                .map_err(|e| e.to_string())?,
             live,
             buy_max,
             sell_max,
@@ -1166,7 +1605,9 @@ impl Signer {
 
     /// `Held(false)`: freed, or nothing to free. `Held(true)`: the trade may still confirm, so its coins stay used.
     fn abort_trade(&mut self, id: &str) -> Outcome {
-        let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? else { return Ok(Reply::Held(false)) };
+        let Some(raw) = self.ledger.signed_trade(id).map_err(|e| e.to_string())? else {
+            return Ok(Reply::Held(false));
+        };
         let tx: LiquidTx = deserialize(&raw).map_err(|e| e.to_string())?;
         let txid = tx.txid();
         let mut dead = false;
@@ -1184,7 +1625,12 @@ impl Signer {
         // 2026-12-09).
         if !dead {
             let orphan = !self.chain.exists(&txid)?
-                && tx.input.iter().map(|i| self.chain.exists(&i.previous_output.txid)).collect::<Result<Vec<_>, _>>()?.contains(&false);
+                && tx
+                    .input
+                    .iter()
+                    .map(|i| self.chain.exists(&i.previous_output.txid))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .contains(&false);
             if orphan {
                 let since = *self.orphaned.entry(id.to_string()).or_insert_with(now_secs);
                 dead = now_secs() >= since + 600;
@@ -1196,26 +1642,49 @@ impl Signer {
             return Ok(Reply::Held(true));
         }
         self.orphaned.remove(id);
-        let spends: Vec<String> = tx.input.iter().map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout)).collect();
-        self.ledger.abort_trade(id, &spends).map_err(|e| e.to_string())?;
+        let spends: Vec<String> = tx
+            .input
+            .iter()
+            .map(|i| format!("{}:{}", i.previous_output.txid, i.previous_output.vout))
+            .collect();
+        self.ledger
+            .abort_trade(id, &spends)
+            .map_err(|e| e.to_string())?;
         eprintln!("trade {id} ({txid}) can never confirm: its coins are free again");
         Ok(Reply::Held(false))
     }
 
     /// What we can lock now: the USDT0 held, and with a vault, no more than its window still allows.
     fn capacity(&self) -> Outcome {
-        let liquid_units = self.payable_coins()?.iter().filter(|c| c.secrets.asset == usdt()).map(|c| c.secrets.value).sum();
+        let liquid_units = self
+            .payable_coins()?
+            .iter()
+            .filter(|c| c.secrets.asset == usdt())
+            .map(|c| c.secrets.value)
+            .sum();
         let mut polygon_units = self.polygon_usdt()?;
         if let Some(vault) = &self.vault {
-            let room = self.polygon.vault_state(vault)?.room(self.polygon.block("latest")?.time);
+            let room = self
+                .polygon
+                .vault_state(vault)?
+                .room(self.polygon.block("latest")?.time);
             polygon_units = polygon_units.min(u64::try_from(room).unwrap_or(u64::MAX));
         }
-        Ok(Reply::Capacity { polygon_units, liquid_units })
+        Ok(Reply::Capacity {
+            polygon_units,
+            liquid_units,
+        })
     }
 
     fn balances(&self) -> Outcome {
         let coins = self.wallet_coins()?;
-        let sum = |asset| coins.iter().filter(|c| c.secrets.asset == asset).map(|c| c.secrets.value).sum::<u64>();
+        let sum = |asset| {
+            coins
+                .iter()
+                .filter(|c| c.secrets.asset == asset)
+                .map(|c| c.secrets.value)
+                .sum::<u64>()
+        };
         let (liquid_usdt, liquid_lbtc_sats) = (sum(usdt()), sum(liquid::lbtc()));
         let free_fee_coins = self.free_fee_coins(coins)?.len() as u64;
         Ok(Reply::Balances {
@@ -1227,7 +1696,9 @@ impl Signer {
             // A vault approves each lock itself, so there is nothing for us to approve.
             polygon_allowance: match self.vault {
                 Some(_) => u128::MAX,
-                None => self.polygon.allowance(&self.ids.token, &self.me, &self.ids.escrow)?,
+                None => self
+                    .polygon
+                    .allowance(&self.ids.token, &self.me, &self.ids.escrow)?,
             },
         })
     }
@@ -1235,14 +1706,26 @@ impl Signer {
     /// To the operator's own address, from `withdraw_to`. One at a time, and a retry gets the same bytes, like a top-up. It
     /// spends only coins nothing else has a claim on: fee coins promised to a swap stay, and so do coins a payment has used.
     fn withdraw_liquid(&self, asset: Asset, amount: Option<u128>) -> Outcome {
-        let amount = amount.map(u64::try_from).transpose().map_err(|_| "a Liquid amount is at most 64 bits")?;
-        let to = self.withdraw_liquid.clone().ok_or("no Liquid withdrawal address is set in withdraw_to")?;
-        if let Some(raw) = self.ledger.pending_withdrawal().map_err(|e| e.to_string())? {
+        let amount = amount
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| "a Liquid amount is at most 64 bits")?;
+        let to = self
+            .withdraw_liquid
+            .clone()
+            .ok_or("no Liquid withdrawal address is set in withdraw_to")?;
+        if let Some(raw) = self
+            .ledger
+            .pending_withdrawal()
+            .map_err(|e| e.to_string())?
+        {
             let tx: LiquidTx = deserialize(&raw).map_err(|e| e.to_string())?;
             if !self.chain.is_confirmed(&tx.txid()).unwrap_or(false) {
                 return Ok(Reply::EarlierWithdrawal(hex(&raw)));
             }
-            self.ledger.clear_pending_withdrawal().map_err(|e| e.to_string())?;
+            self.ledger
+                .clear_pending_withdrawal()
+                .map_err(|e| e.to_string())?;
         }
         let wallets = self.wallets()?;
         let key_for = |s: &simplicityhl::elements::Script| Self::key_for(&wallets, s);
@@ -1250,7 +1733,11 @@ impl Signer {
         let tx = match (asset, amount) {
             (_, Some(0)) => return Err("nothing to withdraw".to_string().into()),
             (Asset::Usdt, amount) => {
-                let held: u64 = coins.iter().filter(|c| c.secrets.asset == usdt()).map(|c| c.secrets.value).sum();
+                let held: u64 = coins
+                    .iter()
+                    .filter(|c| c.secrets.asset == usdt())
+                    .map(|c| c.secrets.value)
+                    .sum();
                 let amount = amount.unwrap_or(held);
                 if amount == 0 {
                     return Err("there is no USDt to withdraw".to_string().into());
@@ -1259,7 +1746,11 @@ impl Signer {
                     &coins,
                     &self.receive_address(None)?,
                     key_for,
-                    vec![Payment { asset: usdt(), amount, address: to }],
+                    vec![Payment {
+                        asset: usdt(),
+                        amount,
+                        address: to,
+                    }],
                     self.genesis,
                 )?
             }
@@ -1267,7 +1758,11 @@ impl Signer {
                 &coins,
                 &self.receive_address(None)?,
                 key_for,
-                vec![Payment { asset: liquid::lbtc(), amount, address: to }],
+                vec![Payment {
+                    asset: liquid::lbtc(),
+                    amount,
+                    address: to,
+                }],
                 self.genesis,
             )?,
             // All of it, the fee coins nothing is promised to included.
@@ -1277,7 +1772,9 @@ impl Signer {
             }
         };
         let raw = serialize(&tx);
-        self.ledger.set_pending_withdrawal(&raw, &spends_of(&tx)).map_err(|e| e.to_string())?;
+        self.ledger
+            .set_pending_withdrawal(&raw, &spends_of(&tx))
+            .map_err(|e| e.to_string())?;
         self.chain.remember(&tx);
         Ok(Reply::Liquid(hex(&raw)))
     }
@@ -1286,13 +1783,17 @@ impl Signer {
     /// the taker's lock, which costs POL. Without it the deadline passes, the taker refunds, and keeps our Liquid coin too. So POL
     /// for each stays, whatever is asked.
     fn withdraw_polygon(&self, asset: Asset, amount: Option<u128>) -> Outcome {
-        let to = self.withdraw_polygon.ok_or("no Polygon withdrawal address is set in withdraw_to")?;
+        let to = self
+            .withdraw_polygon
+            .ok_or("no Polygon withdrawal address is set in withdraw_to")?;
         let none = [0u8; 32];
         match (asset, amount) {
             (_, Some(0)) => Err("nothing to withdraw".to_string().into()),
-            (Asset::Usdt, _) if self.vault.is_some() => {
-                Err("the vault's USDT0 is withdrawn by its owner, not by this key".to_string().into())
-            }
+            (Asset::Usdt, _) if self.vault.is_some() => Err(
+                "the vault's USDT0 is withdrawn by its owner, not by this key"
+                    .to_string()
+                    .into(),
+            ),
             (Asset::Usdt, amount) => {
                 let amount = match amount {
                     Some(a) => a,
@@ -1301,22 +1802,34 @@ impl Signer {
                 if amount == 0 {
                     return Err("there is no USDT0 to withdraw".to_string().into());
                 }
-                let data = calldata("transfer(address,uint256)", &[Word::Address(to), Word::Uint(amount)]);
-                let signed = self.sign_polygon(self.ids.token, 0, data, TOKEN_TRANSFER_GAS, true)?;
+                let data = calldata(
+                    "transfer(address,uint256)",
+                    &[Word::Address(to), Word::Uint(amount)],
+                );
+                let signed =
+                    self.sign_polygon(self.ids.token, 0, data, TOKEN_TRANSFER_GAS, true)?;
                 self.commit_polygon(&none, &signed)?;
                 Ok(polygon_reply(&signed))
             }
             (Asset::Gas, amount) => {
-                let unsettled = self.ledger.unsettled_p2l_locks().map_err(|e| e.to_string())?;
+                let unsettled = self
+                    .ledger
+                    .unsettled_p2l_locks()
+                    .map_err(|e| e.to_string())?;
                 let held = self.polygon.balance(&self.me, "latest")?;
                 let (max_fee, _) = self.polygon_fees()?;
                 let gas_cost = u128::from(POL_TRANSFER_GAS).saturating_mul(max_fee);
                 let amount = match amount {
                     Some(a) => a,
                     // All but the gas for this transfer and the claims still to make.
-                    None => held.saturating_sub(gas_cost).saturating_sub(pol_kept(unsettled)),
+                    None => held
+                        .saturating_sub(gas_cost)
+                        .saturating_sub(pol_kept(unsettled)),
                 };
-                pol_left_is_enough(unsettled, held.saturating_sub(amount).saturating_sub(gas_cost))?;
+                pol_left_is_enough(
+                    unsettled,
+                    held.saturating_sub(amount).saturating_sub(gas_cost),
+                )?;
                 if amount == 0 {
                     return Err("there is no POL to withdraw".to_string().into());
                 }
@@ -1329,7 +1842,12 @@ impl Signer {
 
     /// Check policy, persist, and only then hand back the signed bytes. A crash before the commit releases nothing.
     fn check(&self, request: &Request) -> Result<policy::SwapRecord, Stop> {
-        Ok(policy::check(&self.limits, &self.ledger, now_secs(), request)?)
+        Ok(policy::check(
+            &self.limits,
+            &self.ledger,
+            now_secs(),
+            request,
+        )?)
     }
 
     fn commit(
@@ -1343,7 +1861,9 @@ impl Signer {
         let before = self.ledger.record(swap_id);
         let newly = policy::newly_locked(&before, request).map(|amount| (now_secs(), amount));
         let (raw, spends) = lock_tx.map_or((None, &[][..]), |(raw, spends)| (Some(raw), spends));
-        self.ledger.commit(swap_id, record, newly, raw, spends, polygon).map_err(|e| Stop::Failed(e.to_string()))?;
+        self.ledger
+            .commit(swap_id, record, newly, raw, spends, polygon)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
         if let Some(tx) = raw.and_then(|r| deserialize::<LiquidTx>(r).ok()) {
             self.chain.remember(&tx);
         }
@@ -1353,7 +1873,9 @@ impl Signer {
     /// Record a Polygon transaction that touches no swap, such as an approval or a withdrawal.
     fn commit_polygon(&self, swap_id: &[u8; 32], signed: &SignedCall) -> Result<(), Stop> {
         let record = self.ledger.record(swap_id);
-        self.ledger.commit(swap_id, &record, None, None, &[], Some(signed)).map_err(|e| Stop::Failed(e.to_string()))
+        self.ledger
+            .commit(swap_id, &record, None, None, &[], Some(signed))
+            .map_err(|e| Stop::Failed(e.to_string()))
     }
 
     // ---- Polygon ----
@@ -1361,10 +1883,16 @@ impl Signer {
     /// The finalized block, and the block time measured over the blocks before it, all from our own connection.
     fn polygon_clock(&self) -> Result<PolygonClock, String> {
         let f = self.polygon.block("finalized")?;
-        let past = self.polygon.block_number_at(f.number.saturating_sub(BLOCK_TIME_SPAN))?;
+        let past = self
+            .polygon
+            .block_number_at(f.number.saturating_sub(BLOCK_TIME_SPAN))?;
         let blocks = f.number.saturating_sub(past.number).max(1);
         let block_ms = f.time.saturating_sub(past.time).saturating_mul(1_000) / blocks;
-        Ok(PolygonClock { time: f.time, block: f.number, block_ms })
+        Ok(PolygonClock {
+            time: f.time,
+            block: f.number,
+            block_ms,
+        })
     }
 
     /// The fees to sign with now: twice the base fee plus a priority fee, within the configured floor and cap.
@@ -1376,12 +1904,23 @@ impl Signer {
         let priority = suggested.clamp(floor, cap);
         let max_fee = base.saturating_mul(2).saturating_add(priority).min(cap);
         if max_fee < base.saturating_add(priority) {
-            return Err(format!("Polygon's base fee of {} gwei is above the cap", base / gwei));
+            return Err(format!(
+                "Polygon's base fee of {} gwei is above the cap",
+                base / gwei
+            ));
         }
         Ok((max_fee, priority))
     }
 
-    fn sign_at(&self, nonce: u64, to: EvmAddress, value: u128, data: Vec<u8>, gas: u64, fees: (u128, u128)) -> Result<SignedCall, String> {
+    fn sign_at(
+        &self,
+        nonce: u64,
+        to: EvmAddress,
+        value: u128,
+        data: Vec<u8>,
+        gas: u64,
+        fees: (u128, u128),
+    ) -> Result<SignedCall, String> {
         let call = call_hash(&to, value, &data);
         let tx = Tx {
             chain_id: self.ids.chain_id,
@@ -1394,30 +1933,66 @@ impl Signer {
             data,
         };
         let raw = tx.sign(&self.polygon_key)?;
-        Ok(SignedCall { nonce, call, raw, max_fee: fees.0, priority_fee: fees.1 })
+        Ok(SignedCall {
+            nonce,
+            call,
+            raw,
+            max_fee: fees.0,
+            priority_fee: fees.1,
+        })
     }
 
     /// Sign a call, keeping the nonce rule (docs/design.md section 4.2). A call signed before keeps its nonce: the same bytes
     /// come back, unless the network's fees have risen past them, when it is signed again at a fee that outbids the old one.
     /// A new call gets the next nonce, and only if it would succeed now, so a call that can't land never holds a nonce.
     /// The caller commits the result before replying.
-    fn sign_polygon(&self, to: EvmAddress, value: u128, data: Vec<u8>, gas: u64, simulate: bool) -> Result<SignedCall, Stop> {
+    fn sign_polygon(
+        &self,
+        to: EvmAddress,
+        value: u128,
+        data: Vec<u8>,
+        gas: u64,
+        simulate: bool,
+    ) -> Result<SignedCall, Stop> {
         let call = call_hash(&to, value, &data);
         let mined = self.polygon.nonce(&self.me, "latest")?;
-        if let Some(nonce) = self.ledger.nonce_of_call(&call).map_err(|e| e.to_string())? {
-            let previous = self.ledger.nonce_call(nonce).map_err(|e| e.to_string())?.ok_or("a nonce's call is missing")?;
+        if let Some(nonce) = self
+            .ledger
+            .nonce_of_call(&call)
+            .map_err(|e| e.to_string())?
+        {
+            let previous = self
+                .ledger
+                .nonce_call(nonce)
+                .map_err(|e| e.to_string())?
+                .ok_or("a nonce's call is missing")?;
             return Ok(self.resign_if_needed(previous, mined, to, value, data, gas)?);
         }
-        let nonce = self.ledger.next_nonce().map_err(|e| e.to_string())?.max(mined);
-        policy::nonce_rule(self.ledger.nonce_call(nonce).map_err(|e| e.to_string())?.map(|s| s.call).as_ref(), &call)?;
+        let nonce = self
+            .ledger
+            .next_nonce()
+            .map_err(|e| e.to_string())?
+            .max(mined);
+        policy::nonce_rule(
+            self.ledger
+                .nonce_call(nonce)
+                .map_err(|e| e.to_string())?
+                .map(|s| s.call)
+                .as_ref(),
+            &call,
+        )?;
         if simulate {
-            self.polygon.simulate(&self.me, &to, &data, value).map_err(|e| format!("the call would fail now: {e}"))?;
+            self.polygon
+                .simulate(&self.me, &to, &data, value)
+                .map_err(|e| format!("the call would fail now: {e}"))?;
         }
         let fees = self.polygon_fees()?;
         let needed = value.saturating_add(u128::from(gas).saturating_mul(fees.0));
         let held = self.polygon.balance(&self.me, "latest")?;
         if held < needed {
-            return Err(Stop::Failed(format!("not enough POL: {held} wei held, {needed} needed")));
+            return Err(Stop::Failed(format!(
+                "not enough POL: {held} wei held, {needed} needed"
+            )));
         }
         Ok(self.sign_at(nonce, to, value, data, gas, fees)?)
     }
@@ -1439,7 +2014,10 @@ impl Signer {
             return Ok(previous);
         }
         let cap = u128::from(self.fees.max_fee_cap_gwei) * 1_000_000_000;
-        let fees = (max_fee.max(outbid(previous.max_fee)).min(cap), priority.max(outbid(previous.priority_fee)).min(cap));
+        let fees = (
+            max_fee.max(outbid(previous.max_fee)).min(cap),
+            priority.max(outbid(previous.priority_fee)).min(cap),
+        );
         if fees.0 <= previous.max_fee {
             return Ok(previous);
         }
@@ -1464,10 +2042,20 @@ impl Signer {
 
     fn approve_escrow(&self) -> Outcome {
         if self.vault.is_some() {
-            return Err("with a maker vault there is nothing to approve: the vault approves each lock".to_string().into());
+            return Err(
+                "with a maker vault there is nothing to approve: the vault approves each lock"
+                    .to_string()
+                    .into(),
+            );
         }
         let none = [0u8; 32];
-        let signed = self.sign_polygon(self.ids.token, 0, approve_call(&self.ids.escrow, u128::MAX), APPROVE_GAS, true)?;
+        let signed = self.sign_polygon(
+            self.ids.token,
+            0,
+            approve_call(&self.ids.escrow, u128::MAX),
+            APPROVE_GAS,
+            true,
+        )?;
         self.commit_polygon(&none, &signed)?;
         Ok(polygon_reply(&signed))
     }
@@ -1487,13 +2075,19 @@ impl Signer {
         // long as it signs once, and a session can only do that.
         if let Some(open) = self.sessions.get(&id).filter(|o| o.terms == *t) {
             let nonce = hex(&nonce_bytes(&open.session.public));
-            return Ok(Reply::ClaimTemplate { tx: serialize_hex(&open.tx), nonce });
+            return Ok(Reply::ClaimTemplate {
+                tx: serialize_hex(&open.tx),
+                nonce,
+            });
         }
         let tip = self.chain.tip()?;
         let coin = self.swap_coin(t)?.ok_or(Refusal::NoTakerCoin)?;
         let confirmations = coin.coin.height.map_or(0, |h| (tip + 1).saturating_sub(h));
-        let needed =
-            if t.polygon_amount > self.limits.large_above { self.limits.confirmations_large } else { self.limits.confirmations };
+        let needed = if t.polygon_amount > self.limits.large_above {
+            self.limits.confirmations_large
+        } else {
+            self.limits.confirmations
+        };
         if confirmations < needed {
             return Err(Refusal::NoTakerCoin.into());
         }
@@ -1503,17 +2097,33 @@ impl Signer {
         let message = key_spend_sighash(&tx, &utxos, 0, self.genesis).map_err(|e| e.to_string())?;
         let key = self.swap_key(&id)?;
         let output = t.output(&self.maker_key(&id)?)?;
-        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message).map_err(|e| e.to_string())?;
-        let reply = Reply::ClaimTemplate { tx: serialize_hex(&tx), nonce: hex(&nonce_bytes(&session.public)) };
+        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message)
+            .map_err(|e| e.to_string())?;
+        let reply = Reply::ClaimTemplate {
+            tx: serialize_hex(&tx),
+            nonce: hex(&nonce_bytes(&session.public)),
+        };
         // Replaces any earlier session, whose nonce is dropped unused.
-        self.sessions.insert(id, OpenSession { terms: t.clone(), tx, message, session, their_nonce: None });
+        self.sessions.insert(
+            id,
+            OpenSession {
+                terms: t.clone(),
+                tx,
+                message,
+                session,
+                their_nonce: None,
+            },
+        );
         Ok(reply)
     }
 
     /// Take the open session for these terms. It is used once, whatever happens next, so its nonce can't sign twice.
     fn take_session(&mut self, t: &SwapTerms) -> Result<OpenSession, Stop> {
         let id = t.swap_id();
-        let open = self.sessions.remove(&id).ok_or("no signing session is open for this swap")?;
+        let open = self
+            .sessions
+            .remove(&id)
+            .ok_or("no signing session is open for this swap")?;
         if open.terms != *t {
             return Err("these terms differ from the session's".into());
         }
@@ -1531,24 +2141,61 @@ impl Signer {
         let key = self.swap_key(&id)?;
         let output = t.output(&self.maker_key(&id)?)?;
         let ctx = output.key_ctx();
-        let (ours, aggregate) =
-            open.session.sign(&key.secret_bytes(), ctx, &their_nonce, &t.lock_point.0, &open.message).map_err(|e| e.to_string())?;
-        verify_share(ctx, theirs, &aggregate, &t.taker_key.0, &their_nonce, &t.lock_point.0, &open.message)
+        let (ours, aggregate) = open
+            .session
+            .sign(
+                &key.secret_bytes(),
+                ctx,
+                &their_nonce,
+                &t.lock_point.0,
+                &open.message,
+            )
             .map_err(|e| e.to_string())?;
-        let adaptor = combine(ctx, &aggregate, [ours, theirs], &t.lock_point.0, &open.message).map_err(|e| e.to_string())?;
-        let held = HeldAdaptor { adaptor: hex(&adaptor_bytes(&adaptor)), tx: serialize_hex(&open.tx), share: None };
+        verify_share(
+            ctx,
+            theirs,
+            &aggregate,
+            &t.taker_key.0,
+            &their_nonce,
+            &t.lock_point.0,
+            &open.message,
+        )
+        .map_err(|e| e.to_string())?;
+        let adaptor = combine(
+            ctx,
+            &aggregate,
+            [ours, theirs],
+            &t.lock_point.0,
+            &open.message,
+        )
+        .map_err(|e| e.to_string())?;
+        let held = HeldAdaptor {
+            adaptor: hex(&adaptor_bytes(&adaptor)),
+            tx: serialize_hex(&open.tx),
+            share: None,
+        };
         self.keep_adaptor(&id, &record, &held)?;
         Ok(Reply::Held(true))
     }
 
-    fn keep_adaptor(&self, id: &[u8; 32], record: &policy::SwapRecord, held: &HeldAdaptor) -> Result<(), Stop> {
+    fn keep_adaptor(
+        &self,
+        id: &[u8; 32],
+        record: &policy::SwapRecord,
+        held: &HeldAdaptor,
+    ) -> Result<(), Stop> {
         let body = serde_json::to_string(held).map_err(|e| e.to_string())?;
-        self.ledger.commit_adaptor(id, record, &body).map_err(|e| Stop::Failed(e.to_string()))
+        self.ledger
+            .commit_adaptor(id, record, &body)
+            .map_err(|e| Stop::Failed(e.to_string()))
     }
 
     fn held_adaptor(&self, id: &[u8; 32]) -> Result<Option<HeldAdaptor>, Stop> {
         let body = self.ledger.adaptor(id).map_err(|e| e.to_string())?;
-        Ok(body.map(|b| serde_json::from_str(&b)).transpose().map_err(|e| e.to_string())?)
+        Ok(body
+            .map(|b| serde_json::from_str(&b))
+            .transpose()
+            .map_err(|e| e.to_string())?)
     }
 
     /// The same promise an early refund makes, made before the taker has what the refund needs.
@@ -1592,14 +2239,24 @@ impl Signer {
         let their_nonce = nonce_from(&unhex(taker_nonce)?).map_err(|e| e.to_string())?;
         let key = self.swap_key(&id)?;
         let output = t.output(&self.maker_key(&id)?)?;
-        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message).map_err(|e| e.to_string())?;
+        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message)
+            .map_err(|e| e.to_string())?;
         let nonce = hex(&nonce_bytes(&session.public));
-        let (share, _) =
-            session.sign_plain(&key.secret_bytes(), output.key_ctx(), &their_nonce, &message).map_err(|e| e.to_string())?;
+        let (share, _) = session
+            .sign_plain(
+                &key.secret_bytes(),
+                output.key_ctx(),
+                &their_nonce,
+                &message,
+            )
+            .map_err(|e| e.to_string())?;
         self.commit(&id, &request, &record, None, None)?;
         // A claim session still open could only ever be refused now.
         self.sessions.remove(&id);
-        Ok(Reply::EarlyRefundShare { nonce, share: hex(&share_bytes(&share)) })
+        Ok(Reply::EarlyRefundShare {
+            nonce,
+            share: hex(&share_bytes(&share)),
+        })
     }
 
     // ---- Locks ----
@@ -1637,15 +2294,36 @@ impl Signer {
         let amount = u128::from(t.polygon_amount);
         let (to, data, gas) = match self.vault {
             // The vault checks its own cap; the simulation below refuses a lock over it.
-            Some(vault) => {
-                (vault, vault_lock_call(&lock_address, &taker, amount, deadline_time, deadline_block, &gas_to), VAULT_LOCK_GAS)
-            }
+            Some(vault) => (
+                vault,
+                vault_lock_call(
+                    &lock_address,
+                    &taker,
+                    amount,
+                    deadline_time,
+                    deadline_block,
+                    &gas_to,
+                ),
+                VAULT_LOCK_GAS,
+            ),
             None => {
-                let allowance = self.polygon.allowance(&self.ids.token, &self.me, &self.ids.escrow)?;
+                let allowance =
+                    self.polygon
+                        .allowance(&self.ids.token, &self.me, &self.ids.escrow)?;
                 if allowance < amount {
-                    return Err("the escrow isn't approved for our USDT0: call ApproveEscrow".into());
+                    return Err(
+                        "the escrow isn't approved for our USDT0: call ApproveEscrow".into(),
+                    );
                 }
-                let data = lock_call(&lock_address, &taker, amount, deadline_time, deadline_block, false, &gas_to);
+                let data = lock_call(
+                    &lock_address,
+                    &taker,
+                    amount,
+                    deadline_time,
+                    deadline_block,
+                    false,
+                    &gas_to,
+                );
                 (self.ids.escrow, data, LOCK_GAS)
             }
         };
@@ -1655,20 +2333,29 @@ impl Signer {
     }
 
     /// The taker's P→L lock, as our own connection reads it at `finalized`, with how it compares to the terms.
-    fn taker_lock(&self, taker_polygon: &str, lock_point: &LockPoint) -> Result<(polygon::Lock, [u8; 32], bool), String> {
-        let taker = EvmAddress::parse(taker_polygon).map_err(|e| format!("bad taker address: {e}"))?;
+    fn taker_lock(
+        &self,
+        taker_polygon: &str,
+        lock_point: &LockPoint,
+    ) -> Result<(polygon::Lock, [u8; 32], bool), String> {
+        let taker =
+            EvmAddress::parse(taker_polygon).map_err(|e| format!("bad taker address: {e}"))?;
         let address = lock_address(lock_point)?;
         let id = lock_id(&taker, &address);
         let lock = self.polygon.lock_at(&self.ids.escrow, &id, "finalized")?;
-        let ours =
-            lock.state == LockState::Open && lock.lock_address == address && lock.recipient == self.holder() && lock.long_leg;
+        let ours = lock.state == LockState::Open
+            && lock.lock_address == address
+            && lock.recipient == self.holder()
+            && lock.long_leg;
         Ok((lock, id, ours))
     }
 
     /// The taker's lock for this swap, the one our claim would spend, is refunded at the finalized block.
     fn taker_lock_refunded(&self, t: &SwapTerms) -> Result<bool, String> {
         let (lock, _, _) = self.taker_lock(&t.taker_polygon, &t.lock_point)?;
-        Ok(lock.state == LockState::Refunded && lock.lock_address == lock_address(&t.lock_point)? && lock.recipient == self.holder())
+        Ok(lock.state == LockState::Refunded
+            && lock.lock_address == lock_address(&t.lock_point)?
+            && lock.recipient == self.holder())
     }
 
     fn lock_liquid(&self, t: &SwapTerms) -> Outcome {
@@ -1689,7 +2376,8 @@ impl Signer {
         let clock = self.polygon_clock()?;
         let (lock, _, ours) = self.taker_lock(&t.taker_polygon, &t.lock_point)?;
         let taker_escrow = (lock.state != LockState::None).then(|| {
-            let (secs_left_time, secs_left_blocks) = secs_left(lock.deadline_time, lock.deadline_block, &clock);
+            let (secs_left_time, secs_left_blocks) =
+                secs_left(lock.deadline_time, lock.deadline_block, &clock);
             EscrowEvidence {
                 amount: u64::try_from(lock.amount).unwrap_or(0),
                 matches_terms: ours && !lock.extended,
@@ -1703,13 +2391,23 @@ impl Signer {
             lock_height: t.lock_height,
             liquid_tip: self.chain.tip()?,
             taker_escrow,
-            maker_blocked: self.polygon.is_blocked(&self.ids.token, &self.holder(), "latest")?,
+            maker_blocked: self
+                .polygon
+                .is_blocked(&self.ids.token, &self.holder(), "latest")?,
         };
         let record = self.check(&request)?;
         let payments = vec![
-            Payment { asset: usdt(), amount: t.liquid_amount, address },
+            Payment {
+                asset: usdt(),
+                amount: t.liquid_amount,
+                address,
+            },
             // Exactly one fee coin's worth of L-BTC, so this can't be used to drain the wallet's L-BTC.
-            Payment { asset: liquid::lbtc(), amount: self.fee_coin_sats, address: t.taker_fee_address()? },
+            Payment {
+                asset: liquid::lbtc(),
+                amount: self.fee_coin_sats,
+                address: t.taker_fee_address()?,
+            },
         ];
         let tx = self.pay(payments, &self.receive_address(Some(&id))?)?;
         let raw = serialize(&tx);
@@ -1735,9 +2433,19 @@ impl Signer {
         let their_nonce = nonce_from(&unhex(taker_nonce)?).map_err(|e| e.to_string())?;
         let key = self.swap_key(&id)?;
         let output = t.output(&self.maker_key(&id)?)?;
-        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message).map_err(|e| e.to_string())?;
+        let session = Session::start(&key.secret_bytes(), output.key_ctx(), &message)
+            .map_err(|e| e.to_string())?;
         let reply = Reply::Nonce(hex(&nonce_bytes(&session.public)));
-        self.sessions.insert(id, OpenSession { terms: t.clone(), tx, message, session, their_nonce: Some(their_nonce) });
+        self.sessions.insert(
+            id,
+            OpenSession {
+                terms: t.clone(),
+                tx,
+                message,
+                session,
+                their_nonce: Some(their_nonce),
+            },
+        );
         Ok(reply)
     }
 
@@ -1745,7 +2453,10 @@ impl Signer {
     /// stored adapter signature we couldn't read the secret from it. So the signature goes in the ledger first.
     fn finish_session(&mut self, t: &SwapTerms, taker_share: &str) -> Outcome {
         let id = t.swap_id();
-        if let Some(HeldAdaptor { share: Some(share), .. }) = self.held_adaptor(&id)? {
+        if let Some(HeldAdaptor {
+            share: Some(share), ..
+        }) = self.held_adaptor(&id)?
+        {
             return Ok(Reply::Share(share));
         }
         let clock = self.polygon_clock()?;
@@ -1755,8 +2466,12 @@ impl Signer {
             let (by_time, by_blocks) = secs_left(lock.deadline_time, lock.deadline_block, &clock);
             by_time.max(by_blocks)
         });
-        let request =
-            Request::GiveShare { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()?, taker_escrow_secs_left };
+        let request = Request::GiveShare {
+            swap_id: id,
+            lock_height: t.lock_height,
+            liquid_tip: self.chain.tip()?,
+            taker_escrow_secs_left,
+        };
         let record = self.check(&request)?;
         let open = self.take_session(t)?;
         let their_nonce = open.their_nonce.ok_or("this session has no taker nonce")?;
@@ -1764,22 +2479,54 @@ impl Signer {
         let key = self.swap_key(&id)?;
         let output = t.output(&self.maker_key(&id)?)?;
         let ctx = output.key_ctx();
-        let (ours, aggregate) =
-            open.session.sign(&key.secret_bytes(), ctx, &their_nonce, &t.lock_point.0, &open.message).map_err(|e| e.to_string())?;
-        verify_share(ctx, theirs, &aggregate, &t.taker_key.0, &their_nonce, &t.lock_point.0, &open.message)
+        let (ours, aggregate) = open
+            .session
+            .sign(
+                &key.secret_bytes(),
+                ctx,
+                &their_nonce,
+                &t.lock_point.0,
+                &open.message,
+            )
             .map_err(|e| e.to_string())?;
-        let adaptor = combine(ctx, &aggregate, [ours, theirs], &t.lock_point.0, &open.message).map_err(|e| e.to_string())?;
+        verify_share(
+            ctx,
+            theirs,
+            &aggregate,
+            &t.taker_key.0,
+            &their_nonce,
+            &t.lock_point.0,
+            &open.message,
+        )
+        .map_err(|e| e.to_string())?;
+        let adaptor = combine(
+            ctx,
+            &aggregate,
+            [ours, theirs],
+            &t.lock_point.0,
+            &open.message,
+        )
+        .map_err(|e| e.to_string())?;
         let share = hex(&share_bytes(&ours));
-        let held = HeldAdaptor { adaptor: hex(&adaptor_bytes(&adaptor)), tx: serialize_hex(&open.tx), share: Some(share.clone()) };
+        let held = HeldAdaptor {
+            adaptor: hex(&adaptor_bytes(&adaptor)),
+            tx: serialize_hex(&open.tx),
+            share: Some(share.clone()),
+        };
         self.keep_adaptor(&id, &record, &held)?;
         Ok(Reply::Share(share))
     }
 
     fn secret_from_signature(&self, lock_point: &LockPoint, signature: &str) -> Outcome {
-        let held = self.held_adaptor(&lock_point.id())?.ok_or("no adapter signature is stored for this swap")?;
+        let held = self
+            .held_adaptor(&lock_point.id())?
+            .ok_or("no adapter signature is stored for this swap")?;
         let adaptor = adaptor_from(&unhex(&held.adaptor)?).map_err(|e| e.to_string())?;
-        let published: [u8; 64] = unhex(signature)?.try_into().map_err(|_| "a signature is 64 bytes")?;
-        let secret = extract_secret(&adaptor, &published, &lock_point.0).ok_or("that signature doesn't give the secret")?;
+        let published: [u8; 64] = unhex(signature)?
+            .try_into()
+            .map_err(|_| "a signature is 64 bytes")?;
+        let secret = extract_secret(&adaptor, &published, &lock_point.0)
+            .ok_or("that signature doesn't give the secret")?;
         Ok(Reply::Secret(secret))
     }
 
@@ -1787,9 +2534,14 @@ impl Signer {
 
     fn claim_liquid(&self, t: &SwapTerms, secret: [u8; 32]) -> Outcome {
         let id = t.swap_id();
-        let request = Request::ClaimLiquid { lock_point: t.lock_point, secret };
+        let request = Request::ClaimLiquid {
+            lock_point: t.lock_point,
+            secret,
+        };
         let record = self.check(&request)?;
-        let held = self.held_adaptor(&id)?.ok_or("no adapter signature is stored for this swap")?;
+        let held = self
+            .held_adaptor(&id)?
+            .ok_or("no adapter signature is stored for this swap")?;
         let adaptor = adaptor_from(&unhex(&held.adaptor)?).map_err(|e| e.to_string())?;
         let mut tx: LiquidTx = deserialize(&unhex(&held.tx)?).map_err(|e| e.to_string())?;
         let utxos = spent_outputs(&self.chain, &tx)?;
@@ -1801,7 +2553,12 @@ impl Signer {
     }
 
     /// P→L: the claim pays its recipient, which the taker's lock fixed as us, whoever sends it.
-    fn claim_polygon(&self, taker_polygon: &str, lock_point: LockPoint, secret: [u8; 32]) -> Outcome {
+    fn claim_polygon(
+        &self,
+        taker_polygon: &str,
+        lock_point: LockPoint,
+        secret: [u8; 32],
+    ) -> Outcome {
         let request = Request::ClaimPolygon { lock_point, secret };
         let record = self.check(&request)?;
         let (lock, id, _) = self.taker_lock(taker_polygon, &lock_point)?;
@@ -1810,7 +2567,13 @@ impl Signer {
         }
         let revealed = polygon_value(&secret).map_err(|e| e.to_string())?;
         // No simulation: a claim must go out even when a read lags, and one that fails only costs its gas.
-        let signed = self.sign_polygon(self.ids.escrow, 0, claim_call(&id, &revealed), CLAIM_GAS, false)?;
+        let signed = self.sign_polygon(
+            self.ids.escrow,
+            0,
+            claim_call(&id, &revealed),
+            CLAIM_GAS,
+            false,
+        )?;
         // Recorded before release: from here on, the Liquid coin is the taker's, even if this is never sent.
         self.commit(&lock_point.id(), &request, &record, None, Some(&signed))?;
         Ok(polygon_reply(&signed))
@@ -1819,20 +2582,32 @@ impl Signer {
     fn refund_liquid(&self, t: &SwapTerms) -> Outcome {
         let id = t.swap_id();
         // Only asked of Polygon once we have signed a claim there, so a Liquid refund never waits on a Polygon connection otherwise.
-        let taker_escrow_refunded = self.ledger.record(&id).polygon_claimed && self.taker_lock_refunded(t)?;
-        let request =
-            Request::RefundLiquid { swap_id: id, lock_height: t.lock_height, liquid_tip: self.chain.tip()?, taker_escrow_refunded };
+        let taker_escrow_refunded =
+            self.ledger.record(&id).polygon_claimed && self.taker_lock_refunded(t)?;
+        let request = Request::RefundLiquid {
+            swap_id: id,
+            lock_height: t.lock_height,
+            liquid_tip: self.chain.tip()?,
+            taker_escrow_refunded,
+        };
         let record = self.check(&request)?;
         let coin = self.swap_coin(t)?.ok_or("our coin isn't there")?;
         let fee_coin = self.fee_coin_for(&id)?;
         let to = self.receive_address(Some(&id))?;
-        let (tx, utxos) = liquid::build_swap_spend(&coin, &fee_coin, &to, t.lock_height, Sequence::ZERO)?;
+        let (tx, utxos) =
+            liquid::build_swap_spend(&coin, &fee_coin, &to, t.lock_height, Sequence::ZERO)?;
         let output = t.output(&self.maker_key(&id)?)?;
-        let digest = output.refund_sighash(&tx, &utxos, 0, self.genesis).map_err(|e| e.to_string())?;
+        let digest = output
+            .refund_sighash(&tx, &utxos, 0, self.genesis)
+            .map_err(|e| e.to_string())?;
         let secp = Secp256k1::new();
         let key = self.swap_key(&id)?;
-        let signature = *secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &key).as_ref();
-        let mut tx = output.finalize_refund(tx, &utxos, 0, self.genesis, signature).map_err(|e| e.to_string())?;
+        let signature = *secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(digest), &key)
+            .as_ref();
+        let mut tx = output
+            .finalize_refund(tx, &utxos, 0, self.genesis, signature)
+            .map_err(|e| e.to_string())?;
         self.sign_fee_coin(&mut tx, &utxos)?;
         self.commit(&id, &request, &record, None, None)?;
         Ok(Reply::Liquid(serialize_hex(&tx)))
@@ -1840,7 +2615,9 @@ impl Signer {
 
     /// L→P: our own lock back, to us, which the escrow fixes. Only once the taker's claim has closed, which the escrow checks.
     fn refund_polygon(&self, lock_point: LockPoint) -> Outcome {
-        let request = Request::RefundPolygon { swap_id: lock_point.id() };
+        let request = Request::RefundPolygon {
+            swap_id: lock_point.id(),
+        };
         let record = self.check(&request)?;
         let id = lock_id(&self.holder(), &lock_address(&lock_point)?);
         let signed = self.sign_polygon(self.ids.escrow, 0, refund_call(&id), REFUND_GAS, true)?;
@@ -1848,7 +2625,13 @@ impl Signer {
         Ok(polygon_reply(&signed))
     }
 
-    fn extend(&self, taker_polygon: &str, lock_point: LockPoint, new_time: u64, new_block: u64) -> Outcome {
+    fn extend(
+        &self,
+        taker_polygon: &str,
+        lock_point: LockPoint,
+        new_time: u64,
+        new_block: u64,
+    ) -> Outcome {
         let (lock, id, ours) = self.taker_lock(taker_polygon, &lock_point)?;
         if !ours {
             return Err("that lock isn't an open long leg paying us".into());
@@ -1864,14 +2647,22 @@ impl Signer {
         let record = self.check(&request)?;
         // The escrow takes `extend` only from the lock's recipient: the vault, when there is one, passes ours on.
         let to = self.vault.unwrap_or(self.ids.escrow);
-        let signed = self.sign_polygon(to, 0, extend_call(&id, new_time, new_block), EXTEND_GAS, true)?;
+        let signed = self.sign_polygon(
+            to,
+            0,
+            extend_call(&id, new_time, new_block),
+            EXTEND_GAS,
+            true,
+        )?;
         self.commit(&lock_point.id(), &request, &record, None, Some(&signed))?;
         Ok(polygon_reply(&signed))
     }
 
     /// P→L: hand the taker's lock back. The escrow pays only its initiator, so we can only say yes or no.
     fn release(&self, taker_polygon: &str, lock_point: LockPoint) -> Outcome {
-        let request = Request::Release { swap_id: lock_point.id() };
+        let request = Request::Release {
+            swap_id: lock_point.id(),
+        };
         let record = self.check(&request)?;
         let (_, id, _) = self.taker_lock(taker_polygon, &lock_point)?;
         let to = self.vault.unwrap_or(self.ids.escrow);
@@ -1888,39 +2679,89 @@ impl Signer {
                 polygon_key: self.me.to_string(),
                 fee_coin_sats: self.fee_coin_sats,
             }),
-            Call::SwapKey { swap_id } => self.maker_key(swap_id).map(|key| Reply::SwapKey { key }).map_err(Stop::Failed),
-            Call::AdaptorHeld { swap_id } => Ok(Reply::Held(self.ledger.record(swap_id).adaptor_held)),
+            Call::SwapKey { swap_id } => self
+                .maker_key(swap_id)
+                .map(|key| Reply::SwapKey { key })
+                .map_err(Stop::Failed),
+            Call::AdaptorHeld { swap_id } => {
+                Ok(Reply::Held(self.ledger.record(swap_id).adaptor_held))
+            }
             Call::TopUpFeeCoins => self.top_up_fee_coins(),
             Call::ApproveEscrow => self.approve_escrow(),
             Call::Capacity => self.capacity(),
             Call::TradeTerms => self.trade_terms(),
             Call::TradeCoins { side, give } => self.trade_coins(*side, *give),
-            Call::ReleaseTrade { id } => self.ledger.release_trade(id).map(|_| Reply::Nothing).map_err(|e| Stop::Failed(e.to_string())),
-            Call::SignTrade { id, tx, get, price, at } => self.sign_trade(id, tx, *get, *price, *at),
+            Call::ReleaseTrade { id } => self
+                .ledger
+                .release_trade(id)
+                .map(|_| Reply::Nothing)
+                .map_err(|e| Stop::Failed(e.to_string())),
+            Call::SignTrade {
+                id,
+                tx,
+                get,
+                price,
+                at,
+            } => self.sign_trade(id, tx, *get, *price, *at),
             Call::AbortTrade { id } => self.abort_trade(id),
             Call::TradeReport => self.trade_report(),
             Call::Balances => self.balances(),
             Call::PrepareClaim { terms } => self.prepare_claim(terms),
-            Call::StoreAdaptor { terms, taker_nonce, taker_share } => self.store_adaptor(terms, taker_nonce, taker_share),
+            Call::StoreAdaptor {
+                terms,
+                taker_nonce,
+                taker_share,
+            } => self.store_adaptor(terms, taker_nonce, taker_share),
             Call::Cancel { terms } => self.cancel(terms),
-            Call::EarlyRefund { terms, tx, taker_nonce } => self.early_refund(terms, tx, taker_nonce),
-            Call::LockPolygon { terms, deadline_time, deadline_block } => {
-                self.lock_polygon(terms, *deadline_time, *deadline_block)
-            }
+            Call::EarlyRefund {
+                terms,
+                tx,
+                taker_nonce,
+            } => self.early_refund(terms, tx, taker_nonce),
+            Call::LockPolygon {
+                terms,
+                deadline_time,
+                deadline_block,
+            } => self.lock_polygon(terms, *deadline_time, *deadline_block),
             Call::LockLiquid { terms } => self.lock_liquid(terms),
-            Call::OpenSession { terms, claim_tx, taker_nonce } => self.open_session(terms, claim_tx, taker_nonce),
+            Call::OpenSession {
+                terms,
+                claim_tx,
+                taker_nonce,
+            } => self.open_session(terms, claim_tx, taker_nonce),
             Call::FinishSession { terms, taker_share } => self.finish_session(terms, taker_share),
-            Call::ExtractSecret { lock_point, signature } => self.secret_from_signature(lock_point, signature),
+            Call::ExtractSecret {
+                lock_point,
+                signature,
+            } => self.secret_from_signature(lock_point, signature),
             Call::ClaimLiquid { terms, secret } => self.claim_liquid(terms, *secret),
-            Call::ClaimPolygon { taker_polygon, lock_point, secret } => self.claim_polygon(taker_polygon, *lock_point, *secret),
+            Call::ClaimPolygon {
+                taker_polygon,
+                lock_point,
+                secret,
+            } => self.claim_polygon(taker_polygon, *lock_point, *secret),
             Call::RefundLiquid { terms } => self.refund_liquid(terms),
             Call::RefundPolygon { lock_point } => self.refund_polygon(*lock_point),
-            Call::Withdraw { chain: Chain::Liquid, asset, amount } => self.withdraw_liquid(*asset, *amount),
-            Call::Withdraw { chain: Chain::Polygon, asset, amount } => self.withdraw_polygon(*asset, *amount),
-            Call::Extend { taker_polygon, lock_point, new_time, new_block } => {
-                self.extend(taker_polygon, *lock_point, *new_time, *new_block)
-            }
-            Call::Release { taker_polygon, lock_point } => self.release(taker_polygon, *lock_point),
+            Call::Withdraw {
+                chain: Chain::Liquid,
+                asset,
+                amount,
+            } => self.withdraw_liquid(*asset, *amount),
+            Call::Withdraw {
+                chain: Chain::Polygon,
+                asset,
+                amount,
+            } => self.withdraw_polygon(*asset, *amount),
+            Call::Extend {
+                taker_polygon,
+                lock_point,
+                new_time,
+                new_block,
+            } => self.extend(taker_polygon, *lock_point, *new_time, *new_block),
+            Call::Release {
+                taker_polygon,
+                lock_point,
+            } => self.release(taker_polygon, *lock_point),
             Call::PendingPolygon => self.pending_polygon(),
         };
         match outcome {
@@ -1932,21 +2773,37 @@ impl Signer {
 }
 
 /// A maker vault we may use: for our escrow, with our key as its operator, and a window it can lock in at all.
-fn check_vault(state: &polygon::VaultState, ids: &polygon::Ids, me: &EvmAddress) -> Result<(), String> {
+fn check_vault(
+    state: &polygon::VaultState,
+    ids: &polygon::Ids,
+    me: &EvmAddress,
+) -> Result<(), String> {
     if state.escrow != ids.escrow {
-        return Err(format!("refusing to start: the maker vault is for escrow {}, not ours ({})", state.escrow, ids.escrow));
+        return Err(format!(
+            "refusing to start: the maker vault is for escrow {}, not ours ({})",
+            state.escrow, ids.escrow
+        ));
     }
     if state.operator != *me {
-        return Err(format!("refusing to start: the maker vault's operator is {}, not our key ({me})", state.operator));
+        return Err(format!(
+            "refusing to start: the maker vault's operator is {}, not our key ({me})",
+            state.operator
+        ));
     }
     if state.window_cap == 0 {
-        return Err("refusing to start: the maker vault's cap is zero, so it can't lock anything".into());
+        return Err(
+            "refusing to start: the maker vault's cap is zero, so it can't lock anything".into(),
+        );
     }
     Ok(())
 }
 
 fn polygon_reply(signed: &SignedCall) -> Reply {
-    Reply::Polygon { raw: hex(&signed.raw), nonce: signed.nonce, hash: hex(&evm::tx_hash(&signed.raw)) }
+    Reply::Polygon {
+        raw: hex(&signed.raw),
+        nonce: signed.nonce,
+        hash: hex(&evm::tx_hash(&signed.raw)),
+    }
 }
 
 /// The destination, value, data and gas of one of our own signed transactions, to sign it again at a new fee.
@@ -1973,7 +2830,9 @@ fn pol_left_is_enough(unsettled: u64, left: u128) -> Result<(), String> {
 
 /// A withdrawal address must be confidential, so the amount stays hidden, and on this network, or the coins would be lost.
 fn withdrawal_address(s: &str) -> Result<Address, String> {
-    let address = Address::from_str(s).map_err(|e| format!("refusing to start: withdraw_to.liquid isn't a Liquid address: {e}"))?;
+    let address = Address::from_str(s).map_err(|e| {
+        format!("refusing to start: withdraw_to.liquid isn't a Liquid address: {e}")
+    })?;
     if address.params != liquid::network().params {
         return Err("refusing to start: withdraw_to.liquid is for another network".into());
     }
@@ -1984,14 +2843,19 @@ fn withdrawal_address(s: &str) -> Result<Address, String> {
 }
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Serve one connection until it closes. A bad or oversized request gets an error, and nothing else happens.
 /// Requests are read before taking the lock, so a slow or stalled client can never hold up anyone else.
 /// A call's name, for the log: its variant only, so no field (a secret, say) is ever written.
 fn call_name(call: &Call) -> String {
-    format!("{call:?}").chars().take_while(|c| c.is_ascii_alphanumeric()).collect()
+    format!("{call:?}")
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect()
 }
 
 fn serve(signer: &Mutex<Signer>, stream: UnixStream) -> std::io::Result<()> {
@@ -1999,13 +2863,19 @@ fn serve(signer: &Mutex<Signer>, stream: UnixStream) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     loop {
         let mut line = Vec::new();
-        let read = (&mut reader).take(MAX_REQUEST_BYTES + 1).read_until(b'\n', &mut line)?;
+        let read = (&mut reader)
+            .take(MAX_REQUEST_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(());
         }
         if line.len() as u64 > MAX_REQUEST_BYTES {
             let reply = Reply::Failed("request too large".into());
-            writeln!(writer, "{}", serde_json::to_string(&reply).unwrap_or_default())?;
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&reply).unwrap_or_default()
+            )?;
             return Ok(());
         }
         let reply = match serde_json::from_slice::<Call>(&line) {
@@ -2013,20 +2883,31 @@ fn serve(signer: &Mutex<Signer>, stream: UnixStream) -> std::io::Result<()> {
             // so stop signing rather than carry on from an unknown state.
             Ok(call) => {
                 let asked = std::time::Instant::now();
-                let mut held = signer.lock().map_err(|_| std::io::Error::other("signer poisoned"))?;
+                let mut held = signer
+                    .lock()
+                    .map_err(|_| std::io::Error::other("signer poisoned"))?;
                 let waited = asked.elapsed();
                 let reply = held.handle(&call);
                 drop(held);
                 let took = asked.elapsed() - waited;
                 // One call at a time: a slow one holds up the rest, swaps included. Said with its name only, never its fields.
                 if took.as_secs() >= 5 || waited.as_secs() >= 5 {
-                    eprintln!("slow call: {} waited {:.1}s for its turn, then took {:.1}s", call_name(&call), waited.as_secs_f64(), took.as_secs_f64());
+                    eprintln!(
+                        "slow call: {} waited {:.1}s for its turn, then took {:.1}s",
+                        call_name(&call),
+                        waited.as_secs_f64(),
+                        took.as_secs_f64()
+                    );
                 }
                 reply
             }
             Err(_) => Reply::Failed("malformed request".into()),
         };
-        writeln!(writer, "{}", serde_json::to_string(&reply).unwrap_or_default())?;
+        writeln!(
+            writer,
+            "{}",
+            serde_json::to_string(&reply).unwrap_or_default()
+        )?;
     }
 }
 
@@ -2045,6 +2926,24 @@ fn load_config(path: &Path) -> Result<Config, String> {
 /// Run until the process is stopped.
 pub fn run(config_path: &Path) -> Result<(), String> {
     let cfg = load_config(config_path)?;
+    // The backup first, and whatever the chains are doing: the files are what it saves.
+    if let Some(b) = &cfg.backup {
+        let recipient =
+            backup::parse_recipient(&b.recipient).map_err(|e| format!("refusing to start: {e}"))?;
+        if !b.dir.is_dir() {
+            return Err(format!(
+                "refusing to start: backup.dir {} doesn't exist",
+                b.dir.display()
+            ));
+        }
+        let src = backup::Sources {
+            folder: config_path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            keys_dir: cfg.keys_dir.clone(),
+            ledger: cfg.ledger.clone(),
+        };
+        let b = b.clone();
+        std::thread::spawn(move || backup::watch(src, b, recipient));
+    }
     // A chain outage must not stop us coming back up, or we couldn't sign claims when it ends. The mainnet check stays
     // fail-closed: nothing is served until it has actually passed.
     let signer = loop {
@@ -2061,7 +2960,12 @@ pub fn run(config_path: &Path) -> Result<(), String> {
     // Public addresses only, so an operator with new keys knows where to send funds.
     if let Ok(mut guard) = signer.lock() {
         let key = guard.me;
-        if let Reply::Identity { liquid_address, polygon, .. } = guard.handle(&Call::Identity) {
+        if let Reply::Identity {
+            liquid_address,
+            polygon,
+            ..
+        } = guard.handle(&Call::Identity)
+        {
             if polygon == key.to_string() {
                 println!("signer ready. To fund it: Liquid {liquid_address}, Polygon {polygon}");
             } else {
@@ -2072,18 +2976,28 @@ pub fn run(config_path: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&cfg.socket);
     // The socket's own mode is set just after binding, so the directory must already keep everyone else out.
-    let parent = cfg.socket.parent().ok_or("socket has no parent directory")?;
+    let parent = cfg
+        .socket
+        .parent()
+        .ok_or("socket has no parent directory")?;
     if !parent.exists() {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
             .create(parent)
             .map_err(|e| format!("can't create {}: {e}", parent.display()))?;
     }
-    let mode = std::fs::metadata(parent).map_err(|e| e.to_string())?.permissions().mode();
+    let mode = std::fs::metadata(parent)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode();
     if mode & 0o077 != 0 {
-        return Err(format!("refusing to start: {} must be private to this user (mode 700)", parent.display()));
+        return Err(format!(
+            "refusing to start: {} must be private to this user (mode 700)",
+            parent.display()
+        ));
     }
     let listener = UnixListener::bind(&cfg.socket).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = match stream {
@@ -2119,7 +3033,10 @@ pub struct Client {
 
 impl Client {
     pub fn connect(path: &Path) -> Result<Self, String> {
-        let mut client = Self { path: path.to_path_buf(), conn: None };
+        let mut client = Self {
+            path: path.to_path_buf(),
+            conn: None,
+        };
         client.open()?;
         Ok(client)
     }
@@ -2138,7 +3055,9 @@ impl Client {
     /// would otherwise seem to hang.
     pub fn set_timeout(&mut self, limit: std::time::Duration) -> Result<(), String> {
         let (writer, _) = self.open()?;
-        writer.set_read_timeout(Some(limit)).map_err(|e| e.to_string())
+        writer
+            .set_read_timeout(Some(limit))
+            .map_err(|e| e.to_string())
     }
 
     /// Write `bytes` and read one line back. Any failure, or the signer closing the connection, drops it.
@@ -2213,7 +3132,11 @@ mod tests {
         assert_eq!(client.call(&ask), Ok(Reply::Held(true)));
         wait_closed.recv().unwrap();
         // The first connection is gone. The write finds that out, so the call goes again on a new one.
-        assert_eq!(client.call(&ask), Ok(Reply::Held(true)), "a call after the signer restarted reaches the new one");
+        assert_eq!(
+            client.call(&ask),
+            Ok(Reply::Held(true)),
+            "a call after the signer restarted reaches the new one"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2221,7 +3144,11 @@ mod tests {
     #[test]
     fn only_our_own_vault_is_used() {
         let me = EvmAddress([2; 20]);
-        let ids = polygon::Ids { chain_id: 80002, escrow: EvmAddress([1; 20]), token: EvmAddress([9; 20]) };
+        let ids = polygon::Ids {
+            chain_id: 80002,
+            escrow: EvmAddress([1; 20]),
+            token: EvmAddress([9; 20]),
+        };
         let good = polygon::VaultState {
             escrow: ids.escrow,
             operator: me,
@@ -2231,17 +3158,33 @@ mod tests {
             window_used: 0,
         };
         assert_eq!(check_vault(&good, &ids, &me), Ok(()));
-        let other_escrow = polygon::VaultState { escrow: EvmAddress([3; 20]), ..good };
-        assert!(check_vault(&other_escrow, &ids, &me).unwrap_err().contains("not ours"));
-        let other_operator = polygon::VaultState { operator: EvmAddress([4; 20]), ..good };
-        assert!(check_vault(&other_operator, &ids, &me).unwrap_err().contains("operator is"));
-        let no_cap = polygon::VaultState { window_cap: 0, ..good };
-        assert!(check_vault(&no_cap, &ids, &me).unwrap_err().contains("cap is zero"));
+        let other_escrow = polygon::VaultState {
+            escrow: EvmAddress([3; 20]),
+            ..good
+        };
+        assert!(check_vault(&other_escrow, &ids, &me)
+            .unwrap_err()
+            .contains("not ours"));
+        let other_operator = polygon::VaultState {
+            operator: EvmAddress([4; 20]),
+            ..good
+        };
+        assert!(check_vault(&other_operator, &ids, &me)
+            .unwrap_err()
+            .contains("operator is"));
+        let no_cap = polygon::VaultState {
+            window_cap: 0,
+            ..good
+        };
+        assert!(check_vault(&no_cap, &ids, &me)
+            .unwrap_err()
+            .contains("cap is zero"));
     }
 
     #[test]
     fn the_example_config_stays_inside_the_folder_it_is_copied_to() {
-        let dir = std::env::temp_dir().join(format!("liq2any-signer-config-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("liq2any-signer-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("signer.json");
         std::fs::write(&path, include_str!("../../../deploy/signer.example.json")).unwrap();
@@ -2249,28 +3192,54 @@ mod tests {
         assert_eq!(cfg.socket, dir.join("run/signer.sock"));
         assert_eq!(cfg.ledger, dir.join("signer.db"));
         assert_eq!(cfg.keys_dir, dir.join("keys"));
-        assert_eq!(cfg.polygon.escrow.as_deref(), Some("0xD1C669097D4EDb41B5A5b3541aFB5c22b7Bd6f6F"), "Amoy's");
+        assert_eq!(
+            cfg.polygon.escrow.as_deref(),
+            Some("0xD1C669097D4EDb41B5A5b3541aFB5c22b7Bd6f6F"),
+            "Amoy's"
+        );
     }
 
     #[test]
     fn the_mainnet_example_pins_nothing_of_a_test_network() {
-        let dir = std::env::temp_dir().join(format!("liq2any-signer-config-mainnet-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "liq2any-signer-config-mainnet-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("signer.json");
-        std::fs::write(&path, include_str!("../../../deploy/signer.mainnet.example.json")).unwrap();
+        std::fs::write(
+            &path,
+            include_str!("../../../deploy/signer.mainnet.example.json"),
+        )
+        .unwrap();
         let cfg = load_config(&path).unwrap();
         assert_eq!(cfg.network, "mainnet");
-        assert_eq!((cfg.polygon.escrow, cfg.polygon.token, cfg.regtest_assets), (None, None, None));
+        assert_eq!(
+            (cfg.polygon.escrow, cfg.polygon.token, cfg.regtest_assets),
+            (None, None, None)
+        );
         assert!(cfg.limits.max_per_swap <= liq2any_chain::liquid::MAINNET_MAX_PER_SWAP);
     }
 
     #[test]
     fn a_pol_withdrawal_leaves_enough_for_p2l_claims() {
-        assert!(pol_left_is_enough(0, 0).is_ok(), "with nothing to claim, all of it may go");
+        assert!(
+            pol_left_is_enough(0, 0).is_ok(),
+            "with nothing to claim, all of it may go"
+        );
         assert!(pol_left_is_enough(1, POL_KEPT_PER_P2L_LOCK).is_ok());
-        assert!(pol_left_is_enough(1, POL_KEPT_PER_P2L_LOCK - 1).is_err(), "less than a claim's reserve is refused");
-        assert!(pol_left_is_enough(2, POL_KEPT_PER_P2L_LOCK).is_err(), "a reserve for each swap");
-        assert!(pol_left_is_enough(u64::MAX, pol_kept(u64::MAX) - 1).is_err(), "and the reserve scales with every swap");
+        assert!(
+            pol_left_is_enough(1, POL_KEPT_PER_P2L_LOCK - 1).is_err(),
+            "less than a claim's reserve is refused"
+        );
+        assert!(
+            pol_left_is_enough(2, POL_KEPT_PER_P2L_LOCK).is_err(),
+            "a reserve for each swap"
+        );
+        assert!(
+            pol_left_is_enough(u64::MAX, pol_kept(u64::MAX) - 1).is_err(),
+            "and the reserve scales with every swap"
+        );
     }
 
     #[test]
@@ -2297,16 +3266,34 @@ mod tests {
     fn fresh_addresses_derive_apart_and_the_same_every_time() {
         let secrets = ([7u8; 32], [9u8; 32]);
         let zero = wallet_at(&secrets, 0).unwrap();
-        assert_eq!(zero.key, keypair_from(&secrets.0).unwrap(), "index 0 is the key files themselves");
+        assert_eq!(
+            zero.key,
+            keypair_from(&secrets.0).unwrap(),
+            "index 0 is the key files themselves"
+        );
         assert_eq!(zero.blinding.secret_bytes(), secrets.1);
-        let addresses: Vec<String> = (0..20).map(|i| wallet_at(&secrets, i).unwrap().address().to_string()).collect();
+        let addresses: Vec<String> = (0..20)
+            .map(|i| wallet_at(&secrets, i).unwrap().address().to_string())
+            .collect();
         let mut unique = addresses.clone();
         unique.sort();
         unique.dedup();
-        assert_eq!(unique.len(), addresses.len(), "every index has its own address");
-        assert_eq!(wallet_at(&secrets, 5).unwrap().address(), wallet_at(&secrets, 5).unwrap().address(), "and the same one each time");
+        assert_eq!(
+            unique.len(),
+            addresses.len(),
+            "every index has its own address"
+        );
+        assert_eq!(
+            wallet_at(&secrets, 5).unwrap().address(),
+            wallet_at(&secrets, 5).unwrap().address(),
+            "and the same one each time"
+        );
         let one = wallet_at(&secrets, 1).unwrap();
-        assert_ne!(one.blinding.secret_bytes(), secrets.1, "each index has its own blinding key too");
+        assert_ne!(
+            one.blinding.secret_bytes(),
+            secrets.1,
+            "each index has its own blinding key too"
+        );
     }
 
     #[test]
