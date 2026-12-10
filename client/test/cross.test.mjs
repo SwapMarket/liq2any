@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SOURCES, target } from '../site/js/routes.js';
-import { crossRoutes, peersCall, quoteCross, rankCross } from '../site/js/cross.js';
+import { cctpFee, cctpStraight, crossRoutes, peersCall, quoteCross, quoteCctpStraight, rankCross } from '../site/js/cross.js';
 
 const src = (id) => SOURCES.find((t) => t.id === id);
 const arb = src('usdt0-arb');
@@ -107,4 +107,43 @@ test('before an amount, the routes a pair has', () => {
   assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: true, oneclickBad: ['usdt-tron'] }), ['two']);
   // A source only NEAR Intents takes in: no way in without custody, so no two legs.
   assert.deepEqual(crossRoutes(src('usdt-aptos'), sol, near), ['oneclick-cross']);
+});
+
+// Circle's fees as its API gives them: 1 bp fast from Ethereum, and 0.052519 USDC of forwarding ("high").
+const circle = async (url) => ({ ok: true, json: async () => (url.includes('/fees/0/6') ? [{ finalityThreshold: 1000, minimumFee: 1, forwardFee: { low: 52390, med: 52417, high: 52519 } }] : []) });
+
+test('straight through CCTP: which pairs', () => {
+  const base = target('usdc-base');
+  assert.ok(cctpStraight(src('usdt-eth'), base), 'USDT on Ethereum, swapped first');
+  assert.ok(cctpStraight(src('usdc-arb'), base), 'USDC on Arbitrum, no swap');
+  assert.ok(!cctpStraight(src('usdc-base'), base), 'not to its own chain');
+  assert.ok(!cctpStraight(src('usdt0-op'), base), 'no usable pool on Optimism');
+  assert.ok(!cctpStraight(src('usdt-eth'), target('usdt-sol')), 'only to USDC');
+  assert.ok(!cctpStraight(src('usdt-tron'), base), 'not from a chain without CCTP');
+});
+
+test('Circle\'s fee: its basis points rounded up, and the forwarding fee', async () => {
+  assert.equal(await cctpFee(1_000_000_000n, 0, 6, circle), 100_000n + 52_519n);
+});
+
+test('USDT on Ethereum to USDC on Base: the swap, then Circle\'s fee, and what it keeps', async () => {
+  const seen = [];
+  const deps = {
+    W: { build_uni_quote_call: (a, b, amount, fee) => { seen.push([a, b, amount, fee]); return 'q'; } },
+    reader: () => ({ call: async () => `0x${(999_508_616n).toString(16).padStart(64, '0')}` }),
+    fetch: circle,
+  };
+  const o = await quoteCctpStraight(src('usdt-eth'), target('usdc-base'), 1_000_000_000n, deps);
+  assert.equal(o.route, 'cctp-straight');
+  assert.equal(o.usdc, 999_508_616n);
+  // Circle's 1 bp is of the USDC burned: 99,950.86, rounded up.
+  assert.equal(o.out, 999_508_616n - 99_951n - 52_519n);
+  assert.equal(o.kept.units, 1_000_000_000n - o.out);
+  assert.deepEqual(seen[0].slice(2), ['1000000000', 100]);
+  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'two', 'oneclick-cross']);
+});
+
+test('straight through CCTP ranks with straight USDT0, ahead of two legs', () => {
+  const ranked = rankCross([{ route: 'two', out: 999n, first: {}, then: { feeWei: 0n } }, { route: 'cctp-straight', out: 998n }], 0.1);
+  assert.deepEqual(ranked.map((o) => o.route), ['cctp-straight', 'two']);
 });

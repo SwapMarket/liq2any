@@ -303,6 +303,7 @@ function heldAt(t) {
   if (t.oftIn) return { reader: readerFor(t.oftIn), token: t.oftIn.token };
   if (t.cctpIn) return { reader: readerFor(t.cctpIn), token: t.token === 'EURC' ? t.cctpIn.eurc : t.cctpIn.usdc };
   if (t.uniIn) return { reader: polygon, token: R.POLYGON_DEX.usdc };
+  if (t.cctpFrom) return { reader: readerFor(t.cctpFrom.chain), token: t.cctpFrom.token ?? t.cctpFrom.chain.usdc };
   // Solana and Tron: when the WalletConnect session shared an account there (wallet.js), read at that address.
   const owner = ownAddressOn(t);
   if (owner && t.format === 'solana') return { owner, reader: { tokenBalance: (mint, who) => NE.solanaTokenBalance(mint, who) }, token: t.oneclick.contract };
@@ -322,7 +323,7 @@ const heldCache = new Map();
 // needs no ride. Null where the page knows no EVM chain for it.
 function sourceChain(t) {
   if (t === R.HERE || t.uniIn) return { ride: {}, symbol: 'POL', name: 'Polygon' };
-  const c = t.oftIn ?? t.cctpIn;
+  const c = t.oftIn ?? t.cctpIn ?? t.cctpFrom?.chain;
   return c ? { ride: { chain: c }, symbol: c.chainParams.nativeCurrency.symbol, name: c.name } : null;
 }
 
@@ -346,7 +347,7 @@ function gasOf(t, then) {
 
 // Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
 // LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
-const GAS_UNITS = { 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+const GAS_UNITS = { 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
 const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
 const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}`;
 
@@ -549,6 +550,7 @@ function inboundCard(rec) {
   if (rec.route === 'cctp-in') return cctpInCard(rec);
   if (rec.route === 'usdt0-in') return usdt0InCard(rec);
   if (rec.route === 'mesh-in') return meshInCard(rec);
+  if (rec.route === 'cctp-straight') return cctpStraightCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -887,6 +889,129 @@ function cctpInCard(rec) {
     inboundCloseButton(rec));
 }
 
+// ---- Straight through CCTP (design section 6.8): swap to USDC on the source chain if need be, burn it there with Circle's CCTP,
+// and Circle's forwarding mints it to the recipient on the target's chain ----
+
+// Approves exactly `amount`, clearing a smaller allowance first where the token demands it (Tether's USDT on Ethereum).
+async function approveOn(c, reader, token, spender, amount, clearFirst, what) {
+  const allowed = await reader.allowance(token, wallet.address, spender);
+  if (allowed >= amount) return;
+  const ride = { chain: c };
+  if (allowed > 0n && clearFirst) {
+    const h0 = await wallet.send({ to: token, data: W.build_approve_call(spender, '0'), ...ride }, { title: `Clear the approval on ${c.name}`, detail: 'Sets the allowance left to zero, as USDT requires before a new amount. Nothing moves.' });
+    await destMined(c, h0, 'approval');
+  }
+  const h1 = await wallet.send({ to: token, data: W.build_approve_call(spender, amount.toString()), ...ride }, what);
+  await destMined(c, h1, 'approval');
+}
+
+async function runCctpStraight(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const t = R.target(rec.dest.target);
+  const { chain: c, dex, token, clearFirst } = src.cctpFrom;
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  const reader = readerFor(c);
+  const n = dex ? 4 : 2;
+  if ((await reader.balance(rec.owner)) === 0n) throw new Error(`Your wallet on ${c.name} has no ${c.chainParams.nativeCurrency.symbol} for gas. Add a little and try again.`);
+  if (dex && !rec.usdc) {
+    const amount = BigInt(rec.amount);
+    const held = await reader.tokenBalance(token, rec.owner);
+    if (held < amount) throw new Error(`Your wallet on ${c.name} holds ${show(held)} ${src.token}, less than ${show(amount)}. Nothing was sent.`);
+    say(`Step 1 of ${n}, in ${wallet.name}, on ${c.name}: approve. It lets Uniswap take ${show(amount)} ${src.token}. Nothing moves yet.`);
+    await approveOn(c, reader, token, dex.router, amount, clearFirst, { title: `Approve on ${c.name}`, detail: `Lets Uniswap take ${show(amount)} ${src.token} for the swap to USDC. Nothing moves yet.` });
+    const quoted = await X.swapQuote(src, amount, { reader: readerFor, W });
+    const before = await reader.tokenBalance(c.usdc, rec.owner);
+    const call = { to: dex.router, data: W.build_uni_swap_call(token, c.usdc, dex.fee, rec.owner, amount.toString(), R.minOut(quoted).toString()), chain: c };
+    await reader.simulate({ from: rec.owner, ...call });
+    say(`Step 2 of ${n}, in ${wallet.name}, on ${c.name}: swap ${show(amount)} ${src.token} for at least ${R.cents(R.minOut(quoted), 6)} USDC on Uniswap.`);
+    const hash = await wallet.send(call, { title: `Swap to USDC on ${c.name}`, detail: `${show(amount)} ${src.token} for about ${R.cents(quoted, 6)} USDC, at least ${R.cents(R.minOut(quoted), 6)}.` });
+    await destMined(c, hash, 'swap');
+    const got = (await reader.tokenBalance(c.usdc, rec.owner)) - before;
+    save({ swap_hash: hash, usdc: got.toString(), swapped_at: now(), state: 'swapped', text: `Swapped: ${show(got)} USDC in your wallet on ${c.name}. Next, send it to ${t.name}.` });
+  }
+  if (rec.burn_hash) return;
+  const usdc = BigInt(rec.usdc ?? rec.amount);
+  const held = await reader.tokenBalance(c.usdc, rec.owner);
+  if (held < usdc) throw new Error(`Your wallet on ${c.name} holds ${show(held)} USDC, less than ${show(usdc)}.`);
+  const maxFee = await X.cctpFee(usdc, c.domain, t.cctp);
+  if (maxFee > BigInt(rec.cctp_fee) + BigInt(rec.cctp_fee) / 5n + 10000n) throw new Error(`Circle's fee rose to ${show(maxFee)} USDC. Your USDC stays in your wallet on ${c.name}; start again to see the new figures.`);
+  say(`Step ${n - 1} of ${n}, in ${wallet.name}, on ${c.name}: approve. It lets Circle's CCTP take ${show(usdc)} USDC. Nothing moves yet.`);
+  await approveOn(c, reader, c.usdc, R.CCTP.tokenMessenger, usdc, false, { title: `Approve on ${c.name}`, detail: `Lets Circle's CCTP take ${show(usdc)} USDC to move it to ${t.name}. Nothing moves yet.` });
+  const burn = { to: R.CCTP.tokenMessenger, data: W.build_cctp_burn_call(usdc.toString(), t.cctp, rec.dest.recipient, c.usdc, maxFee.toString(), R.CCTP.finality), chain: c };
+  await reader.simulate({ from: rec.owner, ...burn });
+  say(`Step ${n} of ${n}, in ${wallet.name}, on ${c.name}: send ${show(usdc)} USDC to ${short(rec.dest.recipient)} on ${t.name} through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
+  const hash = await wallet.send(burn, { title: `CCTP from ${c.name}`, detail: `${show(usdc)} USDC to ${short(rec.dest.recipient)} on ${t.name}; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
+  save({ burn_hash: hash, burned_at: now(), state: 'burned', text: `Burned on ${c.name}. Waiting for Circle to mint on ${t.name}…` });
+}
+
+const cctpStraightFollowing = new Set();
+
+// Circle's mint on the target's chain, from its own API.
+function followCctpStraight(id) {
+  if (cctpStraightFollowing.has(id)) return;
+  cctpStraightFollowing.add(id);
+  const step = async () => {
+    const rec = loadInbound()[id];
+    if (!rec?.burn_hash || rec.state === 'delivered') {
+      cctpStraightFollowing.delete(id);
+      return;
+    }
+    const c = R.SOURCES.find((x) => x.id === rec.source).cctpFrom.chain;
+    const t = R.target(rec.dest.target);
+    try {
+      const res = await fetch(`${R.CCTP.iris}/v2/messages/${c.domain}?transactionHash=${rec.burn_hash}`);
+      const m = res.ok ? (await res.json()).messages?.[0] : null;
+      if (m?.forwardTxHash) {
+        const body = m.decodedMessage?.decodedMessageBody ?? {};
+        const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
+        saveInbound({ ...rec, amount_out: minted.toString(), mint_tx: m.forwardTxHash, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(minted)} USDC to ${short(rec.dest.recipient)} on ${t.name}.` });
+        if (ui.inbound === id) render();
+        cctpStraightFollowing.delete(id);
+        return;
+      }
+    } catch (e) {
+      log('warn', `following the CCTP transfer: ${e.message}`);
+    }
+    setTimeout(step, 8000);
+  };
+  step();
+}
+
+function cctpStraightCard(rec) {
+  const src = R.SOURCES.find((x) => x.id === rec.source);
+  const { chain: c, dex } = src.cctpFrom;
+  const t = R.target(rec.dest.target);
+  followCctpStraight(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const next = !rec.burn_hash && (dex && !rec.usdc ? `Swap to USDC on ${c.name}, then send it (needs a little ${c.chainParams.nativeCurrency.symbol} for gas)` : `Send it through Circle's CCTP (needs a little ${c.chainParams.nativeCurrency.symbol} for gas)`);
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runCctpStraight(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, `From ${R.label(src)} to ${R.label(t)}`),
+    checklist(rec.created_at, [
+      dex && [`Swap ${show(BigInt(rec.amount))} ${src.token} for USDC on Uniswap on ${c.name}`, !!rec.usdc, rec.swapped_at],
+      [`Burn the USDC on ${c.name} with Circle's CCTP`, !!rec.burn_hash, rec.burned_at],
+      [`Circle mints it to ${short(rec.dest.recipient)} on ${t.name}`, delivered, rec.delivered_at],
+    ].filter(Boolean)),
+    h('p', { class: 'note' }, R.TRUST['cctp-straight']),
+    h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    inboundCloseButton(rec));
+}
+
 // ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
 
 // Approve if it must (only Ethereum's adapter, of USDT), then send. The follower takes it on from there.
@@ -1005,7 +1130,7 @@ function deliverView({ stalledAt, hash, reader, chain, where, onSent }) {
 // once there or back, Close.
 function inboundCloseButton(rec) {
   const done = ['delivered', 'refunded'].includes(rec.state);
-  const started = rec.state !== 'start' || !!(rec.hash || rec.burn_hash || rec.cow_uid);
+  const started = rec.state !== 'start' || !!(rec.hash || rec.burn_hash || rec.cow_uid || rec.swap_hash);
   const onclick = done ? () => { saveInbound({ ...rec, closed: true }); backToForm(); }
     : !started ? () => { forgetInbound(rec.id); backToForm(); }
       : () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -2536,7 +2661,7 @@ function updateCrossForm() {
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.
-    best && best.route === 'straight' && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
+    best && ['straight', 'cctp-straight'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
     best?.route === 'two' && [
       h('div', { class: 'leg-trust' }, h('dt', {}, 'First'), h('dd', {}, trustIn(best.first.route, true))),
       h('div', { class: 'leg-trust' }, h('dt', {}, 'Then'), h('dd', {}, R.TRUST[best.then.route])),
@@ -2585,6 +2710,12 @@ async function startCross() {
         id: newId(), route: 'usdt0-in', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
         expected: best.out.toString(), fee: best.nativeFee.toString(), created_at: now(), state: 'start',
         text: `Ready: send it straight to ${short(recipient)} on ${t.name} through USDT0's bridge.`,
+      };
+    } else if (best.route === 'cctp-straight') {
+      rec = {
+        id: newId(), route: 'cctp-straight', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
+        expected: best.out.toString(), usdc_quoted: best.usdc.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
+        text: src.cctpFrom.dex ? `Ready: first, swap it for USDC on ${src.cctpFrom.chain.name}.` : `Ready: send it to ${short(recipient)} on ${t.name} through Circle's CCTP.`,
       };
     } else if (best.route === 'two') {
       // The way in, as from the form, with the way on kept for when it arrives.
@@ -4006,7 +4137,7 @@ function legFinished(leg) {
   return ['delivered', 'refunded'].includes(leg.state);
 }
 const legSent = (leg) => !!(leg?.hash || leg?.burn_hash || leg?.usdc);
-const inboundFinished = (rec) => ['delivered', 'refunded'].includes(rec.state) || !!rec.amount_out && rec.route === 'cctp-in';
+const inboundFinished = (rec) => ['delivered', 'refunded'].includes(rec.state) || !!rec.amount_out && ['cctp-in', 'cctp-straight'].includes(rec.route);
 
 // A finished swap or leg closed: back to the swap form, empty, ready for the next one.
 function backToForm() {
@@ -4258,7 +4389,7 @@ function legRows(swaps) {
     const decimals = src.oneclick?.decimals ?? 6;
     // To another chain (design section 6.8): straight or through NEAR Intents to `dest`, or two legs with `then` after Polygon.
     const dest = rec.dest && R.target(rec.dest.target);
-    const route = dest ? (rec.route === 'usdt0-in' ? 'straight' : 'oneclick-cross') : rec.route ?? 'oneclick';
+    const route = dest ? (rec.route === 'usdt0-in' ? 'straight' : rec.route ?? 'oneclick-cross') : rec.route ?? 'oneclick';
     out.push(row(rec.id, rec.created_at, `${unitsText(rec.amount, decimals)} ${R.label(src)}`, dest ? R.label(dest) : NETWORK.tokenName, rec.state, [
       fact('Route', R.ROUTE_NAMES[route] ?? route),
       dest && fact('To', h('span', { class: 'mono' }, short(rec.dest.recipient))),

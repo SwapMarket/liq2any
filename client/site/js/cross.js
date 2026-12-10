@@ -25,6 +25,55 @@ export async function quoteStraight(src, t, amount, recipient, deps) {
   return { route: 'straight', out: BigInt(amount), decimals: 6, secs: 1200, nativeFee: fee, feeText: `${(Number(fee) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 3 })} ${src.oftIn.symbol} for the bridge` };
 }
 
+// ---- Straight through CCTP (design section 6.8): USDC burned on the source chain, Circle's forwarding minting it to the recipient on
+// the target's. From USDT or USDT0, swapped for USDC first on that chain's Uniswap v3 0.01% pool. Checked 2026-12-10: SwapRouter02 and
+// CCTP's TokenMessengerV2 have code at these addresses on each chain, and each pool quoted about 999.5 USDC for 1,000. Optimism's
+// USDT0/USDC pool is nearly empty (0.0098 for 1,000), so USDT0 there isn't offered; its USDC is.
+const UNI = { router: '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45', quoter: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e', fee: 100 };
+const UNI_AVALANCHE = { router: '0xbb00FF08d01D300023C629E8fFfFcb65A5a578cE', quoter: '0xbe0F5544EC67e9B3b2D979aaA43f18Fd87E6257F', fee: 100 };
+const CCTP_FROM = {
+  'usdc-eth': { chain: R.ETHEREUM },
+  'usdc-arb': { chain: R.ARBITRUM },
+  'usdc-op': { chain: R.OPTIMISM },
+  'usdc-base': { chain: R.BASE },
+  'usdc-avax': { chain: R.AVALANCHE },
+  // Tether's USDT refuses to change an allowance that isn't zero, so a smaller one left is cleared first.
+  'usdt-eth': { chain: R.ETHEREUM, token: '0xdAC17F958D2ee523a2206206994597C13D831ec7', dex: UNI, clearFirst: true },
+  'usdt0-arb': { chain: R.ARBITRUM, token: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', dex: UNI },
+  'usdt-avax': { chain: R.AVALANCHE, token: '0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7', dex: UNI_AVALANCHE },
+};
+for (const t of R.SOURCES) if (CCTP_FROM[t.id]) t.cctpFrom = CCTP_FROM[t.id];
+
+const word0 = (hex) => BigInt(`0x${String(hex).replace(/^0x/, '').slice(0, 64) || '0'}`);
+// Whether the pair can go straight through CCTP: a source the wallet burns from, a target Circle forwards to, on another chain.
+export const cctpStraight = (src, t) => !!src.cctpFrom && t.token === 'USDC' && t.cctp !== undefined && t.cctp !== src.cctpFrom.chain.domain;
+
+// Circle's fee to burn `amount` from domain `from` to `to`, fast, with forwarding: its basis points, rounded up, and the forwarding
+// service's "high" tier.
+export async function cctpFee(amount, from, to, fetcher = fetch) {
+  const res = await fetcher(`${R.CCTP.iris}/v2/burn/USDC/fees/${from}/${to}?forward=true`);
+  if (!res.ok) throw new Error(`Circle's fees: HTTP ${res.status}`);
+  const f = (await res.json()).find((x) => x.finalityThreshold === R.CCTP.finality);
+  if (!f?.forwardFee) throw new Error('Circle gave no forwarding fee');
+  return (BigInt(amount) * BigInt(Math.ceil(f.minimumFee * 100)) + 999999n) / 1000000n + BigInt(f.forwardFee.high);
+}
+
+// What the source's swap gives in USDC on its chain, or the amount itself from USDC.
+export async function swapQuote(src, amount, deps) {
+  const c = src.cctpFrom;
+  if (!c.dex) return BigInt(amount);
+  return word0(await deps.reader(c.chain).call(c.dex.quoter, deps.W.build_uni_quote_call(c.token, c.chain.usdc, amount.toString(), c.dex.fee)));
+}
+
+export async function quoteCctpStraight(src, t, amount, deps) {
+  if (!cctpStraight(src, t)) throw new Error('No route straight through CCTP');
+  const usdc = await swapQuote(src, amount, deps);
+  const fee = await cctpFee(usdc, src.cctpFrom.chain.domain, t.cctp, deps.fetch);
+  if (usdc <= fee) throw new Error(`Too little for Circle's fee to ${t.name}, ${(Number(fee) / 1e6).toFixed(2)} USDC`);
+  const kept = BigInt(amount) - (usdc - fee);
+  return { route: 'cctp-straight', out: usdc - fee, decimals: 6, secs: src.cctpFrom.dex ? 90 : 60, usdc, cctpFee: fee, kept: kept > 0n ? { units: kept, token: src.token } : undefined };
+}
+
 // NEAR Intents from the source chain to the target: one deposit, custodial.
 export async function quoteOneclickCross(src, t, amount, recipient, refundTo, { oneclick }) {
   if (!src.oneclick || !t.oneclick) throw new Error('NEAR Intents doesn\'t take this pair');
@@ -50,13 +99,14 @@ export async function quoteTwo(src, t, amount, owner, recipient, deps) {
 // out's POL, at `polUsd`.
 const feeUsd = (o, polUsd) => (o.route !== 'two' ? 0
   : (o.first.feeUsd ?? 0) + (o.then.feeWei > 0n && polUsd ? (Number(o.then.feeWei) / 1e18) * polUsd : 0));
+const STRAIGHT = new Set(['straight', 'cctp-straight']);
 export const isCustodial = (o) => o.route === 'oneclick-cross' || !!o.custodial;
 
 // Straight, then two legs, then custodial (the user's decision, 2026-12-10). A route without custody whose fee, where known, is more
 // than what arrives ranks with the custodial ones. Within a rank, the most arriving less that fee.
 export function rankCross(options, polUsd) {
   const worth = (o) => Number(o.out) / 10 ** (o.decimals ?? 6) - feeUsd(o, polUsd);
-  const rank = (o) => (isCustodial(o) || feeUsd(o, polUsd) > Number(o.out) / 10 ** (o.decimals ?? 6) ? 2 : o.route === 'straight' ? 0 : 1);
+  const rank = (o) => (isCustodial(o) || feeUsd(o, polUsd) > Number(o.out) / 10 ** (o.decimals ?? 6) ? 2 : STRAIGHT.has(o.route) ? 0 : 1);
   return [...options].sort((a, b) => rank(a) - rank(b) || worth(b) - worth(a));
 }
 
@@ -65,6 +115,7 @@ export function rankCross(options, polUsd) {
 export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
   return [
     src.oftIn && t.eid && src.id !== t.id && 'straight',
+    cctpStraight(src, t) && 'cctp-straight',
     R.nonCustodialSource(src) && 'two',
     src.oneclick && t.oneclick && oneclickUsable && !oneclickBad.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id) && 'oneclick-cross',
   ].filter(Boolean);
@@ -75,6 +126,7 @@ export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
 export async function quoteCross(src, t, amount, { owner, recipient, refundTo }, deps) {
   const tries = [];
   if (src.oftIn && t.eid && src.id !== t.id) tries.push(quoteStraight(src, t, amount, recipient, deps));
+  if (cctpStraight(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps));
   tries.push(quoteTwo(src, t, amount, owner, recipient, deps));
   if (src.oneclick && t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id)) {
     tries.push(quoteOneclickCross(src, t, amount, recipient, refundTo, deps));
@@ -87,6 +139,8 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
 
 R.ROUTE_NAMES.straight = 'USDT0 bridge, straight';
 R.ROUTE_NAMES['oneclick-cross'] = 'NEAR Intents';
+R.ROUTE_NAMES['cctp-straight'] = 'Circle\'s CCTP, straight';
+R.TRUST['cctp-straight'] = 'Without custody: your wallet swaps it for USDC on Uniswap on this chain if it isn\'t USDC already, with a minimum, then burns the USDC with Circle\'s CCTP, and Circle mints it to the recipient on the other chain, keeping a fee. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES.two = 'Two legs through your Polygon wallet';
 R.TRUST.straight = 'Without custody: your wallet sends it through USDT0\'s own bridge straight to the recipient on the other chain, paying LayerZero in this chain\'s gas. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer, and takes about 15 to 20 minutes. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.TRUST['oneclick-cross'] = 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address on this chain, and its solvers pay the recipient on the other. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit goes back to your refund address. The maker isn\'t involved.';

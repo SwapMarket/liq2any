@@ -725,6 +725,14 @@ one after the other on one card, with leg 1's recovery (retry or refund of a hop
   little more than that number of a dollar token is needed (on every form).
 - Wherever EURC is on one side, on every form, the effective rate: dollars per EURC after everything taken from the amount.
 
+**Straight through CCTP** (the user's decision, 2026-12-10): to USDC on any chain Circle's forwarding reaches, from a chain the
+page can send from, with nothing on Polygon. From USDC there, the taker's wallet burns it with CCTP (fast, with forwarding to the
+recipient); from USDT or USDT0 there, it first swaps it for USDC on that chain's Uniswap v3 0.01% pool, with a minimum. Ranked with
+the straight USDT0 route, ahead of two legs. For 1,000 USDT on Ethereum to USDC on Base (2026-12-10): about a minute and a half and
+0.66 kept (Uniswap's pool about 0.49, Circle's fast fee 0.10, forwarding 0.05), against about 21 minutes and 0.55 through Polygon:
+faster, not cheaper, from USDT. From USDC, with no swap: 1,000 from Arbitrum to Base keeps 0.20 straight, 0.46 through Polygon.
+The swap, then the burn to Base, run on forks of Ethereum and Avalanche from the page's own calldata.
+
 **Built** (2026-12-10): straight between USDT0 chains, two legs, and NEAR Intents chain to chain (`client/site/js/cross.js`).
 Not yet: the Legacy Mesh from a USDT0 chain to Tron, Solana or TON and back without passing through Polygon (above); those pairs
 go by two legs or NEAR Intents until it is verified.
