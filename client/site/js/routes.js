@@ -394,8 +394,10 @@ export async function baseGasShort(base, owner) {
 // The app data of a gasless CoW order: a pre-hook that runs the taker's USDC permit for CoW's vault relayer. Hook schema 0.2.0,
 // app data 1.6.0 (cowprotocol/app-data). The text is hashed as it is, so it is built the same way every time.
 export const cowAppData = (dest, permitCall, token = dest.usdc) => JSON.stringify({ appCode: 'liq2any', metadata: { hooks: { pre: [{ callData: permitCall, gasLimit: '80000', target: token }], version: '0.2.0' } }, version: '1.6.0' });
+// An order with no hook, for a token the wallet approved on chain instead (USDT has no permit).
+export const plainAppData = JSON.stringify({ appCode: 'liq2any', metadata: {}, version: '1.6.0' });
 // For quoting, before the permit is signed: a hook of the same shape and gas, with a stand-in call.
-const quoteAppData = (dest, token = dest.usdc) => cowAppData(dest, `0xd505accf${'00'.repeat(224)}`, token);
+export const quoteAppData = (dest, token = dest.usdc) => cowAppData(dest, `0xd505accf${'00'.repeat(224)}`, token);
 
 // The whole EURC route for `amount` USDT0: Uniswap, CCTP and the Base swap. `owner` is the taker's wallet, which swaps and receives
 // the USDC on Base; the EURC goes to `recipient`.
@@ -447,6 +449,9 @@ export const ARBITRUM = {
   rpc: ['https://arb1.arbitrum.io/rpc', 'https://arb-one.api.pocket.network', 'https://42161.rpc.thirdweb.com'],
   explorer: (hash) => `https://arbiscan.io/tx/${hash}`, explorerName: 'Arbiscan',
   usdc: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+  // For a swap on Arbitrum itself. Checked 2026-12-10: CoW's settlement has code here, its vault relayer is the same address, and
+  // USDC's permit domain is "USD Coin" version 2.
+  cowApi: 'https://api.cow.fi/arbitrum_one/api/v1',
 };
 export const OPTIMISM = {
   name: 'Optimism', domain: 2, chainId: 10,

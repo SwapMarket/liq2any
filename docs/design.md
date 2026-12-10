@@ -733,6 +733,25 @@ the straight USDT0 route, ahead of two legs. For 1,000 USDT on Ethereum to USDC 
 faster, not cheaper, from USDT. From USDC, with no swap: 1,000 from Arbitrum to Base keeps 0.20 straight, 0.46 through Polygon.
 The swap, then the burn to Base, run on forks of Ethereum and Avalanche from the page's own calldata.
 
+EURC too (the user's decision, 2026-12-10). CCTP doesn't carry EURC: its `burnLimitsPerMessage` for EURC is 0 on Base, Ethereum
+and Avalanche (1e13 for USDC), so EURC goes as USDC. From EURC on Base, Ethereum or Avalanche, the taker's wallet first sells it
+for USDC through a gasless CoW order to itself, then burns the USDC. To EURC, Circle mints the USDC to the taker's own wallet on
+the EURC chain, which buys EURC there for the recipient, as the EURC route from Polygon does: on Aerodrome with its own ETH on
+Base, otherwise through a gasless CoW order. All three cases: to EURC, EURC to USDC elsewhere, EURC to EURC on another chain. A
+swap on one chain, such as USDC on Base to EURC on Base, isn't offered. Live quotes for 1,000 (2026-12-10): USDT on Ethereum to
+EURC on Base about 921.35 EURC straight, against 921.45 through Polygon; EURC on Base to USDC on Arbitrum 1,084.43 against
+1,084.15; EURC on Base to EURC on Ethereum 998.85 against 998.59. None of the EURC steps were run on a fork: CoW orders are
+settled by its solvers, off any fork. The user tests them by hand.
+
+**A swap on one chain** (the user's decision, 2026-12-10): where both tokens are on one chain CoW Protocol runs on (Ethereum,
+Base, Avalanche, Arbitrum), one CoW order from the taker's wallet, paid to the recipient, with a minimum 0.5% under the quote and
+valid for at most half an hour. USDC and EURC are sold with a permit in the order's pre-hook, so with no gas. USDT and USDT0 have no
+permit there, so the wallet first approves CoW's vault relayer for the exact amount, clearing a USDT allowance left first. Ranked with
+the straight routes. Checked 2026-12-10: CoW's settlement has code on Arbitrum and returns the same vault relayer there and on
+Avalanche (`0xC92E…0110`), and Arbitrum's USDC permit domain is "USD Coin" version 2. Live quotes for 1,000: USDT to EURC on
+Ethereum 921.38 (two legs through Polygon 920.58, about 22 minutes), USDC to EURC on Base 922.13 (921.65), USDT0 to USDC on Arbitrum
+999.60 (999.44; NEAR Intents 999.39). Not run on a fork or with funds: the user tests it by hand.
+
 **Built** (2026-12-10): straight between USDT0 chains, two legs, and NEAR Intents chain to chain (`client/site/js/cross.js`).
 Not yet: the Legacy Mesh from a USDT0 chain to Tron, Solana or TON and back without passing through Polygon (above); those pairs
 go by two legs or NEAR Intents until it is verified.

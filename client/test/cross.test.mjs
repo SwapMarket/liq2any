@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SOURCES, target } from '../site/js/routes.js';
-import { cctpFee, cctpStraight, crossRoutes, peersCall, quoteCross, quoteCctpStraight, rankCross } from '../site/js/cross.js';
+import { cctpFee, cctpStraight, crossRoutes, peersCall, quoteCross, quoteCctpStraight, quoteSameChain, rankCross, sameChain } from '../site/js/cross.js';
 
 const src = (id) => SOURCES.find((t) => t.id === id);
 const arb = src('usdt0-arb');
@@ -146,4 +146,85 @@ test('USDT on Ethereum to USDC on Base: the swap, then Circle\'s fee, and what i
 test('straight through CCTP ranks with straight USDT0, ahead of two legs', () => {
   const ranked = rankCross([{ route: 'two', out: 999n, first: {}, then: { feeWei: 0n } }, { route: 'cctp-straight', out: 998n }], 0.1);
   assert.deepEqual(ranked.map((o) => o.route), ['cctp-straight', 'two']);
+});
+
+test('straight through CCTP with EURC: sold first, bought last, or both', () => {
+  assert.ok(cctpStraight(src('usdt-eth'), target('eurc-base')), 'to EURC on Base');
+  assert.ok(cctpStraight(src('eurc-base'), target('usdc-arb')), 'from EURC on Base to USDC elsewhere');
+  assert.ok(cctpStraight(src('eurc-base'), target('eurc-eth')), 'EURC to EURC on another chain');
+  assert.ok(!cctpStraight(src('eurc-base'), target('eurc-base')), 'not to its own chain');
+  assert.ok(!cctpStraight(src('usdc-base'), target('eurc-base')), 'not a swap on one chain');
+  assert.ok(!cctpStraight(src('eurc-eth'), target('usdt-sol')), 'only to USDC or EURC');
+});
+
+// Circle's fee from Base (domain 6) to Ethereum (0) or Arbitrum (3): 1 bp and a flat forwarding fee.
+const circleFromBase = async () => ({ ok: true, json: async () => [{ finalityThreshold: 1000, minimumFee: 1, forwardFee: { high: 200_000 } }] });
+
+test('EURC on Base to EURC on Ethereum: CoW sells it for USDC, Circle moves it, CoW buys EURC for the recipient', async () => {
+  const cow = [];
+  const RECIPIENT = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
+  const deps = {
+    fetch: circleFromBase,
+    reader: () => ({}),
+    quoteCow: async (dest, owner, receiver, amount, appData, sell = dest.usdc, buy = dest.eurc) => {
+      cow.push({ chain: dest.name, owner, receiver, amount, sell, buy });
+      return { quote: { buyAmount: (cow.length === 1 ? 1_085_000_000n : 919_000_000n).toString() } };
+    },
+  };
+  const o = await quoteCctpStraight(src('eurc-base'), target('eurc-eth'), 1_000_000_000n, deps, { owner: OWNER, recipient: RECIPIENT });
+  const base = src('eurc-base').cctpFrom.chain;
+  const eth = target('eurc-eth').eurc;
+  // The sale on Base: EURC for USDC, to the taker's own wallet.
+  assert.deepEqual(cow[0], { chain: base.name, owner: OWNER, receiver: OWNER, amount: 1_000_000_000n, sell: base.eurc, buy: base.usdc });
+  assert.equal(o.usdc, 1_085_000_000n);
+  assert.equal(o.cctpFee, 108_500n + 200_000n);
+  // The purchase on Ethereum, no Aerodrome there: what Circle mints, USDC for EURC, to the recipient.
+  assert.equal(o.minted, 1_085_000_000n - 308_500n);
+  assert.deepEqual(cow[1], { chain: eth.name, owner: OWNER, receiver: RECIPIENT, amount: o.minted, sell: eth.usdc, buy: eth.eurc });
+  assert.equal(o.out, 919_000_000n);
+  assert.equal(o.gasless, true);
+  assert.equal(o.kept, undefined, 'nothing kept in dollars when euros are on either side');
+});
+
+test('EURC on Base to USDC on Arbitrum: what arrives is Circle\'s mint', async () => {
+  const deps = { fetch: circleFromBase, reader: () => ({}), quoteCow: async () => ({ quote: { buyAmount: '1085000000' } }) };
+  const o = await quoteCctpStraight(src('eurc-base'), target('usdc-arb'), 1_000_000_000n, deps, { owner: OWNER, recipient: OWNER });
+  assert.equal(o.out, 1_085_000_000n - 108_500n - 200_000n);
+  assert.equal(o.sell, true);
+  assert.equal(o.kept, undefined);
+});
+
+test('a swap on one chain: both tokens where CoW runs, with a permit for USDC and EURC, an approval for USDT', () => {
+  const eth = src('usdt-eth').cctpFrom.chain;
+  const s = sameChain(src('usdt-eth'), target('eurc-eth'));
+  assert.equal(s.chain, eth);
+  assert.equal(s.sell, '0xdAC17F958D2ee523a2206206994597C13D831ec7');
+  assert.equal(s.buy, eth.eurc);
+  assert.equal(s.permit, undefined, 'USDT has no permit: an approval first');
+  assert.equal(s.clearFirst, true, 'and Tether\'s allowance cleared first');
+  assert.equal(sameChain(src('usdc-base'), target('eurc-base')).permit, 'USD Coin');
+  assert.equal(sameChain(src('eurc-avax'), target('usdt-avax')).permit, 'Euro Coin');
+  assert.ok(sameChain(src('usdt0-arb'), target('usdc-arb')), 'Arbitrum');
+  assert.equal(sameChain(src('usdc-op'), target('usdt0-op')), null, 'no CoW on Optimism');
+  assert.equal(sameChain(src('usdt-eth'), target('eurc-base')), null, 'not across chains');
+  assert.equal(sameChain(src('usdc-eth'), target('usdc-eth')), null, 'not a token for itself');
+  assert.deepEqual(crossRoutes(src('usdt-eth'), target('eurc-eth'), { oneclickUsable: false }), ['cow-same', 'two']);
+});
+
+test('a swap on one chain: the quote asks CoW for the pair, paid to the recipient, with no hook for USDT', async () => {
+  const RECIPIENT = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
+  const seen = [];
+  const deps = { quoteCow: async (chain, owner, receiver, amount, appData, sell, buy) => { seen.push({ chain: chain.name, owner, receiver, amount, appData, sell, buy }); return { quote: { buyAmount: '921419025' } }; } };
+  const o = await quoteSameChain(src('usdt-eth'), target('eurc-eth'), 1_000_000_000n, deps, { owner: OWNER, recipient: RECIPIENT });
+  assert.equal(o.route, 'cow-same');
+  assert.equal(o.out, 921_419_025n);
+  assert.equal(o.permit, false);
+  assert.equal(seen[0].receiver, RECIPIENT);
+  assert.equal(seen[0].sell, '0xdAC17F958D2ee523a2206206994597C13D831ec7');
+  assert.ok(!seen[0].appData.includes('hooks'), 'no permit hook');
+  const g = await quoteSameChain(src('usdc-base'), target('eurc-base'), 1_000_000_000n, deps, { owner: OWNER, recipient: RECIPIENT });
+  assert.equal(g.permit, true);
+  assert.ok(seen[1].appData.includes('0xd505accf'), 'a permit hook, stood in for the quote');
+  // Ranked with the straight routes, ahead of two legs that pay more.
+  assert.deepEqual(rankCross([{ route: 'two', out: 1000n, first: {}, then: { feeWei: 0n } }, o], 0.1).map((x) => x.route), ['cow-same', 'two']);
 });
