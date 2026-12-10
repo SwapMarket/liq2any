@@ -192,7 +192,7 @@ machine's IP, and so its API rate limits.
 ## Trading L-BTC
 
 A maker can also trade L-BTC against L-USDt, in one Liquid transaction priced off Bitfinex's book (`docs/lbtc.md`). It is off in
-the example configs, and on mainnet the page doesn't offer it yet. To turn it on, add a `trade` section to both configs and
+the example configs; the page offers it on mainnet since 2026-12-09. To turn it on, add a `trade` section to both configs and
 restart both.
 
 The signer's, at the top level: what it allows, checked against its own live copy of Bitfinex's book whatever the maker says.
@@ -227,6 +227,66 @@ The maker's, inside `rfq`: what it offers, and what it runs.
 `buy_*` is what a taker gives when buying L-BTC, in L-USDt base units (here 1 to 100 L-USDt); `sell_*` what it gives when selling,
 in sats (here 0.0001 to 0.002 L-BTC). The offer never goes past what the maker's coins can pay or the signer's limits allow. Both
 commands are optional: without a hedge, each trade leaves the maker holding the other asset.
+
+### How large a trade can be
+
+The largest trade offered is the smallest of these:
+
+| Setting | File | Unit | Caps |
+|---|---|---|---|
+| `trade.max_per_trade` | `signer.json` | L-USDt base units (8 places) | each trade, either side |
+| `max_per_swap` × 100 | `signer.json` | USDT0 base units (6 places), so × 100 in L-USDt's | each trade, either side; it also caps every Liquid ↔ Polygon swap |
+| `trade.max_per_hour`, less what was traded in the last hour | `signer.json` | L-USDt base units | all trades in a rolling hour |
+| `rfq.trade.buy_max` | `maker.json` | L-USDt base units | what a taker gives to buy L-BTC |
+| `rfq.trade.sell_max` | `maker.json` | sats | what a taker gives to sell L-BTC |
+| the maker's free coins | | | buys by its L-BTC, with 2% kept in hand; sells by its L-USDt |
+
+The signer applies its own limits whatever the maker offers. A sell's limit is in dollars: the signer turns it into sats at
+Bitfinex's mid, less 2% for the price moving while the taker deposits, so `sell_max` can be set a little above the dollar limit's
+worth in sats rather than exactly to it. The smallest trades are `buy_min` and `sell_min`, in the same units as their maxes.
+
+### Sample: trades up to 1,000 L-USDt
+
+In `signer.json`, at the top level (with `max_per_swap` at 1,000 USDT0, as in `signer.mainnet.example.json`, which allows exactly
+1,000):
+
+```json
+"max_per_swap": 1000000000,
+"trade": {
+  "buy_spread_bps": 30,
+  "sell_spread_bps": 30,
+  "tolerance_bps": 10,
+  "max_per_trade": 100000000000,
+  "max_per_hour": 300000000000
+}
+```
+
+1,000 L-USDt a trade and 3,000 an hour. `max_per_hour` must be at least `max_per_trade`, or it caps each trade too.
+
+In `maker.json`, inside `rfq`:
+
+```json
+"trade": {
+  "buy_min": 1000000000,
+  "buy_max": 100000000000,
+  "sell_min": 10000,
+  "sell_max": 2000000,
+  "hedge_command": "/opt/liq2any/hedge.sh",
+  "inventory_command": "/opt/liq2any/inventory.sh"
+}
+```
+
+Buys from 10 to 1,000 L-USDt; sells from 0.0001 to 0.02 L-BTC, held to 1,000 L-USDt's worth by the signer. To offer the full size
+on both sides the maker needs a little over 1,000 L-USDt's worth of free L-BTC and 1,000 free L-USDt; a hedge service, if used,
+should take trades that size. Then restart both:
+
+```sh
+sudo systemctl restart liq2any-signer@main liq2any-maker@main
+```
+
+Above 1,000 a trade, the signer's `max_per_swap` must rise too. That is also the signer's own cap on each Liquid ↔ Polygon swap,
+but swaps stay where they were as long as `engine.max_per_swap` and each pair's `max` in `maker.json` don't change: the maker
+offers no more than those. Check the result in the page's L-BTC book.
 
 ## Hedging and inventory hooks
 
