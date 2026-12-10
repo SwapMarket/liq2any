@@ -67,7 +67,8 @@ fn tmp(tag: &str) -> PathBuf {
 #[test]
 fn the_signer_backs_up_its_files_and_the_backup_restores() {
     let root = tmp("run");
-    let id = age::x25519::Identity::generate();
+    // A post-quantum key, as newer `age-keygen` makes (`age1pq1…`, about 2,000 characters).
+    let id = age::pq::Identity::generate();
     let backups = root.join("backups");
     let folder = folder(&root, &id.to_public().to_string(), &backups);
     // The maker's database, in use by another process as it would be.
@@ -164,11 +165,11 @@ fn a_bad_backup_config_stops_the_signer_at_once() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an age public key"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must be a post-quantum age public key"));
 
     let folder = self::folder(
         &root,
-        &age::x25519::Identity::generate().to_public().to_string(),
+        &age::pq::Identity::generate().to_public().to_string(),
         &backups,
     );
     std::fs::remove_dir_all(&backups).unwrap();

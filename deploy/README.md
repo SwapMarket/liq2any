@@ -412,12 +412,14 @@ newer addresses. Restart both services after changing a config.
 The signer can keep the backup itself: one file holding `keys/`, both databases (a consistent copy, wherever their configs put
 them), the configs and `hooks.conf`. It is replaced within seconds when a key, a config or the signer's ledger changes, and when
 only the maker's database does, at most every `maker_every_secs` (300 unless set), to spare the disk. It is encrypted with
-[age](https://age-encryption.org) to a public key whose private key stays on the machine that keeps the backups, so the file is
-mode 644 and any user can copy it off.
+[age](https://age-encryption.org) to a post-quantum public key whose private key stays on the machine that keeps the backups, so
+the file is mode 644 and any user can copy it off. Only post-quantum keys are taken: the backup holds hot keys and may be kept for
+years, and a classic age key could be broken by a future quantum computer.
 
-1. **On the machine that keeps the backups:** `sudo apt install age`, then `age-keygen -o ~/liq2any-backup.key`. It prints the
-   public key, `age1…`. The key file opens every backup: keep it private, and a copy of it somewhere else, since without it the
-   backups can't be opened.
+1. **On the machine that keeps the backups:** install age (`brew install age` on macOS, `sudo apt install age` on Debian), then
+   `age-keygen -o ~/liq2any-backup.key`. It prints the public key, `age1pq1…`, about 2,000 characters. A short `age1…` key is a
+   classic one, from an older age, which the signer refuses: update age. The key file opens every backup: keep it private, and a
+   copy of it somewhere else, since without it the backups can't be opened.
 2. **On the maker's machine:** a folder for the backup, and in `signer.json`, at the top level:
 
    ```sh
@@ -425,11 +427,12 @@ mode 644 and any user can copy it off.
    ```
 
    ```json
-   "backup": { "dir": "/var/backups/liq2any", "recipient": "age1…" }
+   "backup": { "dir": "/var/backups/liq2any", "recipient": "age1pq1…" }
    ```
 
    Then `sudo systemctl restart liq2any-signer@main`. Its log says `backup written to /var/backups/liq2any/liq2any-main.zip.age`.
-   A recipient that isn't an age public key, or a folder that doesn't exist, stops the signer at once, with the reason in its log.
+   A recipient that isn't a post-quantum age public key, or a folder that doesn't exist, stops the signer at once, with the reason
+   in its log.
    Another folder needs a drop-in, as in the next section.
 3. **Copy it off,** from the machine that keeps the backups, with a dated copy a day (unchanged days share their file):
 

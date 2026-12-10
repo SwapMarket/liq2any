@@ -272,18 +272,23 @@ fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
     bytes
 }
 
-pub fn parse_recipient(s: &str) -> Result<age::x25519::Recipient, String> {
-    age::x25519::Recipient::from_str(s.trim())
-        .map_err(|e| format!("backup.recipient isn't an age public key (age1…): {e}"))
+/// The operator's age public key: post-quantum only (`age1pq1…`, ML-KEM-768 with X25519), as `age-keygen` makes by default
+/// (the user's decision, 2026-12-10). The backup holds hot keys and may be kept for years, so a classic key, which a future
+/// quantum computer could break, is refused.
+pub type Recipient = age::pq::Recipient;
+
+pub fn parse_recipient(s: &str) -> Result<Recipient, String> {
+    let s = s.trim();
+    if !s.starts_with("age1pq1") {
+        return Err("backup.recipient must be a post-quantum age public key, age1pq1…: classic age1… keys are refused".into());
+    }
+    age::pq::Recipient::from_str(s)
+        .map_err(|e| format!("backup.recipient isn't an age public key: {e}"))
 }
 
 /// Writes the backup now: encrypted, to a hidden file in `dir`, then renamed over the last one, so a copy taken at any moment is
 /// whole. Returns the file written.
-pub fn write(
-    src: &Sources,
-    dir: &Path,
-    recipient: &age::x25519::Recipient,
-) -> Result<PathBuf, String> {
+pub fn write(src: &Sources, dir: &Path, recipient: &Recipient) -> Result<PathBuf, String> {
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -324,7 +329,7 @@ fn due(last: Option<&Seen>, now: &Seen, since: Option<Duration>, maker_every: Du
 }
 
 /// Watches the files and writes the backup when they change, until the process ends. A failure is reported and tried again.
-pub fn watch(src: Sources, cfg: BackupConfig, recipient: age::x25519::Recipient) {
+pub fn watch(src: Sources, cfg: BackupConfig, recipient: Recipient) {
     let maker_every = Duration::from_secs(cfg.maker_every_secs);
     let mut last: Option<Seen> = None;
     let mut written_at: Option<Instant> = None;
@@ -384,10 +389,11 @@ pub fn restore(backup: &Path, folder: &Path, identity: Option<&Path>) -> Result<
             .map(str::trim)
             .find(|l| l.starts_with("AGE-SECRET-KEY-"))
             .ok_or("no AGE-SECRET-KEY- line in the identity file")?;
-        let id = age::x25519::Identity::from_str(id)
-            .map_err(|e| format!("the identity file's key: {e}"))?;
-        age::decrypt(&id, &raw)
-            .map_err(|e| format!("can't decrypt the backup with this identity: {e}"))?
+        let id = age::pq::Identity::from_str(id).map_err(|e| {
+            format!("the identity file's key: {e} (only post-quantum keys, AGE-SECRET-KEY-PQ-…, are taken)")
+        })?;
+        let opened = age::decrypt(&id, &raw);
+        opened.map_err(|e| format!("can't decrypt the backup with this identity: {e}"))?
     } else if raw.starts_with(b"PK\x03\x04") {
         raw
     } else {
@@ -640,7 +646,7 @@ mod tests {
             .collect()
     }
 
-    fn identity_file(dir: &Path, id: &age::x25519::Identity) -> PathBuf {
+    fn identity_file(dir: &Path, id: &age::pq::Identity) -> PathBuf {
         let p = dir.join("key.txt");
         std::fs::write(
             &p,
@@ -658,7 +664,7 @@ mod tests {
     fn a_backup_restores_whole_into_an_empty_folder() {
         let (root, out) = (tmp("src"), tmp("out"));
         let (src, _conns) = maker(&root.0);
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let file = write(&src, &out.0, &id.to_public()).unwrap();
         assert_eq!(file, out.0.join("liq2any-main.zip.age"));
         assert_eq!(
@@ -715,7 +721,7 @@ mod tests {
     fn a_decrypted_zip_restores_too_and_an_encrypted_one_needs_its_own_identity() {
         let (root, out) = (tmp("src"), tmp("out"));
         let (src, _conns) = maker(&root.0);
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let file = write(&src, &out.0, &id.to_public()).unwrap();
         let dest = tmp("dest");
         let e = restore(&file, &dest.0.join("a"), None).unwrap_err();
@@ -724,7 +730,7 @@ mod tests {
         let e = restore(
             &file,
             &dest.0.join("a"),
-            Some(&identity_file(&other.0, &age::x25519::Identity::generate())),
+            Some(&identity_file(&other.0, &age::pq::Identity::generate())),
         )
         .unwrap_err();
         assert!(e.contains("can't decrypt"), "{e}");
@@ -744,7 +750,7 @@ mod tests {
     fn nothing_is_overwritten() {
         let (root, out) = (tmp("src"), tmp("out"));
         let (src, _conns) = maker(&root.0);
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let file = write(&src, &out.0, &id.to_public()).unwrap();
         let ids = identity_file(&out.0, &id);
         // Restoring over the running maker itself is refused, and leaves it exactly as it was.
@@ -934,7 +940,7 @@ mod tests {
             ledger: on_ssd.join("signer.db"),
             ..src
         };
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let file = write(&src, &out.0, &id.to_public()).unwrap();
         assert!(
             !on_ssd.join(".backup").read_dir().unwrap().any(|_| true),
@@ -968,10 +974,54 @@ mod tests {
     }
 
     #[test]
+    fn a_post_quantum_key_encrypts_and_its_identity_restores() {
+        let (root, out) = (tmp("src"), tmp("out"));
+        let (src, _conns) = maker(&root.0);
+        let id = age::pq::Identity::generate();
+        let public = id.to_public().to_string();
+        assert!(public.starts_with("age1pq1") && public.len() > 1000);
+        let file = write(&src, &out.0, &parse_recipient(&public).unwrap()).unwrap();
+        // The stanza is post-quantum.
+        let sealed = std::fs::read(&file).unwrap();
+        assert!(String::from_utf8_lossy(&sealed[..200]).contains("mlkem768x25519"));
+        let key = out.0.join("pq.txt");
+        std::fs::write(
+            &key,
+            format!(
+                "# public key: {public}\n{}\n",
+                id.to_string().expose_secret()
+            ),
+        )
+        .unwrap();
+        let dest = tmp("dest");
+        restore(&file, &dest.0.join("main"), Some(&key)).unwrap();
+        assert_eq!(rows(&dest.0.join("main/signer.db")), ["ledger row"]);
+        // Another post-quantum key can't open it, and a classic key file is refused outright (age's own test key).
+        let e = restore(
+            &file,
+            &dest.0.join("other"),
+            Some(&identity_file(&out.0, &age::pq::Identity::generate())),
+        )
+        .unwrap_err();
+        assert!(e.contains("can't decrypt"), "{e}");
+        let classic = out.0.join("classic.txt");
+        std::fs::write(
+            &classic,
+            "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33\n",
+        )
+        .unwrap();
+        let e = restore(&file, &dest.0.join("other"), Some(&classic)).unwrap_err();
+        assert!(e.contains("only post-quantum keys"), "{e}");
+    }
+
+    #[test]
     fn a_bad_recipient_is_refused() {
         assert!(parse_recipient("age1nope").is_err());
-        assert!(
-            parse_recipient(&age::x25519::Identity::generate().to_public().to_string()).is_ok()
-        );
+        // A valid classic X25519 key, from age's README: refused, post-quantum only.
+        let e = parse_recipient("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p")
+            .unwrap_err();
+        assert!(e.contains("classic age1… keys are refused"), "{e}");
+        assert!(parse_recipient("age1pq1nope").is_err());
+        assert!(parse_recipient(&age::pq::Identity::generate().to_public().to_string()).is_ok());
     }
 }
