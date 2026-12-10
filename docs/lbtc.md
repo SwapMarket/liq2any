@@ -1,7 +1,8 @@
 # L-BTC swaps: design draft (branch `lbtc-design`, 2026-12-01)
 
 Swaps between Liquid BTC (L-BTC) and USDt, to and from Liquid, trustless, with no option worth having for either side, and makers
-quoting a spread to Bitfinex's bid or ask for the size they hedge. **A draft for the user's review: nothing here is built.**
+quoting a spread to Bitfinex's bid or ask for the size they hedge. Drafted for the user's review on 2026-12-01; the first version,
+L-BTC ↔ L-USDt alone (section 7), is built and on mainnet since 2026-12-09. Chaining with USDT0 (section 2) is not built.
 
 ## 1. Why not a cross-chain BTC swap
 

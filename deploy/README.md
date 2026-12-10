@@ -207,7 +207,8 @@ The signer's, at the top level: what it allows, checked against its own live cop
 }
 ```
 
-Spreads are basis points off Bitfinex's mid: `buy` when a taker buys L-BTC, `sell` when it sells. `tolerance_bps` is how far a
+Spreads are basis points off Bitfinex's book walked for the trade's size, the average of its top levels that the maker could
+hedge at: added to the ask when a taker buys L-BTC (`buy`), taken from the bid when it sells (`sell`). `tolerance_bps` is how far a
 trade may fall short of what the maker could hedge at when the taker accepts. The limits are in L-USDt base units (8 places):
 these are 100 L-USDt a trade and 1,000 an hour, and a trade is also never more than `max_per_swap` × 100.
 

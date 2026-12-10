@@ -12,6 +12,26 @@ From Polygon the taker's own wallet carries on, or brings funds in, by the route
 
 A route without custody is chosen first wherever one exists, unless its fee is more than what arrives. The page also sends a bridge leg alone, with no Liquid step.
 
+### L-BTC against L-USDt
+
+A maker can also trade **L-BTC against USDt on Liquid** (`docs/lbtc.md`), on mainnet since 2026-12-09. A trade is one Liquid
+transaction holding both sides' coins and paying both sides, so it confirms whole or not at all, with no lock, no secret and no
+window in which either side holds an option on BTC's price.
+
+- **Any wallet:** the taker sends L-BTC or L-USDt, as a plain send, to a one-time address the page holds, and gives its own Liquid
+  address for what it buys. A recovery file with the one-time key is saved before the address is shown, and Rescue puts the trade
+  back from it.
+- **The price:** live from Bitfinex's BTC/USDt book, walked for the trade's size, plus the maker's spread. The page shows it to the
+  unit until the taker accepts. The maker checks it against its own live copy of the book.
+- **The maker signs last.** The page builds and signs the trade with the maker's coins in it. If the maker hasn't completed it
+  within 30 seconds, the page cancels by spending the taker's coins back, for one Liquid fee of a few sats. Either the trade or the
+  cancel confirms, never both. A refund of L-USDt needs about 100 sats of L-BTC sent to the same address first, since Liquid's fees
+  are paid in L-BTC.
+- **Who pays:** the maker pays the trade's Liquid fee, inside its spread.
+- **The size:** each maker sets its own limits (`deploy/README.md`, "How large a trade can be").
+
+An L-BTC trade isn't yet chained with a swap to Polygon: BTC to USDT0 is two steps, the trade, then the swap.
+
 **Status:** on mainnet since 2026-11-28, with at most 1000 USDT0 a swap. The bridge legs are tested by hand on mainnet. Nothing here
 has had an outside audit.
 
@@ -62,6 +82,7 @@ More, including the gateways and Blossom servers: `client/reproducible/README.md
 | [docs/prompt.md](docs/prompt.md) | Project brief |
 | [docs/assumptions.md](docs/assumptions.md) | Verified facts with sources, and what remains unverified |
 | [docs/design.md](docs/design.md) | The escrow, the protocol, the maker, RFQ v3, the page and its routes, and every decision taken |
+| [docs/lbtc.md](docs/lbtc.md) | L-BTC against L-USDt in one Liquid transaction: the design, pricing and decisions |
 | [docs/copied.md](docs/copied.md) | What came from liq2sol and the sister projects, at which commit |
 | [deploy/README.md](deploy/README.md) | Installing and running a maker |
 
