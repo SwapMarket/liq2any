@@ -374,7 +374,8 @@ pub struct TradePrepare {
     pub replaces: Option<String>,
 }
 
-/// One of the maker's coins, with the secrets that open it, so the taker can build a balanced trade.
+/// One of the maker's coins, with the blinding factors that open it, so the taker can build a balanced trade. They reveal its asset
+/// and amount, not a key: spending it still takes the maker's signature, given only after its own check (`trade::maker_check`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradeCoin {
@@ -413,7 +414,7 @@ pub struct TradeSigned {
     pub ready_event: String,
     /// 32 bytes, hex: every blinding factor, nonce and proof of the transaction comes from it.
     pub seed: String,
-    /// The taker's coins, in the order they are spent, with the secrets that open them.
+    /// The taker's coins, in the order they are spent, with the blinding factors that open them.
     pub coins: Vec<TradeCoin>,
     /// The taker's confidential address: what it gets and its change go there.
     pub to: String,

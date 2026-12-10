@@ -54,8 +54,9 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
 1. **The offer** carries, per side, the maker's spread to Bitfinex's BTC/USDt book: added to the ask for a taker buying L-BTC,
    taken from the bid for a taker selling, each walked for the trade's size (section 4). No price is sent in any message.
 2. **Prepare** (no price, so its delay doesn't matter): the taker asks for a trade of an amount; the maker answers with its coins
-   (and their secrets), its confidential addresses and the fee it pays: a firm offer good for one minute at most, and its coins reserved for that
-   minute only (the user's decision, 2026-12-01).
+   (with their blinding factors, which reveal their amounts but can't spend them), its confidential addresses and the fee it
+   pays: a firm offer good for one minute at most, and its coins reserved for that minute only (the user's decision,
+   2026-12-01).
 3. **Live price:** the page reads Bitfinex's book over its WebSocket and shows what the trade pays now, the book walked for its
    size plus or minus the spread, to the unit, updating until the taker accepts. The formula is shared code (`rules::trade_quote`
    and `rules::trade_get`), so the page and the maker agree exactly.
@@ -65,8 +66,8 @@ and **the price is live** (the user's decision, 2026-12-01: Nostr can delay mess
    2026-12-01): each blinded output carries a range proof of about 4 KB, so a trade is about 21 KB, and gift-wrapped (hex, then
    two layers of NIP-44) a 77 KB event, over the protocol's 32 KB and close to NIP-44's limit of 65,535 bytes per encryption. Every
    blinding factor, nonce and proof comes from a 32-byte seed through ChaCha20 (`trade::build_from`), so the page sends the seed,
-   its coins with their secrets, its address, its signatures and the txid, a few KB; the maker reads the taker's coins from the
-   chain, checks the secrets open them, builds the same bytes, adds the signatures and checks the txid (`trade::rebuild`). The
+   its coins with their blinding factors, its address, its signatures and the txid, a few KB; the maker reads the taker's coins from the
+   chain, checks the blinding factors open them, builds the same bytes, adds the signatures and checks the txid (`trade::rebuild`). The
    signature commits to the proofs (Elements' taproot sighash covers the outputs' witnesses), so nothing else would do. The maker
    learns the amounts at the one-time address, which are what the trade moves.
 5. **The maker settles at once** (the user's decision, 2026-12-01). It checks every output it can read against the terms, and the
