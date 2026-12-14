@@ -317,15 +317,93 @@ pub fn write(src: &Sources, dir: &Path, recipient: &Recipient) -> Result<PathBuf
 
 type Seen = (Vec<Stamp>, Vec<Stamp>);
 
-/// Whether to write now: first of all; at once when a key, a config or the ledger changed; when only the maker's database did,
-/// once `maker_every` has passed since the last backup.
-fn due(last: Option<&Seen>, now: &Seen, since: Option<Duration>, maker_every: Duration) -> bool {
+/// Tables of the maker's database a change to which alone isn't worth a backup. `last_tip` is the rollback alarm's bookmark,
+/// written at every look at Liquid even when the tip hasn't moved; a restored maker reads the tip from the chain again.
+const IGNORED_TABLES: &[&str] = &["last_tip"];
+
+#[derive(Debug, PartialEq)]
+enum Due {
+    No,
+    /// First of all, or a key, a config or the ledger changed.
+    Now,
+    /// Only the maker's database changed, and `maker_every` has passed: written if its contents did, not just its bookmark.
+    IfMakerChanged,
+}
+
+/// What to do: write at once when a key, a config or the ledger changed; when only the maker's database did, look again once
+/// `maker_every` has passed since the last backup.
+fn due(last: Option<&Seen>, now: &Seen, since: Option<Duration>, maker_every: Duration) -> Due {
     match last {
-        None => true,
-        Some((urgent, other)) => {
-            *urgent != now.0 || (*other != now.1 && since.is_none_or(|t| t >= maker_every))
+        None => Due::Now,
+        Some((urgent, _)) if *urgent != now.0 => Due::Now,
+        Some((_, other)) if *other != now.1 && since.is_none_or(|t| t >= maker_every) => {
+            Due::IfMakerChanged
+        }
+        Some(_) => Due::No,
+    }
+}
+
+/// A digest of the maker's database's contents, every table but `IGNORED_TABLES`, row by row, read in one transaction.
+fn digest(db: &Path) -> Result<[u8; 32], String> {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("{}: {e}", db.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let tables: Vec<String> = {
+        let mut st = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for t in tables
+        .iter()
+        .filter(|t| !IGNORED_TABLES.contains(&t.as_str()))
+    {
+        h.update((t.len() as u64).to_le_bytes());
+        h.update(t.as_bytes());
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT * FROM \"{}\" ORDER BY rowid",
+                t.replace('"', "\"\"")
+            ))
+            .map_err(|e| e.to_string())?;
+        let n = st.column_count();
+        let mut rows = st.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            h.update([0xff]);
+            for i in 0..n {
+                match row.get_ref(i).map_err(|e| e.to_string())? {
+                    ValueRef::Null => h.update([0]),
+                    ValueRef::Integer(v) => {
+                        h.update([1]);
+                        h.update(v.to_le_bytes());
+                    }
+                    ValueRef::Real(v) => {
+                        h.update([2]);
+                        h.update(v.to_bits().to_le_bytes());
+                    }
+                    ValueRef::Text(b) => {
+                        h.update([3]);
+                        h.update((b.len() as u64).to_le_bytes());
+                        h.update(b);
+                    }
+                    ValueRef::Blob(b) => {
+                        h.update([4]);
+                        h.update((b.len() as u64).to_le_bytes());
+                        h.update(b);
+                    }
+                }
+            }
         }
     }
+    let _ = conn.execute_batch("COMMIT");
+    Ok(h.finalize().into())
 }
 
 /// Watches the files and writes the backup when they change, until the process ends. A failure is reported and tried again.
@@ -333,16 +411,36 @@ pub fn watch(src: Sources, cfg: BackupConfig, recipient: Recipient) {
     let maker_every = Duration::from_secs(cfg.maker_every_secs);
     let mut last: Option<Seen> = None;
     let mut written_at: Option<Instant> = None;
+    // The maker's database's contents at the last backup.
+    let mut written_digest: Option<[u8; 32]> = None;
     let mut failing = false;
+    let maker_digest = |src: &Sources| src.maker_db().and_then(|db| digest(&db).ok());
     loop {
         match src.fingerprint() {
             Ok(now) => {
-                if due(
+                let write_now = match due(
                     last.as_ref(),
                     &now,
                     written_at.map(|t| t.elapsed()),
                     maker_every,
                 ) {
+                    Due::No => false,
+                    Due::Now => true,
+                    // Unreadable, it is written, to be safe.
+                    Due::IfMakerChanged => match maker_digest(&src) {
+                        Some(d) if Some(d) == written_digest => {
+                            // Only the bookmark moved: nothing to save, and not looked at again until the files change.
+                            if let Some(l) = last.as_mut() {
+                                l.1 = now.1.clone();
+                            }
+                            false
+                        }
+                        _ => true,
+                    },
+                };
+                if write_now {
+                    // Taken before the copy: a change between the two is written next time, never missed.
+                    let d = maker_digest(&src);
                     match write(&src, &cfg.dir, &recipient) {
                         Ok(path) => {
                             if failing || last.is_none() {
@@ -352,6 +450,7 @@ pub fn watch(src: Sources, cfg: BackupConfig, recipient: Recipient) {
                             // What was seen before writing: anything changed since is written next time.
                             last = Some(now);
                             written_at = Some(Instant::now());
+                            written_digest = d;
                         }
                         Err(e) => {
                             if !failing {
@@ -894,22 +993,70 @@ mod tests {
         let urgent: Seen = (vec![], a.1.clone());
         let maker: Seen = (a.0.clone(), vec![]);
         let five = Duration::from_secs(300);
-        assert!(due(None, &a, None, five), "first");
-        assert!(
-            !due(Some(&a), &a, Some(Duration::ZERO), five),
+        assert_eq!(due(None, &a, None, five), Due::Now, "first");
+        assert_eq!(
+            due(Some(&a), &a, Some(Duration::ZERO), five),
+            Due::No,
             "nothing changed"
         );
-        assert!(
+        assert_eq!(
             due(Some(&a), &urgent, Some(Duration::ZERO), five),
+            Due::Now,
             "the ledger or a key: at once"
         );
-        assert!(
-            !due(Some(&a), &maker, Some(Duration::from_secs(299)), five),
+        assert_eq!(
+            due(Some(&a), &maker, Some(Duration::from_secs(299)), five),
+            Due::No,
             "the maker's database: not yet"
         );
-        assert!(
+        assert_eq!(
             due(Some(&a), &maker, Some(five), five),
-            "the maker's database: after the interval"
+            Due::IfMakerChanged,
+            "the maker's database: after the interval, if its contents changed"
+        );
+    }
+
+    #[test]
+    fn the_rollback_bookmark_alone_isnt_a_change() {
+        let root = tmp("digest");
+        let db = root.0.join("maker.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.execute_batch(
+            "CREATE TABLE swaps (swap BLOB PRIMARY KEY, state TEXT NOT NULL);
+             CREATE TABLE last_tip (id INTEGER PRIMARY KEY CHECK (id = 1), height INTEGER NOT NULL, hash TEXT NOT NULL);
+             INSERT INTO swaps VALUES (x'01', 'locked');
+             INSERT INTO last_tip VALUES (1, 100, 'aa');",
+        )
+        .unwrap();
+        let before = digest(&db).unwrap();
+        // The maker looks at Liquid again: same tip rewritten, then a new block.
+        c.execute("UPDATE last_tip SET height = 100, hash = 'aa'", [])
+            .unwrap();
+        c.execute("UPDATE last_tip SET height = 101, hash = 'bb'", [])
+            .unwrap();
+        assert_eq!(digest(&db).unwrap(), before, "only the bookmark moved");
+        // A swap steps on: that is a change.
+        c.execute("UPDATE swaps SET state = 'claimed'", []).unwrap();
+        let after = digest(&db).unwrap();
+        assert_ne!(after, before);
+        // So is a new row, and a value moved between columns' types.
+        c.execute("INSERT INTO swaps VALUES (x'02', 'open')", [])
+            .unwrap();
+        assert_ne!(digest(&db).unwrap(), after);
+        c.execute("DELETE FROM swaps WHERE swap = x'02'", [])
+            .unwrap();
+        assert_eq!(
+            digest(&db).unwrap(),
+            after,
+            "the same contents give the same digest"
+        );
+        c.execute("UPDATE swaps SET state = x'636c61696d6564'", [])
+            .unwrap();
+        assert_ne!(
+            digest(&db).unwrap(),
+            after,
+            "text and blob of the same bytes differ"
         );
     }
 

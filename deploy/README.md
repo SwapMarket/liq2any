@@ -411,7 +411,8 @@ newer addresses. Restart both services after changing a config.
 
 The signer can keep the backup itself: one file holding `keys/`, both databases (a consistent copy, wherever their configs put
 them), the configs and `hooks.conf`. It is replaced within seconds when a key, a config or the signer's ledger changes, and when
-only the maker's database does, at most every `maker_every_secs` (300 unless set), to spare the disk. It is encrypted with
+only the maker's database does, at most every `maker_every_secs` (300 unless set), to spare the disk. The chain tip the maker
+records at every look at Liquid, for its rollback alarm, doesn't count: with nothing happening, the file stays as it is. It is encrypted with
 [age](https://age-encryption.org) to a post-quantum public key whose private key stays on the machine that keeps the backups, so
 the file is mode 644 and any user can copy it off. Only post-quantum keys are taken: the backup holds hot keys and may be kept for
 years, and a classic age key could be broken by a future quantum computer.

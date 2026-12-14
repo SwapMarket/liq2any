@@ -33,7 +33,8 @@ fn folder(root: &Path, recipient: &str, backups: &Path) -> PathBuf {
     .unwrap();
     cfg["liquid"] = serde_json::json!({ "Esplora": ["http://127.0.0.1:9/api"] });
     cfg["polygon"]["rpc"] = "http://127.0.0.1:9".into();
-    cfg["backup"] = serde_json::json!({ "dir": backups, "recipient": recipient });
+    cfg["backup"] =
+        serde_json::json!({ "dir": backups, "recipient": recipient, "maker_every_secs": 1 });
     std::fs::write(
         folder.join("signer.json"),
         serde_json::to_string_pretty(&cfg).unwrap(),
@@ -153,6 +154,54 @@ fn the_signer_backs_up_its_files_and_the_backup_restores() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("exists"));
     let _ = std::fs::remove_dir_all(&dest);
     drop(guard);
+}
+
+#[test]
+fn the_makers_bookmark_alone_doesnt_replace_the_backup_a_swap_step_does() {
+    let root = tmp("quiet");
+    let id = age::pq::Identity::generate();
+    let backups = root.join("backups");
+    let folder = folder(&root, &id.to_public().to_string(), &backups);
+    let maker = rusqlite::Connection::open(folder.join("maker.db")).unwrap();
+    maker.pragma_update(None, "journal_mode", "WAL").unwrap();
+    maker
+        .execute_batch(
+            "CREATE TABLE swaps (v TEXT);
+             CREATE TABLE last_tip (id INTEGER PRIMARY KEY CHECK (id = 1), height INTEGER NOT NULL, hash TEXT NOT NULL);
+             INSERT INTO swaps VALUES ('open'); INSERT INTO last_tip VALUES (1, 100, 'aa');",
+        )
+        .unwrap();
+    let child = Command::new(BIN)
+        .arg(folder.join("signer.json"))
+        .current_dir(&folder)
+        .spawn()
+        .unwrap();
+    let _guard = Killed(child, root.clone());
+    let file = backups.join("liq2any-main.zip.age");
+    wait_for("the first backup", || file.exists());
+    let first = std::fs::read(&file).unwrap();
+
+    // The maker looks at Liquid, block after block, for longer than the interval and three of the signer's looks.
+    for h in 101..=115 {
+        maker
+            .execute(
+                "UPDATE last_tip SET height = ?1, hash = ?2",
+                rusqlite::params![h, format!("{h:x}")],
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        first,
+        "only the bookmark moved: the backup stays as it was"
+    );
+
+    // A swap steps on: replaced.
+    maker.execute("UPDATE swaps SET v = 'claimed'", []).unwrap();
+    wait_for("the backup to follow a swap step", || {
+        std::fs::read(&file).is_ok_and(|b| b != first)
+    });
 }
 
 #[test]
