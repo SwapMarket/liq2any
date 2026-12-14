@@ -2568,10 +2568,10 @@ function updateForm() {
     const quoted = ui.direction === 'L2P' ? leg : inQuote;
     const named = quoted && !quoted.options.length && quoted.mins?.length ? quoted.mins.reduce((a, b) => (b < a ? b : a)) : null;
     const min = named && (!known || named > known) ? named : known;
-    // The exact balance, not rounded, so Max sends all of it; before a wallet says what it holds, the most one swap may move.
-    const held = ui.direction === 'L2P' ? holdsPolygon : heldUnits;
-    const max = held ?? (NETWORK.name === 'mainnet' ? BigInt(W.mainnet_max_per_swap()) : null);
-    form.limits = min || max !== undefined && max !== null ? { min: min ?? null, max: max ?? null, direct: true, cap: held == null } : null;
+    // The exact balance, not rounded, so Max sends all of it. Before a wallet says what it holds, no Max: the cap on one swap is the
+    // escrow's, and a leg with no Liquid step never reaches the escrow.
+    const max = (ui.direction === 'L2P' ? holdsPolygon : heldUnits) ?? null;
+    form.limits = min || max !== null ? { min: min ?? null, max, direct: true } : null;
   }
   // A way in, then the swap: the book's limits, which are in USDT0, in the token sent. USDT, USDT0 and USDC arrive at about one for
   // one; EURC at the route's quoted rate, once there is a quote. The least the way in itself takes raises the Min; what the wallet
@@ -2621,7 +2621,7 @@ function updateForm() {
   ]);
   if (form.limits?.direct) {
     if (form.limits.min) setText(form.sendMin, limitText(form.limits.min), 'The least the routes without custody take');
-    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), form.limits.cap ? `The most one swap may move.${!wallet && (ui.direction === 'L2P' || src.format === 'evm') ? ' Connect a wallet to cap it at what you hold.' : ''}` : `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
+    if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), `All the ${ui.direction === 'L2P' ? NETWORK.tokenName : src.token} this wallet holds${ui.direction === 'L2P' ? '' : ` on ${src.name}`}`);
   } else if (form.limits?.inbound) {
     if (form.limits.min !== null) setText(form.sendMin, limitText(form.limits.min), `The smallest order the makers shown below can fill, in ${src.token}, and no less than the route in takes`);
     if (form.limits.max !== null) setText(form.sendMax, limitText(form.limits.max), form.limits.capped ? `All the ${src.token} this wallet holds on ${src.name}. The makers shown below could fill more.` : `The largest order the makers shown below can fill, in ${src.token}.${wallet ? '' : ' Connect a wallet to cap it at what you hold.'}`);
