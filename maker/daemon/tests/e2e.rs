@@ -1235,17 +1235,14 @@ fn blocked_addresses(w: &mut World) -> Res<()> {
     let usdt0_before = w.maker_usdt0()?;
     let liquid_before = w.maker_holdings()?;
     let taker_before = w.taker_usdt0()?;
-    w.evm.block(&taker(), true)?;
-    let l2p = new_l2p(w)?;
-    taker_pays(w, &l2p)?;
-    w.evm.block(&taker(), false)?;
-    w.evm.block(&w.maker, true)?;
-    // Unblocked to lock, and blocked again before the maker reads it: the order a real block could come in.
+    // P→L first: the taker locks, and the maker is blocked before it reads the lock, the order a real block could come in. Then
+    // L→P, with its taker blocked from the start: unblocked in between, as this once was, a quick maker locked for it.
     let p2l = new_p2l(w, P2L_LOCK_IN)?;
-    w.evm.block(&w.maker, false)?;
     let p2l_id = w.taker_lock(&p2l.point, USDT0, TAKER_LOCK_SECS)?;
     w.evm.block(&w.maker, true)?;
     w.evm.block(&taker(), true)?;
+    let l2p = new_l2p(w)?;
+    taker_pays(w, &l2p)?;
     let gave_up = w.wait_state(&l2p.id, "giving up on a blocked taker", 240, |st| *st == State::Abandoned);
     let released = gave_up.and_then(|_| {
         w.wait_state(&p2l.id, "giving up while the maker is blocked", 240, |st| *st == State::Abandoned)?;
@@ -1448,7 +1445,9 @@ fn build_world(root: &Path) -> World {
             fees: Default::default(),
             maker_vault: vault.map(|v| v.to_string()),
         },
-        limits: Limits::from(&engine),
+        // A taker here locks for TAKER_LOCK_SECS, ten minutes, not the hours a real one does: the hour our share needs left of it
+        // by default (131cf15) would refuse every P→L swap.
+        limits: Limits { p2l_share_margin_secs: 120, ..Limits::from(&engine) },
         regtest_assets: assets.clone(),
         fee_coin_sats: FEE,
         // Every scenario runs with fresh addresses, as a careful operator with its own node would.
