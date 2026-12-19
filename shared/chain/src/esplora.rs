@@ -241,6 +241,33 @@ impl Esplora {
         }
     }
 
+    /// The block hash at a height from any source that has one, or `None` when every source says it has no block there: past its
+    /// tip, or rolled back. A source that can't be read is an error, never `None`.
+    pub fn block_hash_if_any(&self, height: u32) -> Res<Option<String>> {
+        match self {
+            Esplora::Http(u) => {
+                let mut missing = 0;
+                let found = u.try_each(|base, tries| {
+                    let got = get_tries(&format!("{base}/block-height/{height}"), tries);
+                    if got.as_ref().is_err_and(|e| e.contains("status code 404")) {
+                        missing += 1;
+                    }
+                    got
+                });
+                match found {
+                    Ok(hash) => Ok(Some(hash.trim().to_string())),
+                    Err(_) if missing == u.urls().len() => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Esplora::Node(n) => match n.call(&["getblockhash", &height.to_string()]) {
+                Ok(hash) => Ok(Some(hash)),
+                Err(e) if e.contains("Block height out of range") => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     /// Whether a transaction is in a block, not just the mempool.
     pub fn is_confirmed(&self, txid: &Txid) -> Res<bool> {
         match self {

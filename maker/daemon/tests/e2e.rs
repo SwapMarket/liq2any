@@ -1294,7 +1294,9 @@ fn rollback_stops_everything(w: &mut World) -> Res<()> {
     let lock_height = s.terms.lock_height;
     w.node.roll_back_to_before(claim_height);
     w.start_daemon();
-    w.wait_for("the daemon to raise the rollback alarm", 60, || {
+    // No source has the block it last saw: it waits `MISSING_BLOCK_GRACE` for one to catch up, acting on nothing, then pages.
+    let grace = liq2any_maker::MISSING_BLOCK_GRACE.as_secs();
+    w.wait_for("the daemon to raise the rollback alarm", grace + 60, || {
         Ok(std::fs::read_to_string(&w.pages).ok().filter(|t| t.contains("Rollback")))
     })?;
     w.wait_for("a low-balance alarm to reach the operator too", 60, || {

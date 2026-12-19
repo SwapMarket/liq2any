@@ -142,6 +142,35 @@ pub struct Maker {
     last_balance_check: Option<Instant>,
     /// Each low-balance alarm that holds, and when it last paged.
     low: HashMap<&'static str, Instant>,
+    /// Since when no Liquid source has had the block we last recorded.
+    block_missing_since: Option<Instant>,
+}
+
+/// What Liquid says about the block the maker last recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// It is still there, and the tip has reached it.
+    Fine,
+    /// The source asked is behind it, or no source has it yet: act on nothing until one catches up, or the wait runs out.
+    Behind,
+    Rollback,
+}
+
+/// How long no Liquid source may lack the block the maker last recorded before that is a rollback. A public explorer runs several
+/// servers behind one address, and one can be a block behind another for a few seconds (the testnet maker's false alarm,
+/// 2026-12-19); a rollback stays. Nothing is acted on meanwhile.
+pub const MISSING_BLOCK_GRACE: Duration = Duration::from_secs(120);
+
+/// `tip` is the tip just read; `height` and `ours` the block last recorded; `there` the block at that height from any source that
+/// has one, `None` if none has; `missing_for` how long none has had it.
+pub fn judge_tip(tip: u32, height: u32, ours: &str, there: Option<&str>, missing_for: Duration) -> Look {
+    match there {
+        Some(hash) if hash != ours => Look::Rollback,
+        Some(_) if tip < height => Look::Behind,
+        Some(_) => Look::Fine,
+        None if missing_for >= MISSING_BLOCK_GRACE => Look::Rollback,
+        None => Look::Behind,
+    }
 }
 
 /// How often to look at the fee coin pool. It is several chain reads, and a pool lasts many swaps.
@@ -260,6 +289,7 @@ impl Maker {
             pager: None,
             last_balance_check: None,
             low: HashMap::new(),
+            block_missing_since: None,
         })
     }
 
@@ -291,23 +321,37 @@ impl Maker {
         }
     }
 
-    /// Latch an alarm if Liquid's tip went down, or the block we last saw at a height has changed.
-    fn check_rollback(&mut self, tip: u32) -> Result<bool, String> {
+    /// Latch an alarm if the block we last saw at a height has changed, or no source has had it for `MISSING_BLOCK_GRACE`.
+    fn check_rollback(&mut self, tip: u32) -> Result<Look, String> {
         let map = |e: liq2any_maker_core::store::StoreError| e.to_string();
         if self.store.rollback().map_err(map)? {
-            return Ok(true);
+            return Ok(Look::Rollback);
         }
         if let Some((height, hash)) = self.store.last_tip().map_err(map)? {
-            let moved = tip < height || self.chain.block_hash(height)? != hash;
-            if moved {
-                self.store.set_rollback(true).map_err(map)?;
-                self.page(&[0; 32], &Page::Rollback);
-                return Ok(true);
+            let there = self.chain.block_hash_if_any(height)?;
+            let missing_for = match there {
+                Some(_) => {
+                    self.block_missing_since = None;
+                    Duration::ZERO
+                }
+                None => self.block_missing_since.get_or_insert_with(Instant::now).elapsed(),
+            };
+            match judge_tip(tip, height, &hash, there.as_deref(), missing_for) {
+                Look::Fine => {}
+                Look::Behind => {
+                    eprintln!("Liquid: the tip read is {tip}, and block {height} was seen before; waiting for the sources to catch up");
+                    return Ok(Look::Behind);
+                }
+                Look::Rollback => {
+                    self.store.set_rollback(true).map_err(map)?;
+                    self.page(&[0; 32], &Page::Rollback);
+                    return Ok(Look::Rollback);
+                }
             }
         }
         let hash = self.chain.block_hash(tip)?;
         self.store.set_last_tip(tip, &hash).map_err(map)?;
-        Ok(false)
+        Ok(Look::Fine)
     }
 
     fn maker_key(&mut self, swap_id: [u8; 32]) -> Result<LockPoint, String> {
@@ -684,7 +728,11 @@ impl Maker {
     pub fn tick(&mut self) -> Result<(), String> {
         let tip = self.chain.tip()?;
         let tip_age = now_secs().saturating_sub(self.chain.tip_time()?);
-        let rollback = self.check_rollback(tip)?;
+        let rollback = match self.check_rollback(tip)? {
+            // Nothing is decided on a chain view older than one already acted on.
+            Look::Behind => return Ok(()),
+            look => look == Look::Rollback,
+        };
         if !rollback {
             self.top_up_fee_coins();
         }
@@ -1092,6 +1140,20 @@ pub fn run(config_path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lagging_liquid_source_is_waited_for_and_a_changed_block_is_a_rollback() {
+        use super::{judge_tip, Look, MISSING_BLOCK_GRACE};
+        let none = std::time::Duration::ZERO;
+        assert_eq!(judge_tip(101, 100, "a", Some("a"), none), Look::Fine, "the tip moved on, the block is the same");
+        assert_eq!(judge_tip(100, 100, "a", Some("a"), none), Look::Fine);
+        assert_eq!(judge_tip(99, 100, "a", Some("a"), none), Look::Behind, "a source a block behind, another still has it");
+        assert_eq!(judge_tip(101, 100, "a", Some("b"), none), Look::Rollback, "another block at a height we saw");
+        assert_eq!(judge_tip(99, 100, "a", Some("b"), none), Look::Rollback, "even while behind");
+        assert_eq!(judge_tip(99, 100, "a", None, none), Look::Behind, "no source has it yet");
+        assert_eq!(judge_tip(99, 100, "a", None, MISSING_BLOCK_GRACE / 2), Look::Behind);
+        assert_eq!(judge_tip(99, 100, "a", None, MISSING_BLOCK_GRACE), Look::Rollback, "none has had it for the whole wait");
+    }
+
     use super::*;
 
     #[test]

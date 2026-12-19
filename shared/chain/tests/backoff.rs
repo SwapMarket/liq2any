@@ -143,3 +143,12 @@ fn a_transaction_is_unknown_only_when_every_source_says_so() {
     api.remember(&tx);
     assert_eq!(api.exists(&txid), Ok(false), "kept by us, unknown to the chain");
 }
+
+#[test]
+fn a_block_is_missing_only_when_every_source_says_so() {
+    let not_found = || answering("404 Not Found", "Block not found");
+    let hash = || answering("200 OK", "abc123\n");
+    assert_eq!(Esplora::http(vec![not_found(), not_found()]).block_hash_if_any(7), Ok(None), "every source: no such block");
+    assert_eq!(Esplora::http(vec![not_found(), hash()]).block_hash_if_any(7), Ok(Some("abc123".into())), "one behind, one has it");
+    assert!(Esplora::http(vec![not_found(), dead()]).block_hash_if_any(7).is_err(), "one can't be read: missing isn't known");
+}
