@@ -1056,10 +1056,15 @@ async function p2lBalance() {
 }
 
 async function phoneWallets() {
-  const page = await newPage({ width: 400, height: 800 }, (p) => p.route('**/vendor/walletconnect.js', (route) => route.abort()), true);
+  // The library is held back until the dialog is seen, then refused: refused at once, it could fail before the dialog showed,
+  // and a failure closes it (a flaky run on 2026-12-19).
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const page = await newPage({ width: 400, height: 800 }, (p) => p.route('**/vendor/walletconnect.js', async (route) => { await held; await route.abort(); }), true);
   await page.locator('.connect-wallet, #go', { hasText: 'Connect a Polygon wallet' }).first().click();
   await page.locator('dialog', { hasText: 'WalletConnect' }).waitFor({ timeout: 15000 });
   await page.screenshot({ path: path.join(shots, 'phone-wallets.png') });
+  release();
   await page.locator('dialog .btn', { hasText: 'Close' }).click().catch(() => {});
   await page.locator('dialog').waitFor({ state: 'detached', timeout: 15000 });
 
