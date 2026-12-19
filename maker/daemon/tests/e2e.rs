@@ -1981,6 +1981,16 @@ fn start_trading_maker(w: &World) -> Res<TradingMaker> {
     for _ in 0..8 {
         w.node.fund(&liquid_address, 25 * ONE_USDT, &usdt().to_string());
     }
+    // Confirmed and counted by the signer before the maker starts, so its first inventory report has them.
+    w.node.mine(1);
+    w.wait_for("the trading signer to count its coins", 90, || {
+        Ok(match client.call(&Call::TradeTerms) {
+            Ok(Reply::TradeTerms { usdt_total, lbtc_total, .. }) => {
+                (usdt_total == 8 * 25 * ONE_USDT && lbtc_total == 6 * 1_000_000).then_some(())
+            }
+            _ => None,
+        })
+    })?;
 
     let hedges = root.join("hedges.log");
     let hedge = root.join("hedge.sh");
