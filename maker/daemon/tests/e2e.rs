@@ -2052,12 +2052,16 @@ fn trade_offers_per_taker(w: &mut World) -> Res<()> {
             other => Err(format!("the maker answered {other:?}")),
         }
     };
-    // Its inventory reported at the start, as an inventory command gets it: free L-BTC and L-USDt, then all it holds of each.
-    let line = w.wait_for("the trading maker's inventory report", 30, || {
-        Ok(std::fs::read_to_string(&maker.inventory).ok().and_then(|s| s.lines().next().map(str::to_string)))
+    // Its inventory, as an inventory command gets it: free L-BTC and L-USDt, all it holds of each, then USDT0 and POL in gwei
+    // (7dd2bb9). The first report can come before its coins confirm; another follows once they change.
+    let numbers = |line: &str| -> Vec<u64> { line.split_whitespace().filter_map(|x| x.parse().ok()).collect() };
+    let line = w.wait_for("the trading maker's inventory report, with its coins", 90, || {
+        Ok(std::fs::read_to_string(&maker.inventory).ok().and_then(|s| {
+            s.lines().find(|l| numbers(l).get(2..4).is_some_and(|t| t.iter().all(|&x| x > 0))).map(str::to_string)
+        }))
     })?;
-    let n: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-    check(n.len() == 4 && n[2] > 0 && n[3] > 0 && n[0] <= n[2] && n[1] <= n[3], &format!("four amounts, each free within its total: {line}"))?;
+    let n = numbers(&line);
+    check(n.len() == 6 && n[0] <= n[2] && n[1] <= n[3], &format!("six amounts, the Liquid ones each free within its total: {line}"))?;
     let first = ask(&mut t)?;
     check(held(&mut signer)? == first.coins.len() as u64, "a firm offer holds its coins")?;
     let second = ask(&mut t)?;
