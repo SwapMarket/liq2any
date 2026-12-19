@@ -13,9 +13,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 served=$work/served bin=$work/bin
 mkdir -p "$served" "$bin"
-curl -fsSL -o "$served/SHA256SUMS.asc" \
+curl -fsSL --retry 3 --retry-all-errors -o "$served/SHA256SUMS.asc" \
   "https://github.com/ElementsProject/elements/releases/download/elements-$version/SHA256SUMS.asc"
-# Serves the last part of the URL from $served, as curl -fsSL -o FILE URL.
+# Serves the last part of the URL from $served, as curl -fsSL -o FILE URL [retry flags].
 cat > "$bin/curl" <<EOF
 #!/usr/bin/env bash
 out=\$3 url=\$4

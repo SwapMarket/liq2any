@@ -55,8 +55,9 @@ fetch() {
   file="elements-$version-$arch-linux-gnu.tar.gz"
   base="https://github.com/ElementsProject/elements/releases/download/elements-$version"
   echo "downloading Elements $version for $arch"
-  curl -fsSL -o "$work/SHA256SUMS.asc" "$base/SHA256SUMS.asc"
-  curl -fsSL -o "$work/$file" "$base/$file"
+  # A dropped connection is tried again, a few seconds apart: what arrives is checked below either way.
+  curl -fsSL -o "$work/SHA256SUMS.asc" "$base/SHA256SUMS.asc" --retry 3 --retry-all-errors
+  curl -fsSL -o "$work/$file" "$base/$file" --retry 3 --retry-all-errors
   # A clearsigned file: gpgv writes out what the signature covers, and only that is read.
   gpgv --keyring "$key" --status-fd 3 --output "$work/sums" "$work/SHA256SUMS.asc" 3>"$work/status" 2>/dev/null \
     || die "SHA256SUMS.asc isn't signed by Elements' release key, so nothing was installed"
