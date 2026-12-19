@@ -49,6 +49,8 @@ liq2sol (`~/src/liq2sol`).
 
 ## Environment
 
+- **No builds or tests on this machine** (user's decision, 2026-12-19: they filled the disk). Push, and read the `Test` workflow
+  (`.github/workflows/test.yml`); release binaries come only from `release.yml`. Ask before each push as usual.
 - The same machine and tools as liq2sol. Read liq2sol's `CLAUDE.md` "Environment notes":
   - `RUSTFLAGS` breaks wasm32 and SBF builds here;
   - never kill `elementsd` by name;

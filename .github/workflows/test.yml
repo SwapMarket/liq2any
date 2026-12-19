@@ -1,0 +1,158 @@
+# Every test, on GitHub's machines rather than a developer's (the user's decision, 2026-12-19: local builds filled the disk). On
+# each push to main, and by hand. Actions are pinned to exact commits. Release binaries are built only by release.yml, on a tag.
+name: Test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Only the end-to-end scenarios whose name contains this'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.99.1
+  FOUNDRY_VERSION: v1.5.1
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Every crate's own tests. The calldata checks against cast run, since Foundry is here.
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - name: Install the Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+      - name: Test the WebAssembly's exports natively
+        working-directory: client/wasm
+        run: cargo test --locked
+
+  # The escrow's Foundry tests. The fork test skips without POLYGON_RPC.
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - name: Test the escrow
+        working-directory: contracts/polygon
+        run: forge test
+
+  # The page's own tests, in Node.
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: node --test client/test/*.test.mjs
+
+  # The real daemon and signer against a regtest Liquid node and anvil (maker/daemon/tests/e2e.rs), with Elements' own signed
+  # release, checked by deploy/install-elements.sh. The browser scenarios run in the next job.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - name: Install the Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Fetch Elements
+        run: deploy/install-elements.sh --fetch-only "$RUNNER_TEMP/elements"
+      - name: Build
+        run: cargo build --locked
+      - name: Run the swaps
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          bin="$RUNNER_TEMP/elements/bin"
+          ELEMENTSD="$bin/elementsd" ELEMENTS_CLI="$bin/elements-cli" \
+            cargo test --locked -p liq2any-maker --test e2e -- --ignored --nocapture
+
+  # The page in a real browser against the daemon (client/test/drive.mjs). The WebAssembly is the one the deploy's two builds
+  # agreed on, when its sources haven't changed since; otherwise it is built here the same way.
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install the Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Reuse a WebAssembly both builds agreed on
+        id: wasm
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: verified-wasm
+          key: wasm-verified-${{ hashFiles('client/wasm/**', 'contracts/swapkey/**', 'shared/chain/**', 'shared/rfq/**', 'client/reproducible/Dockerfile', 'client/reproducible/build-inside.sh') }}
+      - name: Reuse the toolchain image
+        id: image
+        if: steps.wasm.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /tmp/page-builder.tar
+          key: page-builder-${{ hashFiles('client/reproducible/Dockerfile', 'client/reproducible/build-inside.sh', 'client/wasm/Cargo.lock') }}
+      - name: Load it
+        if: steps.wasm.outputs.cache-hit != 'true' && steps.image.outputs.cache-hit == 'true'
+        run: docker load -i /tmp/page-builder.tar
+      - name: Build the WebAssembly
+        if: steps.wasm.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-page.sh "$GITHUB_SHA" "$RUNNER_TEMP/site"
+          cp -r "$RUNNER_TEMP/site/wasm" verified-wasm
+      - name: Put it in the page
+        run: rm -rf client/site/wasm && cp -r verified-wasm client/site/wasm
+      - name: Install the browser and the test's libraries
+        working-directory: client
+        run: |
+          npm ci
+          npx playwright-core install --with-deps chromium-headless-shell
+      - name: Fetch Elements
+        run: deploy/install-elements.sh --fetch-only "$RUNNER_TEMP/elements"
+      - name: Build
+        run: cargo build --locked
+      - name: Drive the page
+        run: |
+          bin="$RUNNER_TEMP/elements/bin"
+          CLIENT_TEST=1 SCENARIO=browser ELEMENTSD="$bin/elementsd" ELEMENTS_CLI="$bin/elements-cli" \
+            cargo test --locked -p liq2any-maker --test e2e -- --ignored --nocapture
