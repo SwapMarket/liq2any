@@ -87,7 +87,7 @@ function coinPill(name) {
 }
 
 // ---- Onward legs, beyond Polygon (design section 6.7): mainnet only, since USDT0 and NEAR Intents exist only there ----
-const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], polUsd: null, trxUsd: null, solUsd: null, leg: null, pending: null, timer: null };
+const onward = { ready: NETWORK.name === 'mainnet', oneclickUsable: false, oneclickBad: [], gasUsd: {}, polUsd: null, trxUsd: null, solUsd: null, leg: null, pending: null, timer: null };
 // The last choice, if it is still on the list.
 if (onward.ready && settings.target && R.target(settings.target).id === settings.target) ui.target = settings.target;
 if (onward.ready && settings.source && R.SOURCES.some((t) => t.id === settings.source)) ui.source = settings.source;
@@ -101,7 +101,7 @@ async function loadOneclick() {
   try {
     const list = await OC.tokens();
     const checked = R.checkOneclickList(list);
-    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null, solUsd: list.find((x) => x.assetId === 'nep141:sol.omft.near')?.price ?? null });
+    Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, gasUsd: { ETH: list.find((x) => x.assetId === 'nep141:eth.omft.near')?.price, AVAX: list.find((x) => x.assetId === 'nep141:avax.omdep.near')?.price }, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null, solUsd: list.find((x) => x.assetId === 'nep141:sol.omft.near')?.price ?? null });
     if (checked.bad.length) log('warn', `NEAR Intents' list no longer matches for ${checked.bad.join(', ')}, so those aren't offered through it`);
   } catch (e) {
     log('warn', `NEAR Intents' list: ${e.message}`);
@@ -119,7 +119,7 @@ const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd });
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd, gasUsd: onward.gasUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -228,18 +228,22 @@ function pickTarget() {
   const dialog = h('dialog', { class: 'picker' });
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => { close(); pickToken('to', id); };
-  // Each route by name, a custodial one marked in red; a target only a custodial route reaches gets a red edge too.
+  // Each route by name, a custodial one marked in red; a target only a custodial route reaches gets a red edge too. Sending from
+  // another chain, the routes from there, as the form will quote them.
   const custodial = (text) => h('span', { class: 'custodial' }, text);
-  const via = (t) => (t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
+  const from = crossFrom();
+  const via = (t) => (from && t !== R.HERE ? crossVia(from, t) : t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
     : [[t.eid && 'USDT0 bridge', t.mesh && 'USDT0 bridge + Legacy Mesh', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
       custodialVia(t, R.nonCustodialRoute(t), !!t.oneclick, !!t.relay)].flat().filter(Boolean));
-  const item = (t) => h('button', { class: `pick-item${currentPair().to === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
+  const ok = (t) => (from && t !== R.HERE ? crossKinds(from, t).length > 0 : reachable(t));
+  const onlyCustodial = (t) => t !== R.HERE && (from ? crossKinds(from, t).every((k) => CROSS_CUSTODIAL.has(k)) : !R.nonCustodialRoute(t));
+  const item = (t) => h('button', { class: `pick-item${currentPair().to === t.id ? ' on' : ''}${onlyCustodial(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !ok(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
-    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : reachable(t) ? via(t) : 'Not reachable now'));
-  // In each group, targets a route without custody reaches come first; the order is otherwise kept.
-  const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
-    [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialRoute(a)) - Number(b !== R.HERE && !R.nonCustodialRoute(b))).map(item))];
+    h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : ok(t) ? via(t) : 'Not reachable now'));
+  // In each group, targets a route without custody reaches come first; the order is otherwise kept. Not the token sent itself.
+  const group = (title, list) => (list = list.filter((t) => t.id !== from?.id)).length && [h('h4', {}, title), h('div', { class: 'pick-list' },
+    [...list].sort((a, b) => Number(onlyCustodial(a)) - Number(onlyCustodial(b))).map(item))];
   dialog.append(...(!onward.ready ? [h('h3', {}, 'You receive'), hubGroups('to', close), h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close')] : [
     h('h3', {}, 'You receive'),
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. Anything else is a second step from that wallet, through a bridge you trust instead.'),
@@ -261,6 +265,25 @@ function pickTarget() {
   dialog.showModal();
 }
 
+// Across chains (no Polygon or Liquid on either side): the token sent from, while the target picker is open, or null.
+function crossFrom() {
+  if (!onward.ready || ui.trade || !settings.noLiquid) return null;
+  const from = currentPair().from;
+  return ['here', 'liquid', 'lbtc'].includes(from) ? null : R.SOURCES.find((x) => x.id === from) ?? null;
+}
+const CROSS_CUSTODIAL = new Set(['relay-cross', 'oneclick-cross']);
+const crossKinds = (src, t) => X.crossRoutes(src, t, onward);
+// The routes across chains a pair has, by name, as the form lists them: custodial ones in red, after those without custody. Two
+// legs aren't named where one hop without custody exists: they take longer and seldom pay more, so the form mostly leaves them out.
+function crossVia(src, t) {
+  const all = crossKinds(src, t);
+  const kinds = all.some((k) => k !== 'two' && !CROSS_CUSTODIAL.has(k)) ? all.filter((k) => k !== 'two') : all;
+  const name = (k) => (k === 'two' ? 'two legs through Polygon' : R.ROUTE_NAMES[k]);
+  const own = kinds.filter((k) => !CROSS_CUSTODIAL.has(k)).map(name).join(', ');
+  const red = kinds.filter((k) => CROSS_CUSTODIAL.has(k)).map(name).join(' or ');
+  return [own, red && (own ? [' ', h('span', { class: 'or-alt' }, 'or ', h('span', { class: 'custodial' }, red))] : h('span', { class: 'custodial' }, red))].flat().filter(Boolean);
+}
+
 // A picker's custodial routes, in red: after the routes without custody as an alternative, or alone.
 function custodialVia(t, after, near, relay) {
   const names = [near && 'NEAR Intents', relay && 'Relay'].filter(Boolean).join(' or ');
@@ -278,15 +301,20 @@ function pickSource() {
   const close = () => { dialog.close(); dialog.remove(); };
   const choose = (id) => { close(); pickToken('from', id); };
   const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'USDT0 bridge' : t.meshIn ? 'Legacy Mesh + USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
+  // Sending across chains, the routes from each to the token received, as the form will quote them; a source with none to it says so.
+  const to = crossing() ? R.target(ui.cross) : null;
+  const kinds = (t) => (to && t !== R.HERE ? crossKinds(t, to) : null);
   // The alternative kept whole, so it wraps to a line of its own rather than splitting.
-  const via = (t) => [own(t), custodialVia(t, !!own(t), !!t.oneclick && !R.ONECLICK_PAYS_ONLY.has(t.id), !!R.relayInFrom(t))].flat().filter(Boolean);
-  const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
+  const via = (t) => (kinds(t) ? (kinds(t).length ? crossVia(t, to) : `No route to ${R.label(to)}`)
+    : [own(t), custodialVia(t, !!own(t), !!t.oneclick && !R.ONECLICK_PAYS_ONLY.has(t.id), !!R.relayInFrom(t))].flat().filter(Boolean));
+  const onlyCustodial = (t) => t !== R.HERE && (kinds(t) ? kinds(t).every((k) => CROSS_CUSTODIAL.has(k)) : !R.nonCustodialSource(t));
+  const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${onlyCustodial(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t), heldLine(t)),
     h('small', {}, t === R.HERE ? h('span', { class: 'good-text' }, 'Atomic swap') : sourceReachable(t) ? via(t) : 'Not reachable now'));
   // Sources a route without custody brings in come first in each group.
-  const group = (title, list) => list.length && [h('h4', {}, title), h('div', { class: 'pick-list' },
-    [...list].sort((a, b) => Number(a !== R.HERE && !R.nonCustodialSource(a)) - Number(b !== R.HERE && !R.nonCustodialSource(b))).map(item))];
+  const group = (title, list) => (list = list.filter((t) => t.id !== to?.id)).length && [h('h4', {}, title), h('div', { class: 'pick-list' },
+    [...list].sort((a, b) => Number(onlyCustodial(a)) - Number(onlyCustodial(b))).map(item))];
   dialog.append(...(!onward.ready ? [h('h3', {}, 'You send'), hubGroups('from', close), h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close')] : [
     h('h3', {}, 'You send'),
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge, Tether\'s Legacy Mesh or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
@@ -2622,7 +2650,7 @@ function sourceRateOf(src) {
     sourceRates.set(src.id, entry);
     const amount = 1_000_000_000n;
     R.quoteInbound(src, amount.toString(), R.STAND_IN.evm, R.STAND_IN[src.format] ?? null, legDeps())
-      .then((q) => { const best = q.options.find((o) => !R.CUSTODIAL.has(o.route)) ?? q.options[0]; if (best) entry.value = { out: best.out, in: amount }; }, () => {})
+      .then((q) => { const best = q.options[0]; if (best) entry.value = { out: best.out, in: amount }; }, () => {})
       .finally(() => { entry.reading = false; entry.at = Date.now(); if (form.el.isConnected) updateForm(); });
   }
   return sourceRates.get(src.id).value;
@@ -2658,7 +2686,7 @@ function updateForm() {
   const refundQuote = refundTo || (inbound ? R.STAND_IN[src.format] ?? '' : '');
   if (inbound && srcAmount > 0n && refundQuote && !refundProblem) quoteInboundSoon(src, srcAmount, refundQuote);
   const inQuote = inbound && onward.inbound?.key === `${src.id}|${srcAmount}|${refundQuote}|${wallet?.address ?? R.STAND_IN.evm}` ? onward.inbound : null;
-  // The route in chosen from the alternatives, or the first: one without custody, else the most arriving.
+  // The route in chosen from the alternatives, or the first, the cheapest.
   const inBest = inQuote?.options.find((o) => o.route === ui.inRoute) ?? inQuote?.options[0];
   // Only NEAR Intents refunds to an address on the source chain; a route without custody stays in the taker's own wallet.
   const needsRefund = inbound && !!src.oneclick && (!inBest || inBest.route === 'oneclick');
@@ -2695,7 +2723,7 @@ function updateForm() {
   if (onwards && filled && quoteTo && !recipientProblem) quoteLegSoon(t, legAmount, quoteTo);
   const legKey = `${t.id}|${legAmount}|${quoteTo}|${wallet?.address ?? ''}`;
   const leg = onwards && onward.leg?.key === legKey ? onward.leg : null;
-  // The route chosen from the alternatives, or the first: one without custody, else the best payout.
+  // The route chosen from the alternatives, or the first, the cheapest.
   const best = leg?.options.find((o) => o.route === ui.route) ?? leg?.options[0];
   // The step on from Polygon is sent by this wallet, which pays the bridge's fee in POL; the maker's POL covers only the claim. So a
   // wallet short of it is told before the swap, not after (the user's decision, 2026-12-01). Routes that take their cut from the amount
@@ -2985,6 +3013,10 @@ function updateCrossForm() {
   const { src, t, amount, ownRecipient, recipient, recipientProblem, ownRefund, refundTo, refundProblem, quoteTo, quoteRefund, q, best } = crossState();
   const hasAmount = amount > 0n;
   if (hasAmount && quoteTo) quoteCrossSoon(src, t, amount, quoteTo, quoteRefund);
+  // Before an amount, the routes as the form will offer them, quoted for a nominal 100, so the list doesn't change once one is typed.
+  const nominal = 100n * 10n ** BigInt(src.oneclick?.decimals ?? 6);
+  if (!hasAmount && quoteTo) quoteCrossSoon(src, t, nominal, quoteTo, quoteRefund);
+  const preview = !hasAmount && onward.cross?.key === crossKey(src, t, nominal, quoteTo, quoteRefund) ? onward.cross : null;
   const custodial = !!best && X.isCustodial(best);
   const needsRefund = best?.route === 'oneclick-cross';
   // Straight and two legs are sent by this wallet on the source chain: no more than it holds, with gas there for the fee.
@@ -3040,9 +3072,11 @@ function updateCrossForm() {
   const kinds = X.crossRoutes(src, t, onward);
   const eurShown = !best || !hasAmount || (src.token === 'EURC') === (t.token === 'EURC') ? null
     : src.token === 'EURC' ? eurRate(best.out, best.decimals ?? 6, amount) : eurRate(amount, src.oneclick?.decimals ?? 6, best.out);
-  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
-    kinds.length ? kinds.map((k, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'Routes'), h('dd', {}, h('span', { class: k === 'oneclick-cross' || k === 'relay-cross' ? 'custodial' : '' }, R.ROUTE_NAMES[k]))))
-      : h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`)))
+  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${q?.errors.join()}|${preview?.options.map((o) => `${o.id}${o.out}`).join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
+    !kinds.length ? h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`))
+      : !preview ? h('div', { class: 'leg-other' }, h('dt', {}, 'Routes'), h('dd', {}, `Quoting them for 100 ${src.token}…`))
+      : preview.options.length ? preview.options.map((o, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'For 100'), h('dd', {}, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))
+      : h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, preview.errors[0] ?? 'None now')))
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.

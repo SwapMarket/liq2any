@@ -1,5 +1,5 @@
 // Any to any, with no Liquid step (design section 6.8, decision P16): a token on one chain to a token on another, neither of them
-// L-USDt or USDT0 on Polygon. These kinds of route, each quoted, ranked straight first, then two legs, then custodial:
+// L-USDt or USDT0 on Polygon. These kinds of route, each quoted, ranked cheapest first:
 // - straight: the taker's wallet sends USDT0 from its chain straight to the target's through USDT0's own OFTs, one transaction;
 // - two: a way in to the taker's own Polygon wallet, then a way out of it, as two legs: every pair of them that quotes;
 // - base-bridge: Base's own bridge, from Ethereum's USDT to Base's bridged USDT, one deposit from the taker's wallet;
@@ -26,7 +26,7 @@ export async function quoteStraight(src, t, amount, recipient, deps) {
   if (!(await hasPeer(src, t, deps.reader))) throw new Error(`USDT0 on ${src.name} has no route straight to ${t.name}`);
   const r = await deps.reader(src.oftIn).call(src.oftIn.oft, deps.W.build_oft_quote_call(t.eid, recipient, amount.toString()));
   const fee = BigInt(`0x${String(r).replace(/^0x/, '').slice(0, 64) || '0'}`);
-  return { route: 'straight', out: BigInt(amount), decimals: 6, secs: 1200, nativeFee: fee, feeText: `${(Number(fee) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 3 })} ${src.oftIn.symbol} for the bridge` };
+  return { route: 'straight', out: BigInt(amount), decimals: 6, secs: 1200, nativeFee: fee, feeUsd: R.gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd), feeText: `${(Number(fee) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 3 })} ${src.oftIn.symbol} for the bridge` };
 }
 
 // ---- Straight through CCTP (design section 6.8): USDC burned on the source chain, Circle's forwarding minting it to the recipient on
@@ -160,7 +160,10 @@ export async function quoteRelayCross(src, t, amount, owner, recipient, { relay 
 // minted to the recipient by Base's L2StandardBridge. Read 2026-12-22: version 2.8.0, not paused, its otherBridge 0x42…10, holding
 // 25,831,694.81 USDT for this pair (deposits(USDT, Base USDT)), with Base's USDT's l1Token() Ethereum's USDT and l2Bridge() 0x42…10;
 // about 15 deposits of it in the last 10,000 Ethereum blocks, one of them (Relay's solver, Ethereum block 26688821) minted on Base 173
-// seconds after its block. No fee beyond gas on Ethereum; going back takes the bridge's 7-day withdrawal, which the page doesn't do.
+// seconds after its block. No fee beyond gas on Ethereum. Going back is a withdrawal the page doesn't do: a burn on Base, a proof on
+// Ethereum against one of Base's dispute games (type 621, one every 6,000 Base blocks), then, at least a day later
+// (OptimismPortal 6.0.1's proofMaturityDelaySeconds, 86400, read 2026-12-22) and once the game resolves, the release. How long
+// those games take to resolve is UNVERIFIED: games 2.7 days old were still in progress on 2026-12-22.
 export const BASE_BRIDGE = {
   l1: '0x3154Cf16ccdb4C6d922629664174b904d80F2C35',
   l2: '0x4200000000000000000000000000000000000010',
@@ -196,19 +199,18 @@ export function findBaseMint(logs, owner, recipient, amount) {
 // One name per route a pair offers, for choosing it: two legs are named by both.
 export const routeId = (o) => (o.route === 'two' ? `two:${o.first.route}:${o.then.route}` : o.route);
 
-// What a route costs in dollars beyond the amount, where known: for two legs, the way in's own (TRX for the mesh, say) and the way
-// out's POL, at `polUsd`.
-const feeUsd = (o, polUsd) => (o.route !== 'two' ? 0
-  : (o.first.feeUsd ?? 0) + (o.then.feeWei > 0n && polUsd ? (Number(o.then.feeWei) / 1e18) * polUsd : 0));
-const STRAIGHT = new Set(['cow-same', 'straight', 'cctp-straight', 'base-bridge']);
+// What a route costs in dollars beyond the amount, where known: its own fee (USDT0's bridge fee in the source chain's gas, say), and
+// for two legs the way in's (TRX for the mesh, ETH for USDT0's bridge) and the way out's POL, at `polUsd`.
+const feeUsd = (o, polUsd) => (o.route !== 'two' ? (o.feeUsd ?? 0)
+  : (o.first.feeUsd ?? 0) + (o.then.feeUsd ?? 0) + (o.then.feeWei > 0n && polUsd ? (Number(o.then.feeWei) / 1e18) * polUsd : 0));
 export const isCustodial = (o) => o.route === 'oneclick-cross' || !!o.custodial;
 
-// Straight, then two legs, then custodial (the user's decision, 2026-12-10). A route without custody whose fee, where known, is more
-// than what arrives ranks with the custodial ones. Within a rank, the most arriving less that fee.
+// Cheapest first (the user's decision, 2026-12-23, replacing straight, then two legs, then custodial): the most arriving less the
+// fees known in dollars. Where equal, one without custody first, then one leg before two.
 export function rankCross(options, polUsd) {
   const worth = (o) => Number(o.out) / 10 ** (o.decimals ?? 6) - feeUsd(o, polUsd);
-  const rank = (o) => (isCustodial(o) || feeUsd(o, polUsd) > Number(o.out) / 10 ** (o.decimals ?? 6) ? 2 : STRAIGHT.has(o.route) ? 0 : 1);
-  return [...options].sort((a, b) => rank(a) - rank(b) || worth(b) - worth(a));
+  const tie = (o) => Number(isCustodial(o)) * 2 + (o.route === 'two' ? 1 : 0);
+  return [...options].sort((a, b) => worth(b) - worth(a) || tie(a) - tie(b));
 }
 
 // Leaves out a route another beats on every count (the user's decision, 2026-12-22): one paying at least as much, less any fee
@@ -263,7 +265,7 @@ R.ROUTE_NAMES.straight = 'USDT0 bridge, straight';
 R.ROUTE_NAMES['oneclick-cross'] = 'NEAR Intents';
 R.ROUTE_NAMES['relay-cross'] = 'Relay';
 R.ROUTE_NAMES['base-bridge'] = 'Base\'s own bridge';
-R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, in 7 days. Nothing passes through Polygon, and the maker isn\'t involved.';
+R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, a withdrawal of at least a day that this page doesn\'t do. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.TRUST['relay-cross'] = 'Custodial: Relay holds your funds in flight. Your wallet on this chain approves exactly the amount to Relay\'s depository and deposits it for this order, and Relay\'s solver pays the recipient on the other chain. Only Relay can release what its depository holds, so its quote, and a refund to your wallet if it isn\'t filled, are Relay\'s promise, not enforced on chain. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cctp-straight'] = 'Circle\'s CCTP, straight';
 R.TRUST['cctp-straight'] = 'Without custody: your wallet swaps it for USDC on this chain if it isn\'t USDC already, with a minimum (on Uniswap, or for EURC a gasless CoW order), then burns the USDC with Circle\'s CCTP, and Circle mints it on the other chain, keeping a fee: to the recipient, or for EURC to your own wallet there, which then swaps it for EURC with at most 0.5% slippage. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';

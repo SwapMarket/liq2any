@@ -205,14 +205,16 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   return { options: ok, errors, mins };
 }
 
-// Sorts routes' quotes best first. A route without custody first, whatever a custodial one would pay more, unless its fee costs more
-// than what arrives (the user's decision, 2026-11-30): then it ranks with the custodial ones. Within a rank, the most worth in dollars:
-// amounts in their own decimals less the POL fee at `polUsd` when known (else fees only break ties).
+// A fee paid in a chain's gas token, in dollars at `gasUsd[symbol]`, or undefined where that price isn't known.
+export const gasFeeUsd = (wei, symbol, gasUsd) => (gasUsd?.[symbol] ? (Number(wei) / 1e18) * gasUsd[symbol] : undefined);
+
+// Sorts routes' quotes cheapest first (the user's decision, 2026-12-23, replacing a route without custody first): the most worth in
+// dollars, amounts in their own decimals less the fees known in dollars, the POL fee at `polUsd` and any other (`feeUsd`). Where
+// equal, one without custody first, then the smaller POL fee.
 export function rankLegs(options, polUsd) {
-  const feeUsd = (o) => (polUsd ? Number(o.feeWei) / 1e18 * polUsd : 0);
-  const worth = (o) => Number(o.out) / 10 ** o.decimals - feeUsd(o);
-  const last = (o) => Number(CUSTODIAL.has(o.route) || feeUsd(o) > Number(o.out) / 10 ** o.decimals);
-  return options.sort((a, b) => last(a) - last(b) || worth(b) - worth(a) || Number(a.feeWei - b.feeWei));
+  const feeUsd = (o) => (polUsd ? Number(o.feeWei ?? 0n) / 1e18 * polUsd : 0) + (o.feeUsd ?? 0);
+  const worth = (o) => Number(o.out) / 10 ** (o.decimals ?? 6) - feeUsd(o);
+  return options.sort((a, b) => worth(b) - worth(a) || Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)) || Number((a.feeWei ?? 0n) - (b.feeWei ?? 0n)));
 }
 
 // ---- Following a bridge leg: LayerZero Scan, from sol2tron's mesh.js (AGPL-3.0) ----
@@ -528,7 +530,7 @@ async function quoteRelayIn(src, amount, recipient, { relay }) {
   return { route: 'relay-in', ...relay.estimate(await relay.quote(req)) };
 }
 
-// Every route's quote into Polygon, a route without custody first, then the most USDT0 arriving.
+// Every route's quote into Polygon, cheapest first.
 export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const tries = [];
   if (src.cctpIn) tries.push(quoteCctpIn(src, BigInt(amount), recipient, deps));
@@ -540,11 +542,9 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const settled = await Promise.allSettled(tries);
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
-  // As for a leg out: a route without custody first, unless its fee in dollars, where known, is more than what arrives; then by
-  // what arrives less that fee.
+  // As for a leg out: cheapest first, by what arrives less its fee in dollars where known; where equal, one without custody first.
   const worth = (o) => Number(o.out) / 1e6 - (o.feeUsd ?? 0);
-  const last = (o) => Number(CUSTODIAL.has(o.route) || (o.feeUsd ?? 0) > Number(o.out) / 1e6);
-  options.sort((a, b) => last(a) - last(b) || worth(b) - worth(a));
+  options.sort((a, b) => worth(b) - worth(a) || Number(CUSTODIAL.has(a.route)) - Number(CUSTODIAL.has(b.route)));
   // What each route keeps, in the token sent, where it is a dollar coin (not EURC) with USDT0's six decimals.
   if (src.token !== 'EURC' && (src.oneclick?.decimals ?? 6) === 6) for (const o of options) if (BigInt(amount) > o.out) o.kept = { units: BigInt(amount) - o.out, token: src.token };
   return { options, errors, mins: settled.filter((r) => r.status === 'rejected' && r.reason?.min).map((r) => r.reason.min) };
@@ -599,7 +599,7 @@ export async function quoteUsdt0In(src, amount, owner, deps) {
   const r = await deps.reader(src.oftIn).call(src.oftIn.oft, deps.W.build_oft_quote_call(POLYGON_EID, owner, amount.toString()));
   const fee = word0(r);
   const feeText = `${(Number(fee) / 1e18).toPrecision(3)} ${src.oftIn.symbol} for the bridge`;
-  return { route: 'usdt0-in', out: BigInt(amount), secs: 1200, nativeFee: fee, feeText };
+  return { route: 'usdt0-in', out: BigInt(amount), secs: 1200, nativeFee: fee, feeText, feeUsd: gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd) };
 }
 export { POLYGON_EID };
 

@@ -46,12 +46,12 @@ test('peers(eid) is the selector and the endpoint id as one word', () => {
   assert.equal(peersCall(30111), `0xbb0b6a53${'0'.repeat(59)}0759f`);
 });
 
-test('between two USDT0 chains: straight first, then NEAR Intents', async () => {
+test('between two USDT0 chains: cheapest first, NEAR Intents paying more ahead of straight', async () => {
   const d = deps({ near: 100_500_000n });
   const { options } = await quoteCross(arb, op, 100_000_000n, { owner: OWNER, recipient: OWNER, refundTo: OWNER }, d);
-  assert.deepEqual(options.map((o) => o.route), ['straight', 'oneclick-cross'], 'custodial last, even paying more; two legs paying no more than straight left out');
-  assert.equal(options[0].out, 100_000_000n);
-  assert.equal(options[0].nativeFee, 10n ** 14n);
+  assert.deepEqual(options.map((o) => o.route), ['oneclick-cross', 'straight'], 'cheapest first, custody or not; two legs paying no more than straight left out');
+  assert.equal(options[1].out, 100_000_000n);
+  assert.equal(options[1].nativeFee, 10n ** 14n);
   assert.ok(d.seen.calls.includes(peersCall(op.eid)), 'the peer is read before the quote');
   assert.equal(d.seen.near[0].origin, arb.oneclick.id);
   assert.equal(d.seen.near[0].destination, op.oneclick.id);
@@ -87,7 +87,7 @@ test('without a refund address, or with NEAR Intents unusable, it isn\'t asked',
   assert.equal(d.seen.near.length, 0);
 });
 
-test('two legs whose POL fee is more than arrives rank with the custodial routes', () => {
+test('two legs rank by what arrives less their fees in dollars', () => {
   const two = { route: 'two', out: 1_000_000n, decimals: 6, first: {}, then: { feeWei: 20n * 10n ** 18n } };
   const near = { route: 'oneclick-cross', out: 900_000n, decimals: 6 };
   // $2 of POL to deliver $1: worth -$1 against NEAR Intents' $0.90.
@@ -95,7 +95,7 @@ test('two legs whose POL fee is more than arrives rank with the custodial routes
   // The way in's own fee counts too: $1.50 of TRX on $1.
   const mesh = { route: 'two', out: 1_000_000n, decimals: 6, first: { feeUsd: 1.5 }, then: { feeWei: 0n } };
   assert.deepEqual(rankCross([mesh, near], 0.1).map((o) => o.route), ['oneclick-cross', 'two']);
-  // Without a POL price the rule can't apply, and no custody comes first.
+  // Without a POL price that fee can't count.
   assert.deepEqual(rankCross([near, two], null).map((o) => o.route), ['two', 'oneclick-cross']);
 });
 
@@ -143,9 +143,20 @@ test('USDT on Ethereum to USDC on Base: the swap, then Circle\'s fee, and what i
   assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'two', 'relay-cross', 'oneclick-cross']);
 });
 
-test('straight through CCTP ranks with straight USDT0, ahead of two legs', () => {
-  const ranked = rankCross([{ route: 'two', out: 999n, first: {}, then: { feeWei: 0n } }, { route: 'cctp-straight', out: 998n }], 0.1);
-  assert.deepEqual(ranked.map((o) => o.route), ['cctp-straight', 'two']);
+test('cheapest first, whatever the kind: two legs paying more go ahead of straight through CCTP; where equal, one leg first', () => {
+  const ranked = rankCross([{ route: 'cctp-straight', out: 998n }, { route: 'two', out: 999n, first: {}, then: { feeWei: 0n } }], 0.1);
+  assert.deepEqual(ranked.map((o) => o.route), ['two', 'cctp-straight']);
+  const equal = rankCross([{ route: 'two', out: 998n, first: {}, then: { feeWei: 0n } }, { route: 'cctp-straight', out: 998n }], 0.1);
+  assert.deepEqual(equal.map((o) => o.route), ['cctp-straight', 'two']);
+  const custody = rankCross([{ route: 'relay-cross', out: 998n, custodial: true }, { route: 'two', out: 998n, first: {}, then: { feeWei: 0n } }], 0.1);
+  assert.deepEqual(custody.map((o) => o.route), ['two', 'relay-cross'], 'where equal, without custody first');
+});
+
+test('a fee paid in the source chain\'s gas counts in dollars where its price is known', () => {
+  const straight = { route: 'straight', out: 1_000_000_000n, decimals: 6, feeUsd: 2.5 };
+  const relay = { route: 'relay-cross', out: 998_000_000n, decimals: 6, custodial: true };
+  assert.deepEqual(rankCross([straight, relay], 0.1).map((o) => o.route), ['relay-cross', 'straight'], '$997.50 against $998');
+  assert.deepEqual(rankCross([{ ...straight, feeUsd: undefined }, relay], 0.1).map((o) => o.route), ['straight', 'relay-cross']);
 });
 
 test('straight through CCTP with EURC: sold first, bought last, or both', () => {
@@ -225,7 +236,7 @@ test('a swap on one chain: the quote asks CoW for the pair, paid to the recipien
   const g = await quoteSameChain(src('usdc-base'), target('eurc-base'), 1_000_000_000n, deps, { owner: OWNER, recipient: RECIPIENT });
   assert.equal(g.permit, true);
   assert.ok(seen[1].appData.includes('0xd505accf'), 'a permit hook, stood in for the quote');
-  // Ranked with the straight routes, ahead of two legs that pay more.
+  // Cheapest first: ahead of two legs that pay less.
   assert.deepEqual(rankCross([{ route: 'two', out: 1000n, first: {}, then: { feeWei: 0n } }, o], 0.1).map((x) => x.route), ['cow-same', 'two']);
 });
 
@@ -276,12 +287,12 @@ test('two legs: a way out that fails for one way in leaves the others', async ()
 
 // ---- Base's own bridge, Ethereum's USDT to Base's bridged USDT ----
 
-test('Base\'s bridge: offered only from Ethereum\'s USDT to Base\'s, and first, as a route without custody', () => {
+test('Base\'s bridge: offered only from Ethereum\'s USDT to Base\'s, and ranked by what arrives', () => {
   assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdt-base'), { oneclickUsable: true }), ['base-bridge', 'two', 'relay-cross']);
-  assert.ok(!crossRoutes(src('usdt-base'), target('usdt-eth'), { oneclickUsable: true }).includes('base-bridge'), 'back takes 7 days: not offered');
+  assert.ok(!crossRoutes(src('usdt-base'), target('usdt-eth'), { oneclickUsable: true }).includes('base-bridge'), 'the way back is a withdrawal of a day or more: not offered');
   assert.ok(!crossRoutes(src('usdc-eth'), target('usdt-base'), { oneclickUsable: true }).includes('base-bridge'));
   const ranked = rankCross([{ route: 'relay-cross', out: 999_900_000n, custodial: true }, { route: 'two', out: 999_950_000n, first: {}, then: { feeWei: 0n } }, { route: 'base-bridge', out: 999_000_000n }], 0.1);
-  assert.deepEqual(ranked.map((o) => o.route), ['base-bridge', 'two', 'relay-cross']);
+  assert.deepEqual(ranked.map((o) => o.route), ['two', 'relay-cross', 'base-bridge']);
 });
 
 test('Base\'s bridge: the deposit is depositERC20To byte for byte, as cast encodes it', () => {
