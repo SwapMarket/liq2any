@@ -6,6 +6,7 @@ import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan
 import * as R from './routes.js';
 import * as X from './cross.js';
 import * as OC from './oneclick.js';
+import * as RL from './relayapi.js';
 import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
 import { Relays } from './relay.js';
@@ -111,14 +112,14 @@ async function loadOneclick() {
 const tokenIcon = (t) => (t === R.HERE ? 'polygon.svg' : t.token === 'USDC' ? 'usdc.svg' : t.token === 'EURC' ? 'eurc.svg' : 'tether.svg');
 // Reachable now: a route without custody always, NEAR Intents once its list checked out.
 const reachable = (t) => t === R.HERE || R.nonCustodialRoute(t) || (t.oneclick && onward.oneclickUsable && !onward.oneclickBad.includes(t.id))
-  || !!t.eurc;
+  || !!t.eurc || !!t.relay;
 // Readers for the chains EURC is swapped on, one each, made when first needed.
 const destReaders = new Map();
 const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd });
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -231,7 +232,7 @@ function pickTarget() {
   const custodial = (text) => h('span', { class: 'custodial' }, text);
   const via = (t) => (t.eurc ? [`Uniswap, CCTP and a swap on ${t.name}`]
     : [[t.eid && 'USDT0 bridge', t.mesh && 'USDT0 bridge + Legacy Mesh', t.cctp !== undefined && 'Uniswap and CCTP', t.token === 'USDC' && t.chain === 'pol' && 'Uniswap'].filter(Boolean).join(' or '),
-      t.oneclick && (R.nonCustodialRoute(t) ? [' ', h('span', { class: 'or-alt' }, 'or ', custodial('NEAR Intents'))] : custodial('NEAR Intents'))].flat().filter(Boolean));
+      custodialVia(t, R.nonCustodialRoute(t), !!t.oneclick, !!t.relay)].flat().filter(Boolean));
   const item = (t) => h('button', { class: `pick-item${currentPair().to === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialRoute(t) ? ' only-custodial' : ''}`, type: 'button', 'data-target': t.id, disabled: !reachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t)),
@@ -244,10 +245,11 @@ function pickTarget() {
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. Anything else is a second step from that wallet, through a bridge you trust instead.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     hubGroups('to', close),
-    group('USDT, issued by Tether', R.TARGETS.filter((t) => t.token === 'USDT')),
+    group('USDT, issued by Tether', R.TARGETS.filter((t) => t.token === 'USDT' && !t.bridged)),
     group('USDT0 on other chains', R.TARGETS.filter((t) => t.token === 'USDT0')),
     group('USDC, issued by Circle', R.TARGETS.filter((t) => t.token === 'USDC')),
     group('EURC, issued by Circle', R.TARGETS.filter((t) => t.token === 'EURC')),
+    group('USDT bridged by others', R.TARGETS.filter((t) => t.token === 'USDT' && t.bridged)),
     h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
   ]).flat().filter(Boolean));
   // A click outside the list closes it, choosing nothing. Clicks on the dialog's own padding land on it too, so the box decides.
@@ -259,9 +261,17 @@ function pickTarget() {
   dialog.showModal();
 }
 
+// A picker's custodial routes, in red: after the routes without custody as an alternative, or alone.
+function custodialVia(t, after, near, relay) {
+  const names = [near && 'NEAR Intents', relay && 'Relay'].filter(Boolean).join(' or ');
+  if (!names) return null;
+  const red = h('span', { class: 'custodial' }, names);
+  return after ? [' ', h('span', { class: 'or-alt' }, 'or ', red)] : red;
+}
+
 // ---- Into Polygon before a P→L swap: what is sent, and from where ----
 const sourceOf = () => (onward.ready && ui.direction === 'P2L' ? R.SOURCES.find((t) => t.id === ui.source) ?? R.HERE : R.HERE);
-const sourceReachable = (t) => t === R.HERE || R.nonCustodialSource(t) || (onward.oneclickUsable && !onward.oneclickBad.includes(t.id));
+const sourceReachable = (t) => t === R.HERE || R.nonCustodialSource(t) || (t.oneclick && onward.oneclickUsable && !onward.oneclickBad.includes(t.id)) || !!R.relayInFrom(t);
 
 function pickSource() {
   const dialog = h('dialog', { class: 'picker' });
@@ -269,7 +279,7 @@ function pickSource() {
   const choose = (id) => { close(); pickToken('from', id); };
   const own = (t) => (t.cctpIn ? (t.token === 'EURC' ? 'CoW, CCTP and Uniswap' : 'CCTP and Uniswap') : t.oftIn ? 'USDT0 bridge' : t.meshIn ? 'Legacy Mesh + USDT0 bridge' : t.uniIn ? 'Uniswap' : null);
   // The alternative kept whole, so it wraps to a line of its own rather than splitting.
-  const via = (t) => [own(t), t.oneclick && (own(t) ? [' ', h('span', { class: 'or-alt' }, 'or ', h('span', { class: 'custodial' }, 'NEAR Intents'))] : h('span', { class: 'custodial' }, 'NEAR Intents'))].flat().filter(Boolean);
+  const via = (t) => [own(t), custodialVia(t, !!own(t), !!t.oneclick && !R.ONECLICK_PAYS_ONLY.has(t.id), !!R.relayInFrom(t))].flat().filter(Boolean);
   const item = (t) => h('button', { class: `pick-item${currentPair().from === t.id ? ' on' : ''}${t !== R.HERE && !R.nonCustodialSource(t) ? ' only-custodial' : ''}`, type: 'button', 'data-source': t.id, disabled: !sourceReachable(t), onclick: () => choose(t.id) },
     h('img', { class: 'coin', src: tokenIcon(t), alt: '', width: 22, height: 22 }),
     h('span', { class: 'pick-name' }, t === R.HERE ? `${NETWORK.tokenName} · Polygon` : R.label(t), heldLine(t)),
@@ -282,10 +292,11 @@ function pickSource() {
     h('p', { class: 'note' }, 'The swap between L-USDt on Liquid and USDT0 in your Polygon wallet is atomic. From anything else, the USDT0 first arrives in that wallet: sent by your wallet through USDT0\'s own bridge, Tether\'s Legacy Mesh or Circle\'s CCTP, or paid to a one-time deposit address from any wallet.'),
     h('p', { class: 'note' }, 'Routes in ', h('span', { class: 'custodial' }, 'red'), ' are custodial: an operator holds your funds while they are in flight.'),
     hubGroups('from', close),
-    group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT')),
+    group('USDT, issued by Tether', R.SOURCES.filter((t) => t.token === 'USDT' && !t.bridged)),
     group('USDT0 on other chains', R.SOURCES.filter((t) => t.token === 'USDT0')),
     group('USDC, issued by Circle', R.SOURCES.filter((t) => t.token === 'USDC')),
     group('EURC, issued by Circle', R.SOURCES.filter((t) => t.token === 'EURC')),
+    group('USDT bridged by others', R.SOURCES.filter((t) => t.token === 'USDT' && t.bridged)),
     h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Close'),
   ]).flat().filter(Boolean));
   dialog.addEventListener('click', (e) => {
@@ -304,6 +315,7 @@ function heldAt(t) {
   if (t.cctpIn) return { reader: readerFor(t.cctpIn), token: t.token === 'EURC' ? t.cctpIn.eurc : t.cctpIn.usdc };
   if (t.uniIn) return { reader: polygon, token: R.POLYGON_DEX.usdc };
   if (t.cctpFrom) return { reader: readerFor(t.cctpFrom.chain), token: t.cctpFrom.token ?? t.cctpFrom.chain.usdc };
+  if (t.relayFrom) return { reader: readerFor(t.relayFrom), token: t.relay.currency };
   // Solana and Tron: when the WalletConnect session shared an account there (wallet.js), read at that address.
   const owner = ownAddressOn(t);
   if (owner && t.format === 'solana') return { owner, reader: { tokenBalance: (mint, who) => NE.solanaTokenBalance(mint, who) }, token: t.oneclick.contract };
@@ -323,7 +335,7 @@ const heldCache = new Map();
 // needs no ride. Null where the page knows no EVM chain for it.
 function sourceChain(t) {
   if (t === R.HERE || t.uniIn) return { ride: {}, symbol: 'POL', name: 'Polygon' };
-  const c = t.oftIn ?? t.cctpIn ?? t.cctpFrom?.chain;
+  const c = t.oftIn ?? t.cctpIn ?? t.cctpFrom?.chain ?? t.relayFrom;
   return c ? { ride: { chain: c }, symbol: c.chainParams.nativeCurrency.symbol, name: c.name } : null;
 }
 
@@ -347,7 +359,7 @@ function gasOf(t, then) {
 
 // Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
 // LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
-const GAS_UNITS = { 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+const GAS_UNITS = { 'relay-in': 200000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
 const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
 const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}`;
 
@@ -442,6 +454,17 @@ async function startInbound() {
       id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'mesh-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
       owner: wallet.address, to: ui.to.trim(), direct: !!form.direct, expected: best.out.toString(), fee: best.nativeFee.toString(), created_at: now(), state: 'start',
       text: `Ready: send it from your wallet on ${src.name} to your Polygon wallet, through the Legacy Mesh and USDT0's bridge.`,
+    };
+    saveInbound(rec);
+    ui.inbound = rec.id;
+    render();
+    return;
+  }
+  if (best?.route === 'relay-in') {
+    const rec = {
+      id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'relay-in', source: src.id, amount: unitsIn(ui.amount, 6).toString(),
+      owner: wallet.address, to: ui.to.trim(), direct: !!form.direct, expected: best.out.toString(), created_at: now(), state: 'start',
+      text: `Ready: deposit it with Relay from your wallet on ${src.name}, for USDT0 in your Polygon wallet.`,
     };
     saveInbound(rec);
     ui.inbound = rec.id;
@@ -549,6 +572,7 @@ async function continueInbound(rec) {
 function inboundCard(rec) {
   if (rec.route === 'cctp-in') return cctpInCard(rec);
   if (rec.route === 'usdt0-in') return usdt0InCard(rec);
+  if (rec.route === 'relay-in') return relayInCard(rec);
   if (rec.route === 'mesh-in') return meshInCard(rec);
   if (rec.route === 'cctp-straight') return cctpStraightCard(rec);
   if (rec.route === 'cow-same') return cowSameCard(rec);
@@ -1189,6 +1213,116 @@ async function runUsdt0In(id, say) {
 const usdt0InFollowing = new Set();
 
 // LayerZero Scan, by the source chain's transaction, until it is delivered on Polygon. The bridge takes nothing from the amount.
+// ---- In through Relay, custodial: the taker's wallet on an EVM chain approves exactly the amount to Relay's depository there and
+// deposits it for the order; Relay's solver pays USDT0 to the same wallet on Polygon; then the atomic swap ----
+
+// An exact approval of `amount`, cleared to zero first where a smaller one is left: Tether's USDT on Ethereum refuses to change an
+// allowance that isn't zero, and other tokens don't mind.
+async function approveCleared(reader, token, spender, amount, chain, step, say) {
+  const ride = { chain };
+  const allowed = await reader.allowance(token, wallet.address, spender);
+  if (allowed >= amount) return;
+  if (allowed > 0n) {
+    say(`In ${wallet.name}, on ${chain.name}: first, clear the ${show(allowed)} left approved for ${step.who}.`);
+    const h0 = await wallet.send({ to: token, data: W.build_approve_call(spender, '0'), ...ride }, { title: `Clear the approval on ${chain.name}`, detail: `Sets what ${step.who} may take to zero first. Nothing moves.` });
+    await destMined(chain, h0, 'approval');
+  }
+  say(step.say);
+  const h1 = await wallet.send({ to: token, data: W.build_approve_call(spender, amount.toString()), ...ride }, { title: step.title, detail: step.detail });
+  await destMined(chain, h1, 'approval');
+}
+
+async function runRelayIn(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  const from = R.relayInFrom(src);
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  if (rec.hash) return;
+  const reader = readerFor(from.chain);
+  const amount = BigInt(rec.amount);
+  const held = await reader.tokenBalance(from.token, rec.owner);
+  if (held < amount) throw new Error(`Your wallet on ${src.name} holds ${show(held)} ${src.token}, less than ${show(amount)}. Nothing was sent.`);
+  say('Asking Relay for its order…');
+  const req = RL.request({ originChainId: src.relay.chainId, originCurrency: from.token, destinationChainId: RL.CHAIN_IDS.pol, destinationCurrency: R.USDT0, amount, user: rec.owner, recipient: rec.owner });
+  // At most 1% under what the form showed, or nothing is sent.
+  const q = RL.checkQuote(await RL.quote(req), req, { minOut: BigInt(rec.expected) - BigInt(rec.expected) / 100n });
+  save({ request_id: q.requestId, expected: q.out.toString(), min_out: q.minOut.toString() });
+  await approveCleared(reader, from.token, RL.DEPOSITORY, amount, from.chain, {
+    who: 'Relay\'s depository', say: `Step 1 of 2, in ${wallet.name}, on ${src.name}: approve. It lets Relay's depository take ${show(amount)} ${src.token}. Nothing moves yet.`,
+    title: `Step 1 of 2: approve on ${src.name}`, detail: `Lets Relay's depository take ${show(amount)} ${src.token} for this order. Nothing moves yet.`,
+  }, say);
+  const call = q.calls[q.calls.length - 1];
+  await reader.simulate({ from: rec.owner, ...call });
+  say(`Step 2 of 2, in ${wallet.name}, on ${src.name}: deposit ${show(amount)} ${src.token} with Relay.`);
+  const hash = await wallet.send({ ...call, chain: from.chain }, { title: `Step 2 of 2: deposit with Relay on ${src.name}`, detail: `${show(amount)} ${src.token} into Relay's depository, for about ${R.cents(q.out, 6)} USDT0 in your Polygon wallet, at least ${R.cents(q.minOut, 6)}.` });
+  save({ hash, sent_at: now(), state: 'sent', text: 'Sent. Waiting for Relay to see the deposit…' });
+}
+
+const relayInFollowing = new Set();
+function followRelayIn(id) {
+  if (relayInFollowing.has(id)) return;
+  relayInFollowing.add(id);
+  const step = async () => {
+    const rec = loadInbound()[id];
+    if (!rec.hash || ['delivered', 'refunded'].includes(rec.state)) {
+      relayInFollowing.delete(id);
+      return;
+    }
+    try {
+      const st = RL.statusState(await RL.status(rec.request_id));
+      const text = st.state === 'delivered' ? 'Arrived in your Polygon wallet.' : st.text;
+      if (st.state !== rec.state || text !== rec.text) {
+        saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { delivered_at: now() } : {}) });
+        if (ui.inbound === id) render();
+      }
+      if (['delivered', 'refunded'].includes(st.state)) {
+        relayInFollowing.delete(id);
+        return;
+      }
+    } catch (e) {
+      log('warn', `following Relay: ${e.message}`);
+    }
+    setTimeout(step, 8000);
+  };
+  step();
+}
+
+function relayInCard(rec) {
+  const src = R.SOURCES.find((t) => t.id === rec.source);
+  followRelayIn(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const next = !rec.hash && `Deposit with Relay (needs a little ${sourceChain(src)?.symbol ?? 'gas'} on ${src.name})`;
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runRelayIn(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  setTrustClaim(true);
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, `From ${R.label(src)}`),
+    checklist(rec.created_at, [
+      [`Approve, then deposit ${show(BigInt(rec.amount))} ${src.token} with Relay on ${src.name}`, !!rec.hash, rec.sent_at],
+      ['Relay pays USDT0 to your Polygon wallet', delivered, rec.delivered_at],
+      ...thenSteps(rec),
+    ].filter(Boolean)),
+    h('p', { class: 'warn custodial-box' }, trustIn('relay-in', rec.direct)),
+    h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'refunded'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
+    rec.hash && relayStatusLink(rec.request_id),
+    next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    delivered && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
+    delivered && thenButton(rec),
+    inboundCloseButton(rec));
+}
+
 function followUsdt0In(id) {
   if (usdt0InFollowing.has(id)) return;
   usdt0InFollowing.add(id);
@@ -1627,7 +1761,7 @@ function nearRefusal(errors = [], token = '') {
 // NEAR Intents' moves whatever the address, so it says only that.
 const estimateNote = (o, t) => (o.route === 'eurc' ? `Until you enter your address. The route on ${o.dest} depends on whether that wallet holds ETH there.`
   : o.route === 'mesh' && t.chain === 'sol' ? 'Until you enter your address. A wallet with no USDT account yet adds about 0.002 SOL of rent to the fee.'
-    : o.route === 'oneclick' ? 'Quote moves with the market.' : '');
+    : ['oneclick', 'relay', 'relay-in'].includes(o.route) ? 'Quote moves with the market.' : '');
 const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? (o.kept.units < 10000n ? `, keeps under 0.01 ${o.kept.token}` : `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}`) : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
 
 function fail(e) {
@@ -2474,11 +2608,11 @@ function updateForm() {
     && (src.format === 'evm' ? !!sourceChain(src) : !!(src.format === 'solana' ? wallet?.signSolana : src.format === 'tron' ? wallet?.signTron : null));
   form.walletPays = walletPays;
   // A custodial way in: its terms shown, and ticked, before anything starts, as the onward card asks for its own.
-  const custodialIn = inbound && inBest?.route === 'oneclick';
-  const agreeKey = custodialIn ? `${src.id}|oneclick` : '';
+  const custodialIn = inbound && R.CUSTODIAL.has(inBest?.route);
+  const agreeKey = custodialIn ? `${src.id}|${inBest.route}` : '';
   const agreed = !custodialIn || formAgreed.has(agreeKey);
   slot(form.agree, `${agreeKey}|${noLiquid}`, () => custodialIn && [
-    h('p', { class: 'warn custodial-box' }, trustIn('inbound', noLiquid)),
+    h('p', { class: 'warn custodial-box' }, trustIn(inBest.route === 'relay-in' ? 'relay-in' : 'inbound', noLiquid)),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'form-agree', checked: formAgreed.has(agreeKey), onchange: (e) => { if (e.target.checked) formAgreed.add(agreeKey); else formAgreed.delete(agreeKey); updateForm(); } }), ' I have read this'),
   ]);
   book.el.hidden = noLiquid;
@@ -2778,7 +2912,7 @@ function updateCrossForm() {
   ]);
   slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
   slot(form.agree, agreeKey, () => custodial && [
-    h('p', { class: 'warn custodial-box' }, R.TRUST[best.route === 'two' ? best.then.route : best.route]),
+    h('p', { class: 'warn custodial-box' }, best.route === 'two' ? [best.first, best.then].filter((o) => R.CUSTODIAL.has(o.route)).map((o) => trustIn(o.route, true)).join(' ') : R.TRUST[best.route]),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'form-agree', checked: formAgreed.has(agreeKey), onchange: (e) => { if (e.target.checked) formAgreed.add(agreeKey); else formAgreed.delete(agreeKey); updateForm(); } }), ' I have read this'),
   ]);
   slot(form.unfilled, '', () => null);
@@ -3347,6 +3481,11 @@ const nearStatusLink = (deposit) => deposit && h('p', { class: 'note' },
   h('a', { href: 'https://t.me/near_intents', target: '_blank', rel: 'noopener noreferrer', id: 'near-contact' }, 'Contact NEAR Intents'));
 
 // NEAR Intents' signed quote, which its API says to keep for a dispute, with the deposit address it is for, as JSON to paste.
+// Relay's own page for an order, by its request id, which its support asks for.
+function relayStatusLink(requestId) {
+  return requestId && h('p', { class: 'note' }, 'Follow it on ', h('a', { href: RL.explorer(requestId), target: '_blank', rel: 'noopener noreferrer' }, 'Relay'), `. Request id ${short(requestId)}.`);
+}
+
 function quoteCopyButton(response, deposit) {
   if (!response) return null;
   return h('button', {
@@ -3826,6 +3965,7 @@ function onwardSteps(route, leg, t, recipient) {
     case 'mesh': return [['Send through USDT0\'s bridge from Polygon', !!l.hash, l.sent_at], ['Hop 1: LayerZero delivers it to USDT0\'s composer on Arbitrum', !!l.hop1_at, l.hop1_at],
       [`Hop 2: the Legacy Mesh pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
     case 'oneclick': return [['Pay NEAR Intents\' deposit address from Polygon', !!l.hash, l.sent_at], [`NEAR Intents pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
+    case 'relay': return [['Approve, then deposit with Relay from Polygon', !!l.hash, l.sent_at], [`Relay pays it on ${t.name}`, l.state === 'delivered', l.done_at]];
     case 'uniswap': return [[`Swap USDT0 for USDC on Uniswap, paid to ${short(recipient)}`, !!l.usdc, l.usdc_at]];
     case 'cctp': return [toUsdc, burn, [`Circle mints it on ${t.name}, to ${short(recipient)}`, l.cctp?.state === 'minted', l.cctp?.minted_at]];
     case 'eurc': return [toUsdc, burn, [`Circle mints it to your wallet on ${dest?.name ?? t.name}`, l.cctp?.state === 'minted', l.cctp?.minted_at],
@@ -3859,6 +3999,7 @@ function onwardCard(swaps) {
       sent.route === 'mesh' && sent.state === 'stuck' && meshRescue(order, sent, t),
       sent.route === 'usdt0' && sent.state !== 'delivered' && t.oftIn && deliverView({ stalledAt: sent.stalled_at, hash: sent.hash, reader: readerFor(t.oftIn), chain: t.oftIn, where: t.name, onSent: (tx) => saveOnward(order, { ...loadOnward(order), deliver_tx: tx }) }),
       sent.route === 'oneclick' && sent.state !== 'delivered' && nearStatusLink(sent.deposit),
+      sent.route === 'relay' && relayStatusLink(sent.request_id),
       sent.route === 'oneclick' && sent.state !== 'delivered' && quoteCopyButton(sent.response, sent.deposit));
   }
   const quoted = onwardQuotes.get(order);
@@ -3991,6 +4132,22 @@ async function sendOnward(order, t, recipient, amount, best, say) {
     say(`Waiting for ${wallet.name}…`);
     const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge and the Legacy Mesh', detail: `${show(amount)} USDT0 to ${R.label(t)}, in two hops through Arbitrum, with ${pol(fresh.feeWei)} for both. About ${R.cents(fresh.out, 6)} arrives.` });
     saveOnward(order, { route: 'mesh', hash, amount: amount.toString(), mesh: fresh.mesh, state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
+    return;
+  }
+  if (best.route === 'relay') {
+    say('Asking Relay for its order…');
+    if (pols < 50000000000000000n) throw new Error('This wallet needs a little POL, about 0.05, for the approval and the deposit. Nothing was sent.');
+    const req = RL.request({ originChainId: RL.CHAIN_IDS.pol, originCurrency: R.USDT0, destinationChainId: t.relay.chainId, destinationCurrency: t.relay.currency, amount, user: wallet.address, recipient });
+    // At most 1% under what was shown, or it is quoted again for the taker to see.
+    const q = RL.checkQuote(await RL.quote(req), req, { minOut: best.out - best.out / 100n });
+    saveOnward(order, { route: 'relay', request_id: q.requestId, amount: amount.toString(), expected: q.out.toString(), min_out: q.minOut.toString(), state: 'quoted', at: now() });
+    say(`Step 1 of 2, in ${wallet.name}: approve. It lets Relay's depository take ${show(amount)} USDT0 from this wallet. Nothing moves yet.`);
+    await approveExactly(polygon, R.USDT0, RL.DEPOSITORY, amount, {}, { title: 'Step 1 of 2: approve USDT0', detail: `Lets Relay's depository take ${show(amount)} USDT0 for this order. Nothing moves yet.` });
+    const call = { from: wallet.address, ...q.calls[q.calls.length - 1] };
+    await polygon.simulate(call);
+    say(`Step 2 of 2, in ${wallet.name}: deposit ${show(amount)} USDT0 with Relay.`);
+    const hash = await wallet.send(call, { title: 'Step 2 of 2: deposit with Relay', detail: `${show(amount)} USDT0 into Relay's depository, for about ${R.cents(q.out, best.decimals)} ${R.label(t)}, at least ${R.cents(q.minOut, best.decimals)}.` });
+    saveOnward(order, { ...loadOnward(order), hash, state: 'sent', text: 'Sent. Waiting for Relay to see the deposit…', sent_at: now() });
     return;
   }
   say('Asking NEAR Intents for a deposit address…');
@@ -4255,6 +4412,7 @@ function followOnward(order, t) {
         if (st.state === 'verifying' && t.oftIn) stalled = !!(await R.undeliveredCall(m, readerFor(t.oftIn), W).catch(() => null));
       } else {
         st = leg.route === 'mesh' ? await R.meshState(leg, t, legDeps())
+          : leg.route === 'relay' ? RL.statusState(await RL.status(leg.request_id))
           : OC.statusState(await OC.status(leg.deposit), (v) => `${R.cents(BigInt(v ?? 0), t.oneclick.decimals)} ${t.token}`);
       }
     } catch (e) {
@@ -4781,7 +4939,7 @@ function setTrustClaim(custodial) {
   const el = document.getElementById('trust-claim');
   if (!el) return;
   setText(el, custodial
-    ? 'NEAR Intents operator holds your funds while they are in flight.'
+    ? 'The custodial route chosen holds your funds while they are in flight.'
     : 'No server and no custodian: your funds stay under keys only you and the chains control.');
   el.classList.toggle('custodial', !!custodial);
 }

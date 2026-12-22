@@ -1,0 +1,135 @@
+{
+ "steps": [
+  {
+   "id": "approve",
+   "action": "Confirm transaction in your wallet",
+   "description": "Sign an approval for USDT",
+   "kind": "transaction",
+   "items": [
+    {
+     "status": "incomplete",
+     "data": {
+      "from": "0x1111111111111111111111111111111111111111",
+      "to": "0xc2132d05d31c914a87c6611c10748aeb04b58e8f",
+      "data": "0x095ea7b30000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31000000000000000000000000000000000000000000000000000000003b9aca00",
+      "value": "0",
+      "chainId": 137,
+      "gas": "95532",
+      "maxFeePerGas": "357610290588",
+      "maxPriorityFeePerGas": "86249999997"
+     }
+    }
+   ],
+   "requestId": "0x179795014653c2d96d0e1ddac4b08c7fb49f92dc05b96c000867b4f233350dda"
+  },
+  {
+   "id": "deposit",
+   "action": "Confirm transaction in your wallet",
+   "description": "Depositing funds to the relayer to execute the swap for USDT",
+   "kind": "transaction",
+   "items": [
+    {
+     "status": "incomplete",
+     "data": {
+      "from": "0x1111111111111111111111111111111111111111",
+      "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+      "data": "0xe80179520000000000000000000000001111111111111111111111111111111111111111000000000000000000000000c2132d05d31c914a87c6611c10748aeb04b58e8f000000000000000000000000000000000000000000000000000000003b9aca0015c104b7b6b0157e7d275a898bb92ba132fafe0947859770881e5f71cba4ee13",
+      "value": "0",
+      "chainId": 137,
+      "gas": "124373",
+      "maxFeePerGas": "357610290588",
+      "maxPriorityFeePerGas": "86249999997"
+     },
+     "check": {
+      "endpoint": "/intents/status?requestId=0x179795014653c2d96d0e1ddac4b08c7fb49f92dc05b96c000867b4f233350dda",
+      "method": "GET"
+     }
+    }
+   ],
+   "requestId": "0x179795014653c2d96d0e1ddac4b08c7fb49f92dc05b96c000867b4f233350dda",
+   "depositAddress": ""
+  }
+ ],
+ "details": {
+  "sender": "0x1111111111111111111111111111111111111111",
+  "recipient": "0x1111111111111111111111111111111111111111",
+  "currencyIn": {
+   "amount": "1000000000",
+   "currency": {
+    "chainId": 137,
+    "address": "0xc2132d05d31c914a87c6611c10748aeb04b58e8f",
+    "decimals": 6
+   }
+  },
+  "currencyOut": {
+   "amount": "999879454",
+   "currency": {
+    "chainId": 8453,
+    "address": "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2",
+    "decimals": 6
+   }
+  },
+  "timeEstimate": 1
+ },
+ "protocol": {
+  "v2": {
+   "orderId": "0x15c104b7b6b0157e7d275a898bb92ba132fafe0947859770881e5f71cba4ee13",
+   "hubType": "onchain",
+   "orderData": {
+    "version": "v1",
+    "solverChainId": "base",
+    "solver": "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
+    "salt": "0x4b8d22632484163263821957fe931f67df5d6d4d9393af9e3ddeb74529b4c488",
+    "inputs": [
+     {
+      "payment": {
+       "chainId": "polygon",
+       "currency": "0xc2132d05d31c914a87c6611c10748aeb04b58e8f",
+       "amount": "1000000000",
+       "weight": "1"
+      },
+      "refunds": [
+       {
+        "chainId": "polygon",
+        "recipient": "0x1111111111111111111111111111111111111111",
+        "currency": "0xc2132d05d31c914a87c6611c10748aeb04b58e8f",
+        "minimumAmount": "0",
+        "deadline": 1798554946,
+        "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+       },
+       {
+        "chainId": "base",
+        "recipient": "0x1111111111111111111111111111111111111111",
+        "currency": "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2",
+        "minimumAmount": "0",
+        "deadline": 1798554946,
+        "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+       }
+      ]
+     }
+    ],
+    "output": {
+     "chainId": "base",
+     "payments": [
+      {
+       "recipient": "0x1111111111111111111111111111111111111111",
+       "currency": "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2",
+       "minimumAmount": "979881865",
+       "expectedAmount": "999879454"
+      }
+     ],
+     "calls": [],
+     "deadline": 1798554946,
+     "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+    },
+    "fees": []
+   },
+   "paymentDetails": {
+    "chainId": "polygon",
+    "depository": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "currency": "0xc2132d05d31c914a87c6611c10748aeb04b58e8f",
+    "amount": "1000000000"
+   }
+  }
+ }
+}

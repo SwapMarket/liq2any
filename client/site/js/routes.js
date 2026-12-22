@@ -6,6 +6,7 @@
 
 import * as NE from './nonevm.js';
 import * as SM from './solmesh.js';
+import { CHAIN_IDS as RELAY_CHAINS } from './relayapi.js';
 
 export const POLYGON_OFT = '0x6BA10300f0DC58B7a1e4c0e41f5daBb7D7829e13';
 export const POLYGON_USDT0_ONECLICK = 'nep141:pol-0xc2132d05d31c914a87c6611c10748aeb04b58e8f.omdep.near';
@@ -39,6 +40,10 @@ export const TARGETS = [
   { id: 'usdt-aptos', token: 'USDT', chain: 'aptos', name: 'Aptos', format: 'aptos', oneclick: { id: 'nep141:aptos-88cb7619440a914fe6400149a12b443c3ac21d59.omft.near', contract: '0x357b0b74bc833e95a115ad22604854d6b0fca151cecd94111770e5d6ffc9dc2b', decimals: 6 } },
   { id: 'usdt-avax', token: 'USDT', chain: 'avax', name: 'Avalanche', format: 'evm', oneclick: { id: 'nep141:avax-0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7.omdep.near', contract: '0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7', decimals: 6 } },
   { id: 'usdt-near', token: 'USDT', chain: 'near', name: 'Near', format: 'near', oneclick: { id: 'nep141:usdt.tether-token.near', contract: 'usdt.tether-token.near', decimals: 6 } },
+  // Base's own bridged copy of Ethereum's USDT, not one Tether issues: read 2026-12-22, "Tether USD", 6 decimals, l1Token() Ethereum's
+  // USDT, l2Bridge() Base's standard bridge 0x4200…0010, whose Ethereum side held 25.8M USDT for it against a supply of 25.0M. No
+  // permit, not upgradeable. Only Relay reaches it from here (below).
+  { id: 'usdt-base', token: 'USDT', bridged: true, chain: 'base', name: 'Base', format: 'evm' },
   // USDT0 on its other chains.
   usdt0('arb', 'Arbitrum', 30110, { id: 'nep141:arb-0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9.omft.near', contract: '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9', decimals: 6 }),
   usdt0('op', 'Optimism', 30111, { id: 'nep245:v2_1.omni.hot.tg:10_2R1RXDBxCyJTeMEsdXydh7xsHmz', contract: '0x01bff41798a0bcf287b996046ca68b395dbc1071', decimals: 6 }),
@@ -170,6 +175,13 @@ export async function quoteOneclick(t, amount, recipient, refundTo, { oneclick }
   return { route: 'oneclick', out: BigInt(quote.amountOut), decimals: t.oneclick.decimals, feeWei: 0n, secs: Number(quote.timeEstimate) || null };
 }
 
+// Relay, estimated: what arrives and how long. `refundTo` is the Polygon wallet that would send and get any refund; before one is
+// connected, the stand-in. Nothing is created by a quote.
+async function quoteRelay(t, amount, recipient, refundTo, { relay }) {
+  const req = relay.request({ originChainId: RELAY_CHAINS.pol, originCurrency: USDT0, destinationChainId: t.relay.chainId, destinationCurrency: t.relay.currency, amount, user: refundTo || STAND_IN.evm, recipient });
+  return { route: 'relay', ...relay.estimate(await relay.quote(req)), decimals: t.relay.decimals, feeWei: 0n };
+}
+
 // Every route's quote for sending `amount` (USDT0 units) to `recipient` on `t`, best first: the most arriving, counted in cents, and
 // for equal payouts the one costing less POL. A route that can't quote now is left out, with why.
 export async function quoteLeg(t, amount, recipient, refundTo, deps) {
@@ -180,6 +192,7 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   if (t.eid) tries.push(quoteBridge(t, amount, recipient, deps));
   if (t.mesh) tries.push(quoteMesh(t, amount, recipient, deps));
   if (t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(t.id)) tries.push(quoteOneclick(t, amount, recipient, refundTo, deps));
+  if (t.relay && deps.relay) tries.push(quoteRelay(t, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
   const ok = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
@@ -241,9 +254,9 @@ export async function undeliveredCall(m, reader, W) {
   return { to: endpoint, data: W.build_lz_receive_call(p.srcEid, sender, String(p.nonce), p.receiver.address, m.guid, message) };
 }
 
-export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', mesh: 'USDT0 bridge and Legacy Mesh', oneclick: 'NEAR Intents' };
+export const ROUTE_NAMES = { usdt0: 'USDT0 bridge', mesh: 'USDT0 bridge and Legacy Mesh', oneclick: 'NEAR Intents', relay: 'Relay', 'relay-in': 'Relay' };
 // Routes where someone else holds the funds in flight. The page marks these in red wherever they appear.
-export const CUSTODIAL = new Set(['oneclick']);
+export const CUSTODIAL = new Set(['oneclick', 'relay', 'relay-in']);
 // Whether a target can be reached without anyone holding the funds.
 export const nonCustodialRoute = (t) => !!t.eid || !!t.mesh || !!t.eurc || t.cctp !== undefined || t.chain === 'pol';
 
@@ -276,6 +289,7 @@ export async function inboundMin(src) {
 export const TRUST = {
   usdt0: 'Sent through USDT0\'s bridge from your Polygon wallet. It trusts Tether\'s USDT0 contracts and the three verifiers that approve every transfer. Once sent it can\'t be cancelled; if it gets stuck, only USDT0\'s operators can release it. The maker isn\'t involved.',
   mesh: 'Sent through USDT0\'s bridge from your Polygon wallet, in two hops: to USDT0\'s composer on Arbitrum, then on through Tether\'s Legacy Mesh, which keeps 0.03%. It trusts Tether\'s USDT0 and Legacy Mesh contracts and the verifiers that approve each hop. If the second hop fails, the composer holds the coins until anyone sends them back to your Polygon wallet or tries again; this page offers both, with a little ETH on Arbitrum for gas. The maker isn\'t involved.',
+  relay: 'Custodial: Relay holds your funds in flight. Your Polygon wallet approves exactly the amount to Relay\'s depository and deposits it there for this order, and Relay\'s solver pays you on the other chain. Only Relay can release what its depository holds, so its quote, and a refund if it isn\'t filled, are Relay\'s promise, not enforced on chain. The maker isn\'t involved.',
   oneclick: 'Custodial: NEAR Intents holds your funds in flight. You pay a one-time deposit address from your Polygon wallet, and its solvers pay you on the other chain. Its quote is a promise, not enforced on chain; if it isn\'t filled by the deadline, the deposit comes back to your Polygon wallet. The maker isn\'t involved.',
 };
 
@@ -463,6 +477,8 @@ export const OPTIMISM = {
 };
 const CCTP_IN = { base: BASE, avax: AVALANCHE, eth: ETHEREUM, arb: ARBITRUM, op: OPTIMISM };
 for (const t of TARGETS) if ((t.token === 'USDC' || t.token === 'EURC') && CCTP_IN[t.chain]) t.cctpIn = CCTP_IN[t.chain];
+// Base's bridged USDT, sent by the taker's own wallet on Base, through Relay.
+TARGETS.find((t) => t.id === 'usdt-base').relayFrom = BASE;
 // USDC already on Polygon needs only the swap to USDT0, by the taker's own wallet.
 TARGETS.find((t) => t.id === 'usdc-pol').uniIn = true;
 
@@ -470,7 +486,7 @@ TARGETS.find((t) => t.id === 'usdc-pol').uniIn = true;
 // NEAR Intents pays out to these but takes nothing in from them (2026-12-01): HyperEVM's USDC "is not supported as origin asset", and
 // Stellar's wants a deposit with a memo, which the page refuses (oneclick.js checkQuote).
 export const ONECLICK_PAYS_ONLY = new Set(['usdc-hyperevm', 'usdc-stellar']);
-export const SOURCES = TARGETS.filter((t) => (t.oneclick && !ONECLICK_PAYS_ONLY.has(t.id)) || t.cctpIn || t.uniIn);
+export const SOURCES = TARGETS.filter((t) => (t.oneclick && !ONECLICK_PAYS_ONLY.has(t.id)) || t.cctpIn || t.uniIn || t.relayFrom);
 export const nonCustodialSource = (t) => !!t.cctpIn || !!t.oftIn || !!t.uniIn || !!t.meshIn;
 
 // CCTP from `domain` to Polygon, fast: Circle's fee in basis points, rounded up, and the forwarding service's "high" tier.
@@ -504,6 +520,14 @@ async function quoteOneclickIn(src, amount, recipient, refundTo, { oneclick }) {
   return { route: 'oneclick', out: BigInt(quote.amountOut), secs: Number(quote.timeEstimate) || null };
 }
 
+// Relay in, estimated: `amount` of `src` from the taker's own wallet on its chain, USDT0 to `recipient` on Polygon. The same EVM
+// wallet sends there and gets any refund; before one is connected, the stand-in.
+async function quoteRelayIn(src, amount, recipient, { relay }) {
+  const from = relayInFrom(src);
+  const req = relay.request({ originChainId: src.relay.chainId, originCurrency: from.token, destinationChainId: RELAY_CHAINS.pol, destinationCurrency: USDT0, amount, user: recipient || STAND_IN.evm, recipient: recipient || STAND_IN.evm });
+  return { route: 'relay-in', ...relay.estimate(await relay.quote(req)) };
+}
+
 // Every route's quote into Polygon, a route without custody first, then the most USDT0 arriving.
 export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   const tries = [];
@@ -512,6 +536,7 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   if (src.oftIn) tries.push(quoteUsdt0In(src, amount, recipient, deps));
   if (src.meshIn) tries.push(quoteMeshIn(src, amount, recipient, deps));
   if (src.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id)) tries.push(quoteOneclickIn(src, amount, recipient, refundTo, deps));
+  if (relayInFrom(src) && deps.relay) tries.push(quoteRelayIn(src, amount, recipient, deps));
   const settled = await Promise.allSettled(tries);
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
@@ -831,3 +856,22 @@ export async function meshInRescueCall(kind, rec, src, { reader, W }) {
 
 ROUTE_NAMES['mesh-in'] = 'USDT0 bridge and Legacy Mesh';
 TRUST['mesh-in'] = 'Without custody: your wallet on the other chain sends the USDT through Tether\'s Legacy Mesh to USDT0\'s composer on Arbitrum, which sends it on through USDT0\'s own bridge to your Polygon wallet. The mesh keeps 0.03%. It trusts Tether\'s USDT0 and Legacy Mesh contracts and the verifiers that approve each hop, and takes about 20 to 25 minutes. If the second hop fails, the composer holds the coins, and anyone can send them back to you there. Then the swap to Liquid is atomic, as always.';
+
+// ---- Relay, custodial (relayapi.js): wherever it serves the chain and the page has pinned the token, as 1Click's list or USDT0's
+// bridge pins it, or Base's bridged USDT above. Out of Polygon to any of these; in only from an EVM chain the page can send on, since
+// without an API key Relay pays out to any chain but takes deposits only as calls from the sender's own wallet.
+const BASE_USDT = '0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2';
+for (const t of TARGETS) {
+  const chainId = RELAY_CHAINS[t.chain];
+  const currency = t.id === 'usdt-base' ? BASE_USDT : t.oftIn?.token ?? t.oneclick?.contract;
+  if (chainId && currency && ['evm', 'tron', 'solana'].includes(t.format) && t.token !== 'EURC') t.relay = { chainId, currency, decimals: t.oneclick?.decimals ?? 6 };
+}
+// The chain and token Relay takes `src` from: the chain the page already sends on there, with the token its wallet holds.
+export function relayInFrom(src) {
+  if (!src.relay || src.format !== 'evm' || src.token === 'EURC') return null;
+  if (src.relayFrom) return { chain: src.relayFrom, token: src.relay.currency };
+  if (src.oftIn) return { chain: src.oftIn, token: src.oftIn.token };
+  if (src.cctpIn) return { chain: src.cctpIn, token: src.cctpIn.usdc };
+  return null;
+}
+TRUST['relay-in'] = 'Custodial: Relay holds your funds in flight. Your wallet on the other chain approves exactly the amount to Relay\'s depository there and deposits it for this order, and Relay\'s solver pays USDT0 to your Polygon wallet. Only Relay can release what its depository holds, so its quote, and a refund if it isn\'t filled, are Relay\'s promise, not enforced on chain. Then the swap to Liquid is atomic, as always.';

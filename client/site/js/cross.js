@@ -125,17 +125,17 @@ export async function quoteOneclickCross(src, t, amount, recipient, refundTo, { 
   return { route: 'oneclick-cross', out: BigInt(quote.amountOut), decimals: t.oneclick.decimals, secs: Number(quote.timeEstimate) || null };
 }
 
-// Two legs through the taker's Polygon wallet: the way in without custody that delivers most, then the best way out on what it
-// delivers. Custodial if the way out is.
+// Two legs through the taker's Polygon wallet: the way in without custody that delivers most, or Relay where it is the only way in
+// (Base's bridged USDT), then the best way out on what it delivers. Custodial if either leg is.
 export async function quoteTwo(src, t, amount, owner, recipient, deps) {
   if (!owner) throw new Error('Connect your Polygon wallet: two legs pass through it');
   const into = await (deps.quoteInbound ?? R.quoteInbound)(src, amount.toString(), owner, null, { ...deps, oneclickUsable: false });
-  const first = into.options.find((o) => !R.CUSTODIAL.has(o.route));
+  const first = into.options.find((o) => !R.CUSTODIAL.has(o.route)) ?? (R.nonCustodialSource(src) ? null : into.options.find((o) => o.route === 'relay-in'));
   if (!first) throw new Error(into.errors[0] ?? `No way in from ${R.label(src)} without custody`);
   const out = await (deps.quoteLeg ?? R.quoteLeg)(t, first.out, recipient, owner, deps);
   const then = out.options[0];
   if (!then) throw new Error(out.errors[0] ?? `No way on to ${R.label(t)}`);
-  return { route: 'two', out: then.out, decimals: then.decimals ?? 6, secs: (first.secs ?? 0) + (then.secs ?? 0) || null, first, then, custodial: R.CUSTODIAL.has(then.route) };
+  return { route: 'two', out: then.out, decimals: then.decimals ?? 6, secs: (first.secs ?? 0) + (then.secs ?? 0) || null, first, then, custodial: R.CUSTODIAL.has(first.route) || R.CUSTODIAL.has(then.route) };
 }
 
 // What a route costs in dollars beyond the amount, where known: for two legs, the way in's own (TRX for the mesh, say) and the way
@@ -160,7 +160,7 @@ export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
     sameChain(src, t) && 'cow-same',
     src.oftIn && t.eid && src.id !== t.id && 'straight',
     cctpStraight(src, t) && 'cctp-straight',
-    R.nonCustodialSource(src) && 'two',
+    (R.nonCustodialSource(src) || R.relayInFrom(src)) && 'two',
     src.oneclick && t.oneclick && oneclickUsable && !oneclickBad.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id) && 'oneclick-cross',
   ].filter(Boolean);
 }
