@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SOURCES, target } from '../site/js/routes.js';
-import { cctpFee, cctpStraight, crossRoutes, peersCall, quoteCross, quoteCctpStraight, quoteSameChain, rankCross, sameChain } from '../site/js/cross.js';
+import { BASE_BRIDGE, baseDepositData, cctpFee, cctpStraight, crossRoutes, dropBeaten, findBaseMint, peersCall, quoteBaseBridge, quoteCross, quoteCctpStraight, quoteSameChain, quoteTwo, rankCross, routeId, sameChain } from '../site/js/cross.js';
 
 const src = (id) => SOURCES.find((t) => t.id === id);
 const arb = src('usdt0-arb');
@@ -46,10 +46,10 @@ test('peers(eid) is the selector and the endpoint id as one word', () => {
   assert.equal(peersCall(30111), `0xbb0b6a53${'0'.repeat(59)}0759f`);
 });
 
-test('between two USDT0 chains: straight first, then two legs, then NEAR Intents', async () => {
+test('between two USDT0 chains: straight first, then NEAR Intents', async () => {
   const d = deps({ near: 100_500_000n });
   const { options } = await quoteCross(arb, op, 100_000_000n, { owner: OWNER, recipient: OWNER, refundTo: OWNER }, d);
-  assert.deepEqual(options.map((o) => o.route), ['straight', 'two', 'oneclick-cross'], 'custodial last, even paying more');
+  assert.deepEqual(options.map((o) => o.route), ['straight', 'oneclick-cross'], 'custodial last, even paying more; two legs paying no more than straight left out');
   assert.equal(options[0].out, 100_000_000n);
   assert.equal(options[0].nativeFee, 10n ** 14n);
   assert.ok(d.seen.calls.includes(peersCall(op.eid)), 'the peer is read before the quote');
@@ -101,7 +101,7 @@ test('two legs whose POL fee is more than arrives rank with the custodial routes
 
 test('before an amount, the routes a pair has', () => {
   const near = { oneclickUsable: true };
-  assert.deepEqual(crossRoutes(arb, op, near), ['straight', 'two', 'oneclick-cross']);
+  assert.deepEqual(crossRoutes(arb, op, near), ['straight', 'two', 'relay-cross', 'oneclick-cross']);
   assert.deepEqual(crossRoutes(tron, sol, near), ['two', 'oneclick-cross']);
   assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: false }), ['two']);
   assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: true, oneclickBad: ['usdt-tron'] }), ['two']);
@@ -140,7 +140,7 @@ test('USDT on Ethereum to USDC on Base: the swap, then Circle\'s fee, and what i
   assert.equal(o.out, 999_508_616n - 99_951n - 52_519n);
   assert.equal(o.kept.units, 1_000_000_000n - o.out);
   assert.deepEqual(seen[0].slice(2), ['1000000000', 100]);
-  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'two', 'oneclick-cross']);
+  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'two', 'relay-cross', 'oneclick-cross']);
 });
 
 test('straight through CCTP ranks with straight USDT0, ahead of two legs', () => {
@@ -227,4 +227,95 @@ test('a swap on one chain: the quote asks CoW for the pair, paid to the recipien
   assert.ok(seen[1].appData.includes('0xd505accf'), 'a permit hook, stood in for the quote');
   // Ranked with the straight routes, ahead of two legs that pay more.
   assert.deepEqual(rankCross([{ route: 'two', out: 1000n, first: {}, then: { feeWei: 0n } }, o], 0.1).map((x) => x.route), ['cow-same', 'two']);
+});
+
+test('two legs: every way in the wallet sends, each with every way out, each named for choosing', async () => {
+  const d = deps({
+    into: { options: [{ route: 'usdt0-in', out: 100_000_000n, secs: 1200 }, { route: 'relay-in', out: 99_900_000n, secs: 10 }, { route: 'oneclick', out: 99_950_000n }], errors: [] },
+  });
+  const legs = [];
+  d.quoteLeg = async (t, amount) => {
+    legs.push(amount);
+    return { options: [{ route: 'usdt0', out: amount, feeWei: 0n, secs: 1200 }, { route: 'oneclick', out: amount - 1n, feeWei: 0n, secs: 60 }], errors: [] };
+  };
+  const twos = await quoteTwo(tron, sol, 100_000_000n, OWNER, 'x', d);
+  assert.deepEqual(legs, [100_000_000n, 99_900_000n], 'the way out quoted on what each way in delivers; NEAR Intents\' deposit isn\'t a way in here');
+  assert.deepEqual(twos.map(routeId), ['two:usdt0-in:usdt0', 'two:usdt0-in:oneclick', 'two:relay-in:usdt0', 'two:relay-in:oneclick']);
+  assert.deepEqual(twos.map((o) => o.custodial), [false, true, true, true]);
+  // Quoted together, those the first beats on every count are left out; NEAR Intents in one hop stays, as it has fewer legs.
+  const { options } = await quoteCross(tron, sol, 100_000_000n, { owner: OWNER, recipient: 'x', refundTo: 'y' }, d);
+  assert.deepEqual(options.map((o) => o.id), ['two:usdt0-in:usdt0', 'oneclick-cross']);
+});
+
+test('a route beaten on every count is left out: paying no more, with no less custody and no fewer legs', () => {
+  const r = (route, out, custodial = false, first = {}, then = { feeWei: 0n }) => ({ route, out, decimals: 6, custodial, ...(route === 'two' ? { first, then } : {}) });
+  const relay = r('relay-cross', 9_998_990_000n, true);
+  const twoRelay = r('two', 9_998_970_000n, true);
+  const bridge = r('base-bridge', 10_000_000_000n);
+  assert.deepEqual(dropBeaten(rankCross([twoRelay, relay, bridge], 0.1), 0.1), [bridge], 'the bridge pays most, without custody, in one leg');
+  assert.deepEqual(dropBeaten(rankCross([twoRelay, relay], 0.1), 0.1), [relay], 'Relay in one hop beats two legs through Relay');
+  const twoFree = r('two', 10_000_000_000n);
+  assert.deepEqual(dropBeaten(rankCross([twoFree, relay], 0.1), 0.1), [twoFree, relay], 'two legs without custody stay ahead of a custodial hop; the hop stays, having fewer legs');
+  const richer = r('two', 10_005_000_000n, true);
+  assert.deepEqual(dropBeaten(rankCross([relay, richer], 0.1), 0.1).map((o) => o.out), [10_005_000_000n, 9_998_990_000n], 'paying more keeps it, whatever its legs');
+  assert.deepEqual(dropBeaten([relay, { ...relay }], 0.1).length, 1, 'of equals, the first');
+  const timed = (o, secs) => ({ ...o, secs });
+  assert.deepEqual(dropBeaten(rankCross([timed(relay, 24), timed(bridge, 180)], 0.1), 0.1).map((o) => o.route), ['base-bridge', 'relay-cross'], 'a faster route stays');
+  assert.deepEqual(dropBeaten(rankCross([timed(relay, 24), timed(twoRelay, 1225)], 0.1), 0.1).map((o) => o.route), ['relay-cross'], 'two slower legs through Relay don\'t');
+});
+
+test('two legs: a way out that fails for one way in leaves the others', async () => {
+  const d = deps({ into: { options: [{ route: 'usdt0-in', out: 100_000_000n }, { route: 'relay-in', out: 99_000_000n }], errors: [] } });
+  d.quoteLeg = async (t, amount) => {
+    if (amount === 99_000_000n) throw new Error('down');
+    return { options: [{ route: 'usdt0', out: amount, feeWei: 0n }], errors: [] };
+  };
+  const { options } = await quoteCross(tron, sol, 100_000_000n, { owner: OWNER, recipient: 'x', refundTo: 'y' }, d);
+  assert.deepEqual(options.filter((o) => o.route === 'two').map((o) => o.id), ['two:usdt0-in:usdt0']);
+});
+
+// ---- Base's own bridge, Ethereum's USDT to Base's bridged USDT ----
+
+test('Base\'s bridge: offered only from Ethereum\'s USDT to Base\'s, and first, as a route without custody', () => {
+  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdt-base'), { oneclickUsable: true }), ['base-bridge', 'two', 'relay-cross']);
+  assert.ok(!crossRoutes(src('usdt-base'), target('usdt-eth'), { oneclickUsable: true }).includes('base-bridge'), 'back takes 7 days: not offered');
+  assert.ok(!crossRoutes(src('usdc-eth'), target('usdt-base'), { oneclickUsable: true }).includes('base-bridge'));
+  const ranked = rankCross([{ route: 'relay-cross', out: 999_900_000n, custodial: true }, { route: 'two', out: 999_950_000n, first: {}, then: { feeWei: 0n } }, { route: 'base-bridge', out: 999_000_000n }], 0.1);
+  assert.deepEqual(ranked.map((o) => o.route), ['base-bridge', 'two', 'relay-cross']);
+});
+
+test('Base\'s bridge: the deposit is depositERC20To byte for byte, as cast encodes it', () => {
+  // cast calldata 'depositERC20To(address,address,address,uint256,uint32,bytes)' <USDT> <Base USDT> 0x1111…1111 1000000000 200000 0x
+  assert.equal(baseDepositData('0x1111111111111111111111111111111111111111', 1_000_000_000n),
+    '0x838b2520000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000fde4c96c8593536e31f229ea8f37b2ada2699bb2'
+    + '0000000000000000000000001111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000003b9aca00'
+    + '0000000000000000000000000000000000000000000000000000000000030d4000000000000000000000000000000000000000000000000000000000000000c0'
+    + '0000000000000000000000000000000000000000000000000000000000000000');
+});
+
+test('Base\'s bridge: quoted at the amount itself, and refused while the bridge is paused', async () => {
+  const reader = (paused) => () => ({ call: async (to, data) => { assert.equal([to, data].join(), [BASE_BRIDGE.l1, '0x5c975abb'].join()); return `0x${String(paused ? 1 : 0).padStart(64, '0')}`; } });
+  const o = await quoteBaseBridge(src('usdt-eth'), target('usdt-base'), 1_000_000_000n, { reader: reader(false) });
+  assert.deepEqual([o.route, o.out, o.decimals], ['base-bridge', 1_000_000_000n, 6]);
+  await assert.rejects(quoteBaseBridge(src('usdt-eth'), target('usdt-base'), 1_000_000_000n, { reader: reader(true) }), /paused/);
+});
+
+// A real mint on Base, block 73935082 (2026-12-22): 10,009.395969 USDT from 0x4a6e…80a4 on Ethereum to 0x8dec…60c9, beside an ETH one.
+const MINTS = [
+  { topics: ['0xb0444523268717a02698be47d0803aa7468c00acbed2f8bd93a0459cde61dd89', '0x000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7', '0x000000000000000000000000fde4c96c8593536e31f229ea8f37b2ada2699bb2', '0x0000000000000000000000004a6e3ee1fbe0f4524dbf823fe8a7d5448da480a4'],
+    data: '0x0000000000000000000000008dec0465fa6107720358c4457e2505ade0eb60c900000000000000000000000000000000000000000000000000000002549b430100000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000000',
+    transactionHash: '0x1e1e5870fc9d1db5affd403dee53b85fd3e44608bbe60a72e0a04281e5c567d9' },
+  { topics: ['0xb0444523268717a02698be47d0803aa7468c00acbed2f8bd93a0459cde61dd89', '0x0000000000000000000000000000000000000000000000000000000000000000', '0x000000000000000000000000deaddeaddeaddeaddeaddeaddeaddeaddead0000', '0x00000000000000000000000080a62305328c48f0d55cb5eed570b7ead5cacde3'],
+    data: '0x00000000000000000000000080a62305328c48f0d55cb5eed570b7ead5cacde300000000000000000000000000000000000000000000000000005af3107a400000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000000',
+    transactionHash: '0x97215e5171d6e549ad312c9846b981be4bf9cd434aac6a82c981611263cfa199' },
+];
+
+test('Base\'s bridge: the mint is found by sender, recipient and amount, and nothing else is taken for it', () => {
+  const from = '0x4A6E3Ee1fbE0F4524dbf823Fe8a7D5448da480a4';
+  const to = '0x8DEc0465fa6107720358C4457e2505Ade0eB60c9';
+  assert.equal(findBaseMint(MINTS, from, to, 10_009_395_969n)?.transactionHash, MINTS[0].transactionHash);
+  assert.equal(findBaseMint(MINTS, from, to, 10_009_395_968n), null, 'another amount');
+  assert.equal(findBaseMint(MINTS, from, from, 10_009_395_969n), null, 'another recipient');
+  assert.equal(findBaseMint(MINTS, to, to, 10_009_395_969n), null, 'another sender');
+  assert.equal(findBaseMint(MINTS, '0x80a62305328c48f0d55cb5eed570b7ead5cacde3', '0x80a62305328c48f0d55cb5eed570b7ead5cacde3', 100_000_000_000_000n), null, 'ETH, not USDT');
 });

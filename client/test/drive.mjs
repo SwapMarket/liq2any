@@ -1023,6 +1023,23 @@ async function walletStays() {
   step('the wallet reconnects silently after a reload, unless refused or disconnected');
 }
 
+// The amount typed survives a reload of the tab, and an emptied one stays empty.
+async function amountStays() {
+  const page = await newPage();
+  const amount = page.locator('#amount');
+  await amount.waitFor({ timeout: 15000 });
+  await amount.fill('12.5');
+  await page.reload();
+  await amount.waitFor({ timeout: 15000 });
+  if ((await amount.inputValue()) !== '12.5') throw new Error(`the amount after a reload: ${await amount.inputValue()}`);
+  await page.locator('#clear-amount').click();
+  await page.reload();
+  await amount.waitFor({ timeout: 15000 });
+  if ((await amount.inputValue()) !== '') throw new Error('an emptied amount came back after a reload');
+  await page.context().close();
+  step('the amount survives a reload, and an emptied one stays empty');
+}
+
 // The wallet comes up short, as the Polygon endpoint reports it, so no quote should even be asked for.
 async function p2lBalance() {
   const zero = `0x${'0'.repeat(64)}`;
@@ -1731,6 +1748,7 @@ async function look() {
   await connectOrder();
   await p2lBalance();
   await walletStays();
+  await amountStays();
   await pageLoading();
   await networkSwitch();
   await pinnedFiles();

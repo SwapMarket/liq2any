@@ -359,7 +359,7 @@ function gasOf(t, then) {
 
 // Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
 // LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
-const GAS_UNITS = { 'relay-in': 200000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+const GAS_UNITS = { 'relay-in': 200000n, 'relay-cross': 200000n, 'base-bridge': 650000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
 const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
 const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}`;
 
@@ -576,6 +576,7 @@ function inboundCard(rec) {
   if (rec.route === 'mesh-in') return meshInCard(rec);
   if (rec.route === 'cctp-straight') return cctpStraightCard(rec);
   if (rec.route === 'cow-same') return cowSameCard(rec);
+  if (rec.route === 'base-bridge') return baseBridgeCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -1166,6 +1167,107 @@ function cowSameCard(rec) {
     inboundCloseButton(rec));
 }
 
+// ---- Base's own bridge (design section 6.8): Ethereum's USDT locked in it, Base's bridged USDT minted to the recipient ----
+
+async function runBaseBridge(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const B = X.BASE_BRIDGE;
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  if (rec.hash) return;
+  const amount = BigInt(rec.amount);
+  const reader = readerFor(R.ETHEREUM);
+  const held = await reader.tokenBalance(B.l1Token, rec.owner);
+  if (held < amount) throw new Error(`Your wallet on Ethereum holds ${show(held)} USDT, less than ${show(amount)}. Nothing was sent.`);
+  if ((await reader.balance(rec.owner)) === 0n) throw new Error('Your wallet on Ethereum has no ETH for gas. Add a little and try again.');
+  say(`Step 1 of 2, in ${wallet.name}, on Ethereum: approve, if needed. It lets Base's bridge take ${show(amount)} USDT. Nothing moves yet.`);
+  await approveOn(R.ETHEREUM, reader, B.l1Token, B.l1, amount, true, { title: 'Step 1 of 2: approve on Ethereum', detail: `Lets Base's bridge take ${show(amount)} USDT. Nothing moves yet.` });
+  // Where on Base to look for the mint from: its head now, a little before, since nothing minted for this deposit can be older.
+  const from = Number(await readerFor(R.BASE).rpc('eth_blockNumber')) - 30;
+  const call = { to: B.l1, data: X.baseDepositData(rec.dest.recipient, amount), chain: R.ETHEREUM };
+  await reader.simulate({ from: rec.owner, to: call.to, data: call.data });
+  say(`Step 2 of 2, in ${wallet.name}, on Ethereum: lock ${show(amount)} USDT in Base's bridge, for ${short(rec.dest.recipient)} on Base.`);
+  const hash = await wallet.send(call, { title: 'Step 2 of 2: Base\'s bridge on Ethereum', detail: `Locks ${show(amount)} USDT in Base's own bridge; Base mints the same amount of its bridged USDT to ${short(rec.dest.recipient)}.` });
+  save({ hash, sent_at: now(), base_from: from, state: 'sent', text: 'Sent. Waiting for Ethereum to include it…' });
+}
+
+const baseBridgeFollowing = new Set();
+// The deposit on Ethereum, then its mint on Base, found among the bridge's DepositFinalized logs a span of blocks at a time (Base
+// makes five a second, and public endpoints limit a span).
+function followBaseBridge(id) {
+  if (baseBridgeFollowing.has(id)) return;
+  baseBridgeFollowing.add(id);
+  const B = X.BASE_BRIDGE;
+  const pad = (a) => `0x${a.toLowerCase().replace(/^0x/, '').padStart(64, '0')}`;
+  const step = async () => {
+    let rec = loadInbound()[id];
+    if (!rec?.hash || rec.state === 'delivered') {
+      baseBridgeFollowing.delete(id);
+      return;
+    }
+    const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); if (ui.inbound === id) render(); };
+    try {
+      if (!rec.l1_mined) {
+        const r = await readerFor(R.ETHEREUM).receipt(rec.hash);
+        if (r && !r.success) {
+          save({ hash: null, state: 'start', text: 'The deposit failed on Ethereum, so nothing was locked. Try again.' });
+          baseBridgeFollowing.delete(id);
+          return;
+        }
+        if (r) save({ l1_mined: true, text: 'Locked on Ethereum. Base mints it in about three minutes…' });
+      }
+      if (rec.l1_mined) {
+        const base = readerFor(R.BASE);
+        const head = Number(await base.rpc('eth_blockNumber'));
+        const from = rec.base_from;
+        const to = Math.min(head, from + 1999);
+        if (to >= from) {
+          const logs = await base.rpc('eth_getLogs', [{ address: B.l2, fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}`, topics: [B.finalized, pad(B.l1Token), pad(B.l2Token), pad(rec.owner)] }]);
+          const mint = X.findBaseMint(logs, rec.owner, rec.dest.recipient, rec.amount);
+          if (mint) save({ dest_tx: mint.transactionHash, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(BigInt(rec.amount))} USDT to ${short(rec.dest.recipient)} on Base.` });
+          else save({ base_from: to + 1 });
+          if (to < head && !mint) return step();
+        }
+      }
+    } catch (e) {
+      log('warn', `following Base's bridge: ${e.message}`);
+    }
+    setTimeout(step, 10000);
+  };
+  step();
+}
+
+function baseBridgeCard(rec) {
+  followBaseBridge(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const next = !rec.hash && 'Approve, then lock it in Base\'s bridge (needs a little ETH on Ethereum)';
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runBaseBridge(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  const link = (chain, hash) => h('a', { href: chain.explorer(hash), target: '_blank', rel: 'noopener noreferrer' }, chain.explorerName);
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, 'From USDT · Ethereum to USDT · Base'),
+    checklist(rec.created_at, [
+      [`Approve, then lock ${show(BigInt(rec.amount))} USDT in Base's bridge on Ethereum`, !!rec.l1_mined || delivered, rec.sent_at],
+      [`Base mints ${show(BigInt(rec.amount))} USDT to ${short(rec.dest.recipient)}`, delivered, rec.delivered_at],
+    ]),
+    h('p', { class: 'note' }, R.TRUST['base-bridge']),
+    h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text,
+      rec.hash && [' ', link(R.ETHEREUM, rec.hash)], rec.dest_tx && [' · ', link(R.BASE, rec.dest_tx)]),
+    next && [walletView({ evm: true }), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    inboundCloseButton(rec));
+}
+
 // ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
 
 // Approve if it must (only Ethereum's adapter, of USDT), then send. The follower takes it on from there.
@@ -1244,7 +1346,13 @@ async function runRelayIn(id, say) {
   const held = await reader.tokenBalance(from.token, rec.owner);
   if (held < amount) throw new Error(`Your wallet on ${src.name} holds ${show(held)} ${src.token}, less than ${show(amount)}. Nothing was sent.`);
   say('Asking Relay for its order…');
-  const req = RL.request({ originChainId: src.relay.chainId, originCurrency: from.token, destinationChainId: RL.CHAIN_IDS.pol, destinationCurrency: R.USDT0, amount, user: rec.owner, recipient: rec.owner });
+  // To this wallet on Polygon, or straight to the recipient on the target's chain.
+  const dest = rec.dest && R.target(rec.dest.target);
+  const req = RL.request({
+    originChainId: src.relay.chainId, originCurrency: from.token, amount, user: rec.owner,
+    ...(dest ? { destinationChainId: dest.relay.chainId, destinationCurrency: dest.relay.currency, recipient: rec.dest.recipient }
+      : { destinationChainId: RL.CHAIN_IDS.pol, destinationCurrency: R.USDT0, recipient: rec.owner }),
+  });
   // At most 1% under what the form showed, or nothing is sent.
   const q = RL.checkQuote(await RL.quote(req), req, { minOut: BigInt(rec.expected) - BigInt(rec.expected) / 100n });
   save({ request_id: q.requestId, expected: q.out.toString(), min_out: q.minOut.toString() });
@@ -1255,7 +1363,9 @@ async function runRelayIn(id, say) {
   const call = q.calls[q.calls.length - 1];
   await reader.simulate({ from: rec.owner, ...call });
   say(`Step 2 of 2, in ${wallet.name}, on ${src.name}: deposit ${show(amount)} ${src.token} with Relay.`);
-  const hash = await wallet.send({ ...call, chain: from.chain }, { title: `Step 2 of 2: deposit with Relay on ${src.name}`, detail: `${show(amount)} ${src.token} into Relay's depository, for about ${R.cents(q.out, 6)} USDT0 in your Polygon wallet, at least ${R.cents(q.minOut, 6)}.` });
+  const gets = dest ? `${R.label(dest)} to ${short(rec.dest.recipient)}` : 'USDT0 in your Polygon wallet';
+  const d = dest ? dest.relay.decimals : 6;
+  const hash = await wallet.send({ ...call, chain: from.chain }, { title: `Step 2 of 2: deposit with Relay on ${src.name}`, detail: `${show(amount)} ${src.token} into Relay's depository, for about ${R.cents(q.out, d)} ${gets}, at least ${R.cents(q.minOut, d)}.` });
   save({ hash, sent_at: now(), state: 'sent', text: 'Sent. Waiting for Relay to see the deposit…' });
 }
 
@@ -1271,7 +1381,8 @@ function followRelayIn(id) {
     }
     try {
       const st = RL.statusState(await RL.status(rec.request_id));
-      const text = st.state === 'delivered' ? 'Arrived in your Polygon wallet.' : st.text;
+      const dest = rec.dest && R.target(rec.dest.target);
+      const text = st.state === 'delivered' ? (dest ? `Arrived: ${R.label(dest)} to ${short(rec.dest.recipient)}.` : 'Arrived in your Polygon wallet.') : st.text;
       if (st.state !== rec.state || text !== rec.text) {
         saveInbound({ ...rec, state: st.state, text, dest_tx: st.destTx ?? rec.dest_tx ?? null, ...(st.state === 'delivered' ? { delivered_at: now() } : {}) });
         if (ui.inbound === id) render();
@@ -1290,6 +1401,7 @@ function followRelayIn(id) {
 
 function relayInCard(rec) {
   const src = R.SOURCES.find((t) => t.id === rec.source);
+  const dest = rec.dest && R.target(rec.dest.target);
   followRelayIn(rec.id);
   const status = h('p', { class: 'status', id: 'inbound-status' });
   const delivered = rec.state === 'delivered';
@@ -1308,13 +1420,13 @@ function relayInCard(rec) {
   };
   setTrustClaim(true);
   return h('div', { class: 'card inbound', id: 'inbound' },
-    h('h2', {}, `From ${R.label(src)}`),
+    h('h2', {}, dest ? `From ${R.label(src)} to ${R.label(dest)}` : `From ${R.label(src)}`),
     checklist(rec.created_at, [
       [`Approve, then deposit ${show(BigInt(rec.amount))} ${src.token} with Relay on ${src.name}`, !!rec.hash, rec.sent_at],
-      ['Relay pays USDT0 to your Polygon wallet', delivered, rec.delivered_at],
+      [dest ? `Relay pays ${R.label(dest)} to ${short(rec.dest.recipient)}` : 'Relay pays USDT0 to your Polygon wallet', delivered, rec.delivered_at],
       ...thenSteps(rec),
     ].filter(Boolean)),
-    h('p', { class: 'warn custodial-box' }, trustIn('relay-in', rec.direct)),
+    h('p', { class: 'warn custodial-box' }, dest ? R.TRUST['relay-cross'] : trustIn('relay-in', rec.direct)),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : ['problem', 'refunded'].includes(rec.state) ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     rec.hash && relayStatusLink(rec.request_id),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
@@ -2348,10 +2460,16 @@ async function walletConnect() {
 }
 
 // ---- Starting a swap ----
+// The amount typed, kept for this tab only, so a reload doesn't lose it; closing the tab does.
+const AMOUNT_KEY = `liq2any.amount.${NETWORK.name}`;
+try { ui.amount = sessionStorage.getItem(AMOUNT_KEY) ?? ''; } catch { /* storage off: start empty */ }
+function keepAmount() {
+  try { if (ui.amount) sessionStorage.setItem(AMOUNT_KEY, ui.amount); else sessionStorage.removeItem(AMOUNT_KEY); } catch { /* storage off */ }
+}
 // These two stay the same elements across updates. New offers arrive every few seconds, and rebuilding an input could lose what
 // was being typed into it at that moment.
 const amountInput = h('input', {
-  class: 'amount', inputMode: 'decimal', placeholder: '0', id: 'amount', autocomplete: 'off',
+  class: 'amount', inputMode: 'decimal', placeholder: '0', id: 'amount', autocomplete: 'off', value: ui.amount,
   oninput: (e) => { ui.amount = e.target.value; updateForm(); },
 });
 // Empties the amount, and shows only when there's something to empty.
@@ -2523,6 +2641,7 @@ form.el = h('div', { class: 'card' },
   form.address, form.wallet, form.facts, form.agree, form.unfilled, form.go, form.qr);
 
 function updateForm() {
+  keepAmount();
   if (!form.el.isConnected) return;
   const line = $('hero-line');
   if (line && line.textContent !== heroLine()) line.textContent = heroLine();
@@ -2858,7 +2977,7 @@ function crossState() {
   const quoteTo = recipient && !recipientProblem ? recipient : R.STAND_IN[t.format] ?? '';
   const quoteRefund = refundTo && !refundProblem ? refundTo : R.STAND_IN[src.format] ?? '';
   const q = onward.cross?.key === crossKey(src, t, amount, quoteTo, quoteRefund) ? onward.cross : null;
-  const best = q?.options.find((o) => o.route === ui.crossRoute) ?? q?.options[0];
+  const best = q?.options.find((o) => o.id === ui.crossRoute) ?? q?.options[0];
   return { src, t, amount, ownRecipient, recipient, recipientProblem, ownRefund, refundTo, refundProblem, quoteTo, quoteRefund, q, best };
 }
 
@@ -2882,7 +3001,7 @@ function updateCrossForm() {
   const polNeed = best?.route === 'two' && best.then.feeWei > 0n ? best.then.feeWei + LEG_GAS_WEI : 0n;
   const polShort = polNeed && wallet && walletUsdt.address === wallet.address && walletUsdt.wei !== null && walletUsdt.wei < polNeed ? polNeed : 0n;
   refreshWalletUsdt();
-  const agreeKey = custodial ? `${src.id}|${t.id}|${best.route}` : '';
+  const agreeKey = custodial ? `${src.id}|${t.id}|${best.id}` : '';
   const agreed = !custodial || formAgreed.has(agreeKey);
   // NEAR Intents needs no wallet: its deposit can be paid from any wallet or exchange, to the addresses typed in. The others are
   // sent from the wallet.
@@ -2921,19 +3040,19 @@ function updateCrossForm() {
   const kinds = X.crossRoutes(src, t, onward);
   const eurShown = !best || !hasAmount || (src.token === 'EURC') === (t.token === 'EURC') ? null
     : src.token === 'EURC' ? eurRate(best.out, best.decimals ?? 6, amount) : eurRate(amount, src.oneclick?.decimals ?? 6, best.out);
-  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.route}${o.out}`).join()}|${best?.route}|${near}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
-    kinds.length ? kinds.map((k, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'Routes'), h('dd', {}, h('span', { class: k === 'oneclick-cross' ? 'custodial' : '' }, R.ROUTE_NAMES[k]))))
+  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
+    kinds.length ? kinds.map((k, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'Routes'), h('dd', {}, h('span', { class: k === 'oneclick-cross' || k === 'relay-cross' ? 'custodial' : '' }, R.ROUTE_NAMES[k]))))
       : h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`)))
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.
-    best && ['cow-same', 'straight', 'cctp-straight'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
+    best && ['cow-same', 'straight', 'cctp-straight', 'base-bridge'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
     best?.route === 'two' && [
       h('div', { class: 'leg-trust' }, h('dt', {}, 'First'), h('dd', {}, trustIn(best.first.route, true))),
       h('div', { class: 'leg-trust' }, h('dt', {}, 'Then'), h('dd', {}, R.TRUST[best.then.route])),
     ],
     q.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
-      h('button', { class: 'link route-pick', type: 'button', 'data-route': o.route, title: 'Use this route instead', onclick: () => { ui.crossRoute = o.route; updateForm(); } }, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))),
+      h('button', { class: 'link route-pick', type: 'button', 'data-route': o.id, title: 'Use this route instead', onclick: () => { ui.crossRoute = o.id; updateForm(); } }, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))),
     near && h('div', { class: 'leg-other leg-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'NEAR Intents'), ` (${near})`)),
     !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, q.errors[0] ?? 'None now')),
     rateRow(eurShown))));
@@ -2989,6 +3108,19 @@ async function startCross() {
         expected: best.out.toString(), usdc_quoted: best.usdc.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
         text: src.cctpFrom.sell ? `Ready: first, sell the EURC for USDC through CoW on ${src.cctpFrom.chain.name}.`
           : src.cctpFrom.dex ? `Ready: first, swap it for USDC on ${src.cctpFrom.chain.name}.` : `Ready: send it to ${short(recipient)} on ${t.name} through Circle's CCTP.`,
+      };
+    } else if (best.route === 'base-bridge') {
+      rec = {
+        id: newId(), route: 'base-bridge', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
+        expected: best.out.toString(), created_at: now(), state: 'start',
+        text: `Ready: lock it in Base's bridge on Ethereum, for the same amount of USDT to ${short(recipient)} on Base.`,
+      };
+    } else if (best.route === 'relay-cross') {
+      // Relay's way in, with the target as its destination: the same deposit, paid out on the other chain.
+      rec = {
+        id: newId(), route: 'relay-in', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
+        expected: best.out.toString(), created_at: now(), state: 'start',
+        text: `Ready: deposit it with Relay from your wallet on ${src.name}, for ${R.label(t)} to ${short(recipient)}.`,
       };
     } else if (best.route === 'two') {
       // The way in, as from the form, with the way on kept for when it arrives.
@@ -4697,7 +4829,7 @@ function legRows(swaps) {
     const decimals = src.oneclick?.decimals ?? 6;
     // To another chain (design section 6.8): straight or through NEAR Intents to `dest`, or two legs with `then` after Polygon.
     const dest = rec.dest && R.target(rec.dest.target);
-    const route = dest ? (rec.route === 'usdt0-in' ? 'straight' : rec.route ?? 'oneclick-cross') : rec.route ?? 'oneclick';
+    const route = dest ? ({ 'usdt0-in': 'straight', 'relay-in': 'relay-cross' }[rec.route] ?? rec.route ?? 'oneclick-cross') : rec.route ?? 'oneclick';
     out.push(row(rec.id, rec.created_at, `${unitsText(rec.amount, decimals)} ${R.label(src)}`, dest ? R.label(dest) : NETWORK.tokenName, rec.state, [
       fact('Route', R.ROUTE_NAMES[route] ?? route),
       dest && fact('To', h('span', { class: 'mono' }, short(rec.dest.recipient))),

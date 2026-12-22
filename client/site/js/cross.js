@@ -1,8 +1,12 @@
 // Any to any, with no Liquid step (design section 6.8, decision P16): a token on one chain to a token on another, neither of them
-// L-USDt or USDT0 on Polygon. Three kinds of route, each quoted, ranked straight first, then two legs, then custodial:
+// L-USDt or USDT0 on Polygon. These kinds of route, each quoted, ranked straight first, then two legs, then custodial:
 // - straight: the taker's wallet sends USDT0 from its chain straight to the target's through USDT0's own OFTs, one transaction;
-// - two: the existing way in to the taker's own Polygon wallet, then the existing way out of it, as two legs;
+// - two: a way in to the taker's own Polygon wallet, then a way out of it, as two legs: every pair of them that quotes;
+// - base-bridge: Base's own bridge, from Ethereum's USDT to Base's bridged USDT, one deposit from the taker's wallet;
+// - relay-cross: Relay from the source chain to the target in one deposit from the taker's EVM wallet, custodial;
 // - oneclick-cross: NEAR Intents from the source chain to the target, custodial.
+// Every route that quotes is offered (the user's decision, 2026-12-22), less those another beats on every count (dropBeaten); the
+// ranking picks the one shown first.
 
 import * as R from './routes.js';
 
@@ -125,24 +129,78 @@ export async function quoteOneclickCross(src, t, amount, recipient, refundTo, { 
   return { route: 'oneclick-cross', out: BigInt(quote.amountOut), decimals: t.oneclick.decimals, secs: Number(quote.timeEstimate) || null };
 }
 
-// Two legs through the taker's Polygon wallet: the way in without custody that delivers most, or Relay where it is the only way in
-// (Base's bridged USDT), then the best way out on what it delivers. Custodial if either leg is.
+// Two legs through the taker's Polygon wallet: each way in the wallet sends (not NEAR Intents' deposit address), each with every way
+// out on what it delivers. Custodial if either leg is.
 export async function quoteTwo(src, t, amount, owner, recipient, deps) {
   if (!owner) throw new Error('Connect your Polygon wallet: two legs pass through it');
   const into = await (deps.quoteInbound ?? R.quoteInbound)(src, amount.toString(), owner, null, { ...deps, oneclickUsable: false });
-  const first = into.options.find((o) => !R.CUSTODIAL.has(o.route)) ?? (R.nonCustodialSource(src) ? null : into.options.find((o) => o.route === 'relay-in'));
-  if (!first) throw new Error(into.errors[0] ?? `No way in from ${R.label(src)} without custody`);
-  const out = await (deps.quoteLeg ?? R.quoteLeg)(t, first.out, recipient, owner, deps);
-  const then = out.options[0];
-  if (!then) throw new Error(out.errors[0] ?? `No way on to ${R.label(t)}`);
-  return { route: 'two', out: then.out, decimals: then.decimals ?? 6, secs: (first.secs ?? 0) + (then.secs ?? 0) || null, first, then, custodial: R.CUSTODIAL.has(first.route) || R.CUSTODIAL.has(then.route) };
+  const firsts = into.options.filter((o) => o.route !== 'oneclick');
+  if (!firsts.length) throw new Error(into.errors[0] ?? `No way in from ${R.label(src)} that your wallet sends`);
+  const outs = await Promise.allSettled(firsts.map((first) => (deps.quoteLeg ?? R.quoteLeg)(t, first.out, recipient, owner, deps)));
+  const twos = firsts.flatMap((first, i) => (outs[i].status === 'fulfilled' ? outs[i].value.options : []).map((then) => ({
+    route: 'two', out: then.out, decimals: then.decimals ?? 6, secs: (first.secs ?? 0) + (then.secs ?? 0) || null, first, then,
+    custodial: R.CUSTODIAL.has(first.route) || R.CUSTODIAL.has(then.route),
+  })));
+  if (!twos.length) {
+    const why = outs.map((r) => (r.status === 'fulfilled' ? r.value.errors[0] : r.reason?.message)).find(Boolean);
+    throw new Error(why ?? `No way on to ${R.label(t)}`);
+  }
+  return twos;
 }
+
+// Relay from the source chain straight to the target: one deposit from the taker's wallet there, paid out by Relay's solver.
+export async function quoteRelayCross(src, t, amount, owner, recipient, { relay }) {
+  const from = R.relayInFrom(src);
+  if (!from || !t.relay || !relay || src.id === t.id) throw new Error('Relay doesn\'t take this pair');
+  const req = relay.request({ originChainId: src.relay.chainId, originCurrency: from.token, destinationChainId: t.relay.chainId, destinationCurrency: t.relay.currency, amount, user: owner || R.STAND_IN.evm, recipient });
+  return { route: 'relay-cross', ...relay.estimate(await relay.quote(req)), decimals: t.relay.decimals, custodial: true };
+}
+
+// ---- Base's own bridge (the L1StandardBridge, OP Stack): Ethereum's USDT locked in it, and the same amount of Base's bridged USDT
+// minted to the recipient by Base's L2StandardBridge. Read 2026-12-22: version 2.8.0, not paused, its otherBridge 0x42…10, holding
+// 25,831,694.81 USDT for this pair (deposits(USDT, Base USDT)), with Base's USDT's l1Token() Ethereum's USDT and l2Bridge() 0x42…10;
+// about 15 deposits of it in the last 10,000 Ethereum blocks, one of them (Relay's solver, Ethereum block 26688821) minted on Base 173
+// seconds after its block. No fee beyond gas on Ethereum; going back takes the bridge's 7-day withdrawal, which the page doesn't do.
+export const BASE_BRIDGE = {
+  l1: '0x3154Cf16ccdb4C6d922629664174b904d80F2C35',
+  l2: '0x4200000000000000000000000000000000000010',
+  l1Token: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
+  l2Token: '0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2',
+  // The least gas Base gives the mint, paid for on Ethereum. Relay's solver's deposit above asked 22,000 and was minted; 200,000 leaves
+  // room, since a mint that runs out of gas waits on Base to be relayed again by hand.
+  minGas: 200000,
+  // DepositFinalized(address indexed l1Token, address indexed l2Token, address indexed from, address to, uint256 amount, bytes),
+  // emitted by the L2StandardBridge on Base for each deposit it mints.
+  finalized: '0xb0444523268717a02698be47d0803aa7468c00acbed2f8bd93a0459cde61dd89',
+};
+export const baseBridge = (src, t) => src.id === 'usdt-eth' && t.id === 'usdt-base';
+const w32 = (hex) => String(hex).toLowerCase().replace(/^0x/, '').padStart(64, '0');
+const u32 = (v) => BigInt(v).toString(16).padStart(64, '0');
+// depositERC20To(l1Token, l2Token, to, amount, minGasLimit, extraData = 0x).
+export const baseDepositData = (to, amount) => `0x838b2520${w32(BASE_BRIDGE.l1Token)}${w32(BASE_BRIDGE.l2Token)}${w32(to)}${u32(amount)}${u32(BASE_BRIDGE.minGas)}${u32(0xc0)}${u32(0)}`;
+// paused(): the bridge refuses deposits while it is.
+const PAUSED = '0x5c975abb';
+
+export async function quoteBaseBridge(src, t, amount, deps) {
+  if (!baseBridge(src, t)) throw new Error('Not Base\'s bridge');
+  if (/[1-9a-f]/i.test(String(await deps.reader(R.ETHEREUM).call(BASE_BRIDGE.l1, PAUSED)).replace(/^0x/, ''))) throw new Error('Base\'s bridge is paused');
+  return { route: 'base-bridge', out: BigInt(amount), decimals: 6, secs: 180, feeText: 'gas on Ethereum only' };
+}
+
+// The deposit's mint among DepositFinalized logs on Base: from `owner`, to `recipient`, of `amount`. Null if none is.
+export function findBaseMint(logs, owner, recipient, amount) {
+  return logs.find((l) => l.topics?.[0] === BASE_BRIDGE.finalized && l.topics[1] === `0x${w32(BASE_BRIDGE.l1Token)}` && l.topics[2] === `0x${w32(BASE_BRIDGE.l2Token)}`
+    && l.topics[3] === `0x${w32(owner)}` && String(l.data).toLowerCase().slice(2, 66) === w32(recipient) && BigInt(`0x${String(l.data).slice(66, 130)}`) === BigInt(amount)) ?? null;
+}
+
+// One name per route a pair offers, for choosing it: two legs are named by both.
+export const routeId = (o) => (o.route === 'two' ? `two:${o.first.route}:${o.then.route}` : o.route);
 
 // What a route costs in dollars beyond the amount, where known: for two legs, the way in's own (TRX for the mesh, say) and the way
 // out's POL, at `polUsd`.
 const feeUsd = (o, polUsd) => (o.route !== 'two' ? 0
   : (o.first.feeUsd ?? 0) + (o.then.feeWei > 0n && polUsd ? (Number(o.then.feeWei) / 1e18) * polUsd : 0));
-const STRAIGHT = new Set(['cow-same', 'straight', 'cctp-straight']);
+const STRAIGHT = new Set(['cow-same', 'straight', 'cctp-straight', 'base-bridge']);
 export const isCustodial = (o) => o.route === 'oneclick-cross' || !!o.custodial;
 
 // Straight, then two legs, then custodial (the user's decision, 2026-12-10). A route without custody whose fee, where known, is more
@@ -153,14 +211,30 @@ export function rankCross(options, polUsd) {
   return [...options].sort((a, b) => rank(a) - rank(b) || worth(b) - worth(a));
 }
 
+// Leaves out a route another beats on every count (the user's decision, 2026-12-22): one paying at least as much, less any fee
+// known in dollars, with no more custody, no more legs and, where both times are known, no slower, as Relay in one hop beats two legs
+// that end in Relay for less. A faster route stays, as Relay's beside Base's own bridge. `options` ranked; the first of equals stays.
+export function dropBeaten(options, polUsd) {
+  const worth = (o) => Number(o.out) / 10 ** (o.decimals ?? 6) - feeUsd(o, polUsd);
+  const legs = (o) => (o.route === 'two' ? 2 : 1);
+  const kept = [];
+  for (const o of options) {
+    const slower = (p) => p.secs != null && o.secs != null && p.secs > o.secs;
+    if (!kept.some((p) => worth(p) >= worth(o) && Number(isCustodial(p)) <= Number(isCustodial(o)) && legs(p) <= legs(o) && !slower(p))) kept.push(o);
+  }
+  return kept;
+}
+
 // Which routes this pair has, before any amount: straight where both are USDT0 chains (whether the OFTs are joined is read when
-// quoting), two legs where a way in without custody exists, NEAR Intents where it takes the source and pays the target.
+// quoting), two legs where the wallet has a way in, Relay and NEAR Intents where each takes the source and pays the target.
 export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
   return [
     sameChain(src, t) && 'cow-same',
+    baseBridge(src, t) && 'base-bridge',
     src.oftIn && t.eid && src.id !== t.id && 'straight',
     cctpStraight(src, t) && 'cctp-straight',
     (R.nonCustodialSource(src) || R.relayInFrom(src)) && 'two',
+    R.relayInFrom(src) && t.relay && src.id !== t.id && 'relay-cross',
     src.oneclick && t.oneclick && oneclickUsable && !oneclickBad.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id) && 'oneclick-cross',
   ].filter(Boolean);
 }
@@ -171,19 +245,26 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
   const tries = [];
   if (src.oftIn && t.eid && src.id !== t.id) tries.push(quoteStraight(src, t, amount, recipient, deps));
   if (sameChain(src, t)) tries.push(quoteSameChain(src, t, amount, deps, { owner, recipient }));
+  if (baseBridge(src, t)) tries.push(quoteBaseBridge(src, t, amount, deps));
   if (cctpStraight(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps, { owner, recipient }));
   tries.push(quoteTwo(src, t, amount, owner, recipient, deps));
+  if (R.relayInFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayCross(src, t, amount, owner, recipient, deps));
   if (src.oneclick && t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id)) {
     tries.push(quoteOneclickCross(src, t, amount, recipient, refundTo, deps));
   }
   const settled = await Promise.allSettled(tries);
-  const options = rankCross(settled.filter((r) => r.status === 'fulfilled').map((r) => r.value), deps.polUsd);
+  const options = dropBeaten(rankCross(settled.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value), deps.polUsd), deps.polUsd);
+  for (const o of options) o.id = routeId(o);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
   return { options, errors };
 }
 
 R.ROUTE_NAMES.straight = 'USDT0 bridge, straight';
 R.ROUTE_NAMES['oneclick-cross'] = 'NEAR Intents';
+R.ROUTE_NAMES['relay-cross'] = 'Relay';
+R.ROUTE_NAMES['base-bridge'] = 'Base\'s own bridge';
+R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, in 7 days. Nothing passes through Polygon, and the maker isn\'t involved.';
+R.TRUST['relay-cross'] = 'Custodial: Relay holds your funds in flight. Your wallet on this chain approves exactly the amount to Relay\'s depository and deposits it for this order, and Relay\'s solver pays the recipient on the other chain. Only Relay can release what its depository holds, so its quote, and a refund to your wallet if it isn\'t filled, are Relay\'s promise, not enforced on chain. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cctp-straight'] = 'Circle\'s CCTP, straight';
 R.TRUST['cctp-straight'] = 'Without custody: your wallet swaps it for USDC on this chain if it isn\'t USDC already, with a minimum (on Uniswap, or for EURC a gasless CoW order), then burns the USDC with Circle\'s CCTP, and Circle mints it on the other chain, keeping a fee: to the recipient, or for EURC to your own wallet there, which then swaps it for EURC with at most 0.5% slippage. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cow-same'] = 'CoW Protocol, on one chain';

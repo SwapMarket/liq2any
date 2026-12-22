@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as RL from '../site/js/relayapi.js';
 import { SOURCES, TARGETS, label, quoteInbound, quoteLeg, relayInFrom, target } from '../site/js/routes.js';
-import { crossRoutes, quoteTwo } from '../site/js/cross.js';
+import { crossRoutes, isCustodial, quoteRelayCross, quoteTwo } from '../site/js/cross.js';
 
 const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/relay-quote.json', import.meta.url)));
 const USER = '0x1111111111111111111111111111111111111111';
@@ -126,8 +126,22 @@ test('Base\'s USDT on to another chain: two legs, both through Relay, marked cus
   const src = target('usdt-base');
   const t = target('usdt-tron');
   assert.ok(crossRoutes(src, t, { oneclickUsable: false }).includes('two'));
-  const two = await quoteTwo(src, t, 1_000_000_000n, USER, 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi', { relay: relay() });
-  assert.deepEqual([two.first.route, two.then.route, two.custodial], ['relay-in', 'relay', true]);
+  const twos = await quoteTwo(src, t, 1_000_000_000n, USER, 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi', { relay: relay() });
+  assert.deepEqual(twos.map((o) => [o.first.route, o.then.route, o.custodial]), [['relay-in', 'relay', true]]);
+});
+
+test('Relay in one hop: from an EVM wallet straight to the target, custodial, offered beside two legs', async () => {
+  const r = relay();
+  const src = target('usdt-base');
+  const t = target('usdt-tron');
+  assert.ok(crossRoutes(src, t, { oneclickUsable: false }).includes('relay-cross'));
+  assert.ok(!crossRoutes(target('usdt-tron'), target('usdt-sol'), { oneclickUsable: false }).includes('relay-cross'), 'no deposit from Tron\'s wallet');
+  const o = await quoteRelayCross(src, t, 1_000_000_000n, USER, 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi', { relay: r });
+  assert.equal(o.route, 'relay-cross');
+  assert.ok(isCustodial(o));
+  const asked = r.asked[r.asked.length - 1];
+  assert.deepEqual([asked.originChainId, asked.originCurrency.toLowerCase(), asked.destinationChainId, asked.destinationCurrency, asked.user, asked.recipient],
+    [8453, BASE_USDT.toLowerCase(), RL.CHAIN_IDS.tron, t.relay.currency, USER, 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi']);
 });
 
 // /quote/v3, with SwapMarket's key: a real quote of 2026-12-22, the same request. The transactions sit in each step's data, and the
