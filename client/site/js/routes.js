@@ -192,6 +192,7 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   if (t.eid) tries.push(quoteBridge(t, amount, recipient, deps));
   if (t.mesh) tries.push(quoteMesh(t, amount, recipient, deps));
   if (t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(t.id)) tries.push(quoteOneclick(t, amount, recipient, refundTo, deps));
+  else if (t.oneclick && deps.oneclickDown) tries.push(Promise.reject(new Error(ONECLICK_DOWN)));
   if (t.relay && deps.relay) tries.push(quoteRelay(t, amount, recipient, refundTo, deps));
   const settled = await Promise.allSettled(tries);
   const ok = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
@@ -206,6 +207,8 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
 }
 
 // A dollar amount in brackets, after a gas amount quoted in its own coin (the user's decision, 2026-12-23), or nothing if unknown.
+// Why NEAR Intents isn't quoted while its token list doesn't load: told where it would be offered.
+export const ONECLICK_DOWN = 'NEAR Intents: not answering now';
 export const usdText = (v) => (v == null || !Number.isFinite(v) ? '' : v < 0.001 ? ' (under $0.001)' : ` (about $${v < 0.01 ? v.toFixed(3) : v.toFixed(2)})`);
 // A fee paid in a chain's gas token, in dollars at `gasUsd[symbol]`, or undefined where that price isn't known.
 export const gasFeeUsd = (wei, symbol, gasUsd) => (gasUsd?.[symbol] ? (Number(wei) / 1e18) * gasUsd[symbol] : undefined);
@@ -540,7 +543,9 @@ export async function quoteInbound(src, amount, recipient, refundTo, deps) {
   if (src.oftIn) tries.push(quoteUsdt0In(src, amount, recipient, deps));
   if (src.meshIn) tries.push(quoteMeshIn(src, amount, recipient, deps));
   if (src.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id)) tries.push(quoteOneclickIn(src, amount, recipient, refundTo, deps));
+  else if (src.oneclick && deps.oneclickDown) tries.push(Promise.reject(new Error(ONECLICK_DOWN)));
   if (relayInFrom(src) && deps.relay) tries.push(quoteRelayIn(src, amount, recipient, deps));
+  if (relayDepositFrom(src) && deps.relay) tries.push(quoteRelayDepIn(src, amount, recipient, refundTo || STAND_IN[src.format], deps));
   const settled = await Promise.allSettled(tries);
   const options = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
@@ -876,4 +881,14 @@ export function relayInFrom(src) {
   if (src.cctpIn) return { chain: src.cctpIn, token: src.cctpIn.usdc };
   return null;
 }
+// Tron and Solana, where the page's wallet can't call Relay's depository: a single-use deposit address instead (relayapi.js), paid
+// from the wallet or from anywhere, so it needs the key (swapmarket.github.io only).
+export const relayDepositFrom = (src) => (src.relay && ['tron', 'solana'].includes(src.format) && src.oneclick?.contract ? src.relay : null);
+async function quoteRelayDepIn(src, amount, recipient, refundTo, { relay }) {
+  const req = relay.depositRequest({ originChainId: src.relay.chainId, originCurrency: src.relay.currency, destinationChainId: RELAY_CHAINS.pol, destinationCurrency: USDT0, amount, user: refundTo, recipient: recipient || STAND_IN.evm, refundTo });
+  return { route: 'relay-dep-in', ...relay.estimate(await relay.quoteDeposit(req)) };
+}
+ROUTE_NAMES['relay-dep-in'] = 'Relay';
+CUSTODIAL.add('relay-dep-in');
+TRUST['relay-dep-in'] = 'Custodial: Relay holds your funds in flight. You pay a single-use deposit address Relay gives for this order, from your wallet or any other, and Relay\'s solver pays USDT0 to your Polygon wallet, at the rate when your deposit arrives. Its quote is a promise, not enforced on chain; if it isn\'t filled, Relay refunds the deposit to your refund address there, less the refund\'s gas. Send only this token on this chain: anything else may be lost. Then the swap to Liquid is atomic, as always.';
 TRUST['relay-in'] = 'Custodial: Relay holds your funds in flight. Your wallet on the other chain approves exactly the amount to Relay\'s depository there and deposits it for this order, and Relay\'s solver pays USDT0 to your Polygon wallet. Only Relay can release what its depository holds, so its quote, and a refund if it isn\'t filled, are Relay\'s promise, not enforced on chain. Then the swap to Liquid is atomic, as always.';

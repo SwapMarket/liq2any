@@ -96,18 +96,38 @@ if (onward.ready && settings.cross && ui.source === settings.source && R.TARGETS
 // The direction last chosen, kept with the settings, so a reload comes back to it.
 if (settings.direction === 'P2L' || settings.direction === 'L2P') ui.direction = settings.direction;
 
-// NEAR Intents' token list, checked against what routes.js pins. Without it, only USDT0's bridge is offered.
+// NEAR Intents' token list, checked against what routes.js pins. Without it, NEAR Intents isn't offered and the forms say it isn't
+// answering; it is asked again every 2 minutes until it loads (the user's decision, 2026-12-23). Prices it lacks come from Relay.
+const ONECLICK_RETRY_MS = 120_000;
 async function loadOneclick() {
   if (!onward.ready) return;
   try {
     const list = await OC.tokens();
     const checked = R.checkOneclickList(list);
     Object.assign(onward, { oneclickUsable: checked.usable, oneclickBad: checked.bad, gasUsd: { ETH: list.find((x) => x.assetId === 'nep141:eth.omft.near')?.price, AVAX: list.find((x) => x.assetId === 'nep141:avax.omdep.near')?.price }, polUsd: list.find((x) => x.assetId === 'nep141:pol.omdep.near')?.price ?? null, trxUsd: list.find((x) => x.assetId === 'nep141:tron.omft.near')?.price ?? null, solUsd: list.find((x) => x.assetId === 'nep141:sol.omft.near')?.price ?? null });
+    onward.oneclickDown = false;
     if (checked.bad.length) log('warn', `NEAR Intents' list no longer matches for ${checked.bad.join(', ')}, so those aren't offered through it`);
   } catch (e) {
     log('warn', `NEAR Intents' list: ${e.message}`);
+    onward.oneclickDown = true;
+    setTimeout(loadOneclick, ONECLICK_RETRY_MS);
   }
+  await pricesFromRelay();
+  // Quotes made without NEAR Intents, or without prices, are made again.
+  onward.cross = null;
+  onward.leg = null;
+  // Not one a two-leg route is starting from.
+  if (onward.inbound?.key !== 'cross') onward.inbound = null;
   if (form.el.isConnected) updateForm();
+}
+
+// Gas coins' prices NEAR Intents' list didn't give, from Relay; any it can't give stay unknown, and their fees show without dollars.
+async function pricesFromRelay() {
+  const have = { ETH: onward.gasUsd.ETH, AVAX: onward.gasUsd.AVAX, POL: onward.polUsd, TRX: onward.trxUsd, SOL: onward.solUsd };
+  const missing = Object.keys(RL.GAS_COINS).filter((k) => !have[k]);
+  const got = await Promise.all(missing.map((k) => RL.price(...RL.GAS_COINS[k]).catch(() => null)));
+  missing.forEach((k, i) => { have[k] = got[i] ?? have[k]; });
+  Object.assign(onward, { gasUsd: { ...onward.gasUsd, ETH: have.ETH, AVAX: have.AVAX }, polUsd: have.POL ?? null, trxUsd: have.TRX ?? null, solUsd: have.SOL ?? null });
 }
 
 const tokenIcon = (t) => (t === R.HERE ? 'polygon.svg' : t.token === 'USDC' ? 'usdc.svg' : t.token === 'EURC' ? 'eurc.svg' : 'tether.svg');
@@ -120,7 +140,7 @@ const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd, gasUsd: onward.gasUsd });
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickDown: !!onward.oneclickDown, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd, gasUsd: onward.gasUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -272,7 +292,12 @@ function crossFrom() {
   const from = currentPair().from;
   return ['here', 'liquid', 'lbtc'].includes(from) ? null : R.SOURCES.find((x) => x.id === from) ?? null;
 }
-const CROSS_CUSTODIAL = new Set(['relay-cross', 'oneclick-cross']);
+const CROSS_CUSTODIAL = new Set(['relay-cross', 'oneclick-cross', 'relay-dep-cross']);
+// Routes paid to a deposit address, from the wallet or by hand, with a refund address on the source's chain.
+const DEPOSIT_ROUTES = new Set(['oneclick', 'relay-dep-in', 'oneclick-cross', 'relay-dep-cross']);
+// Who a deposit record pays, as its card names it.
+const viaOf = (rec) => (rec.provider === 'relay' ? 'Relay' : 'NEAR Intents');
+const viaOwn = (rec) => (rec.provider === 'relay' ? 'Relay\'s' : 'NEAR Intents\'');
 const crossKinds = (src, t) => X.crossRoutes(src, t, onward);
 // The routes across chains a pair has, by name, as the form lists them: custodial ones in red, after those without custody. Two
 // legs aren't named where one hop without custody exists: they take longer and seldom pay more, so the form mostly leaves them out.
@@ -517,6 +542,24 @@ async function startInbound() {
   const refundTo = ui.refund.trim() || ownAddressOn(src);
   const to = ui.to.trim();
   const shown = onward.inbound?.out ?? 0n;
+  if (best?.route === 'relay-dep-in') {
+    try {
+      const req = RL.depositRequest({ originChainId: src.relay.chainId, originCurrency: src.relay.currency, destinationChainId: RL.CHAIN_IDS.pol, destinationCurrency: R.USDT0, amount: amount.toString(), user: refundTo, recipient: wallet.address, refundTo });
+      // At most 1% under what the form showed, or nothing is shown to pay.
+      const q = RL.checkDepositQuote(await RL.quoteDeposit(req), req, { minOut: shown - shown / 100n, addressOk: (a) => !R.addressProblem(src, a, W.polygon_address_problem) && ![wallet.address, refundTo, to].includes(a) });
+      const rec = {
+        id: JSON.parse(W.new_nostr_key()).secret.slice(0, 16), route: 'relay-dep-in', provider: 'relay', request_id: q.requestId, source: src.id, amount: amount.toString(), deposit: q.deposit,
+        deadline: new Date(q.deadline * 1000).toISOString(), expected: q.out.toString(), min_out: q.minOut.toString(), refund_to: refundTo, owner: wallet.address, to, direct: !!form.direct,
+        created_at: now(), state: 'waiting', text: 'Waiting for your deposit…', auto_send: !!form.walletPays, by_wallet: !!form.walletPays,
+      };
+      saveInbound(rec);
+      ui.inbound = rec.id;
+      render();
+    } catch (e) {
+      fail(e);
+    }
+    return;
+  }
   try {
     const req = OC.request({ origin: src.oneclick.id, destination: R.POLYGON_USDT0_ONECLICK, amount: amount.toString(), recipient: wallet.address, refundTo, dry: false });
     const resp = await OC.quote(req);
@@ -566,7 +609,7 @@ function followInbound(id) {
       // To another chain (design section 6.8), in the target's token and decimals.
       const dest = rec.dest && R.target(rec.dest.target);
       const outText = (v) => (dest ? `${R.cents(BigInt(v ?? 0), rec.dest.decimals ?? 6)} ${dest.token}` : `${R.cents(BigInt(v ?? 0), 6)} USDT0`);
-      const st = OC.statusState(await OC.status(rec.deposit), outText);
+      const st = rec.provider === 'relay' ? relayDepositState(await RL.status(rec.request_id), rec) : OC.statusState(await OC.status(rec.deposit), outText);
       if (st.state === 'delivered') st.text = `Delivered ${outText(st.amountOut)} ${dest ? `to ${short(rec.dest.recipient)} on ${dest.name}` : 'to your Polygon wallet'}.`;
       if (st.state !== rec.state || st.text !== rec.text) {
         saveInbound({ ...rec, state: st.state, text: st.text, amount_out: st.amountOut ?? rec.amount_out ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null });
@@ -582,6 +625,15 @@ function followInbound(id) {
     setTimeout(step, 8000);
   };
   step();
+}
+
+// Relay's status of a deposit-address order, as the deposit card shows it: what arrives is the quote's, as Relay reports no amount.
+function relayDepositState(s, rec) {
+  const st = RL.statusState(s);
+  if (st.state === 'delivered') st.amountOut = rec.expected;
+  if (st.state === 'refunded') st.text = `Relay refunded the deposit to ${rec.refund_to}, less the refund's gas.`;
+  if (st.state === 'waiting' && rec.sent_hash) st.text = 'Sent. Waiting for Relay to see the deposit…';
+  return st;
 }
 
 // The USDT0 arrived: the P→L swap, as the form makes it, from what is in the wallet, to the Liquid address given before.
@@ -610,6 +662,7 @@ function inboundCard(rec) {
   if (rec.route === 'base-bridge') return baseBridgeCard(rec);
   if (rec.route === 'base-withdraw') return baseWithdrawCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
+  const relay = rec.provider === 'relay';
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
   if (!['delivered', 'refunded'].includes(rec.state)) followInbound(rec.id);
@@ -624,20 +677,21 @@ function inboundCard(rec) {
   const dest = rec.dest && R.target(rec.dest.target);
   const pays = dest ? `about ${R.cents(BigInt(rec.expected), rec.dest.decimals ?? 6)} ${dest.token}, at least ${R.cents(BigInt(rec.min_out), rec.dest.decimals ?? 6)}, to ${short(rec.dest.recipient)} on ${dest.name}`
     : `about ${R.cents(BigInt(rec.expected), 6)} USDT0, at least ${R.cents(BigInt(rec.min_out), 6)}, to your Polygon wallet ${short(rec.owner)}`;
-  const trust = dest ? R.TRUST['oneclick-cross'] : trustIn('inbound', rec.direct);
+  const trust = relay ? (dest ? R.TRUST['relay-dep-cross'] : trustIn('relay-dep-in', rec.direct)) : dest ? R.TRUST['oneclick-cross'] : trustIn('inbound', rec.direct);
+  const refundNote = relay ? `If Relay can't fill it, it refunds it to ${rec.refund_to} on ${src.name}.` : `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`;
   return h('div', { class: 'card inbound', id: 'inbound' },
     h('h2', {}, arrived ? `Arrived on ${dest ? dest.name : 'Polygon'}` : `Pay ${amountText} ${src.token} on ${src.name}`),
     !arrived && rec.state !== 'refunded' && byWallet && [
-      h('p', { class: 'note' }, `This wallet sends ${amountText} ${src.token} on ${src.name} to NEAR Intents' one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}. NEAR Intents then pays ${pays}.`),
+      h('p', { class: 'note' }, `This wallet sends ${amountText} ${src.token} on ${src.name} to ${viaOwn(rec)} one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}. ${viaOf(rec)} then pays ${pays}.`),
       !rec.sent_hash && rec.sent_note && h('p', { class: 'warn deposit-note' }, rec.sent_note),
       ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
       ...(rec.sent_hash ? [h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in this transaction:`), copyable('deposit-tx', rec.sent_hash, rec.sent_hash, 'Transaction')] : []),
       !rec.sent_hash && h('button', { class: 'link', id: 'deposit-by-hand', type: 'button', onclick: () => { saveInbound({ ...loadInbound()[rec.id], by_wallet: false, auto_send: false }); render(); } }, 'Pay from another wallet or exchange instead'),
       h('p', { class: 'warn custodial-box' }, trust),
-      h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
+      h('p', { class: 'note' }, refundNote),
     ],
     !arrived && rec.state !== 'refunded' && !byWallet && [
-      h('p', { class: 'note' }, `Send exactly ${amountText} ${src.token} on ${src.name} to this address, from any wallet or exchange, before ${new Date(rec.deadline).toLocaleString()}. NEAR Intents then pays ${pays}.`),
+      h('p', { class: 'note' }, `Send exactly ${amountText} ${src.token} on ${src.name} to this address, from any wallet or exchange, ${relay ? 'once only' : `before ${new Date(rec.deadline).toLocaleString()}`}. ${viaOf(rec)} then pays ${pays}.`),
       copyable('deposit-address', rec.deposit, rec.deposit, 'Deposit address'),
       qr,
       copyable('deposit-amount', `${amountText} ${src.token}`, amountText, 'Amount'),
@@ -645,7 +699,7 @@ function inboundCard(rec) {
       ...[!rec.sent_hash && sendDepositView(rec, src)].flat(),
       ...(rec.sent_hash ? [h('p', { class: 'note', id: 'deposit-sent' }, `Sent from this wallet on ${src.name}, in this transaction:`), copyable('deposit-tx', rec.sent_hash, rec.sent_hash, 'Transaction')] : []),
       h('p', { class: 'warn custodial-box' }, trust),
-      h('p', { class: 'note' }, `If it isn't filled by the deadline, it goes back to ${rec.refund_to} on ${src.name}.`),
+      h('p', { class: 'note' }, refundNote),
     ],
     h('p', { class: arrived ? 'good inbound-state' : rec.state === 'problem' || rec.state === 'refunded' ? 'warn inbound-state' : 'status spin inbound-state' }, rec.text),
     arrived && !rec.direct && [
@@ -653,8 +707,8 @@ function inboundCard(rec) {
       h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     ],
     // Once delivered, there is nothing to follow up or dispute.
-    !arrived && nearStatusLink(rec.deposit),
-    !arrived && quoteCopyButton(rec.response, rec.deposit),
+    !arrived && (relay ? relayStatusLink(rec.request_id) : nearStatusLink(rec.deposit)),
+    !arrived && !relay && quoteCopyButton(rec.response, rec.deposit),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: arrived || rec.state === 'refunded' ? () => { saveInbound({ ...rec, closed: true }); backToForm(); } : close }, arrived || rec.state === 'refunded' ? 'Close' : rec.state === 'waiting' && !rec.sent_hash ? 'Cancel. Not paid yet, so nothing to undo' : 'Hide this. Paid deposits still arrive in your wallet'));
 }
 
@@ -679,10 +733,10 @@ function sendDepositView(rec, src) {
     try {
       const call = { to: at.token, data: W.build_transfer_call(rec.deposit, amount.toString()), ...chain.ride };
       await at.reader.simulate({ from: wallet.address, ...call });
-      status.textContent = `In ${wallet.name}, on ${src.name}: send ${unitsText(amount, 6)} ${src.token} to NEAR Intents' deposit address.`;
-      const hash = await wallet.send(call, { title: `Pay NEAR Intents on ${src.name}`, detail: `${unitsText(amount, 6)} ${src.token} to its one-time deposit address ${short(rec.deposit)}.` });
+      status.textContent = `In ${wallet.name}, on ${src.name}: send ${unitsText(amount, 6)} ${src.token} to ${viaOwn(rec)} deposit address.`;
+      const hash = await wallet.send(call, { title: `Pay ${viaOf(rec)} on ${src.name}`, detail: `${unitsText(amount, 6)} ${src.token} to its one-time deposit address ${short(rec.deposit)}.` });
       saveInbound({ ...loadInbound()[rec.id], sent_hash: hash });
-      OC.submitDeposit(hash, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
+      if (rec.provider !== 'relay') OC.submitDeposit(hash, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
       render();
     } catch (e) {
       status.textContent = '';
@@ -763,7 +817,7 @@ function nonEvmDepositView(rec, src) {
       const sent = src.format === 'solana' ? await sendSolanaDeposit(rec, src, owner, amount, status) : { id: await sendTronDeposit(rec, src, owner, amount, cost.value, status) };
       const id = sent.id;
       saveInbound({ ...loadInbound()[rec.id], sent_hash: id, sent_blockhash: sent.blockhash ?? null, sent_landed: false, sent_note: null });
-      OC.submitDeposit(id, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
+      if (rec.provider !== 'relay') OC.submitDeposit(id, rec.deposit).catch((e) => log('warn', `NEAR Intents' deposit notice: ${e.message}`));
       render();
     } catch (e) {
       status.textContent = '';
@@ -783,8 +837,8 @@ async function sendSolanaDeposit(rec, src, owner, amount, status) {
   const unsigned = NE.withSignature(message);
   const sim = await NE.solanaRpc('simulateTransaction', [NE.b64(unsigned), { encoding: 'base64', sigVerify: false, commitment: 'confirmed' }]);
   if (sim.value?.err) throw new Error(`Solana says the transfer would fail (${JSON.stringify(sim.value.err)}). Nothing was signed.`);
-  status.textContent = `In ${wallet.name}, on Solana: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to NEAR Intents' deposit address.`;
-  const res = await wallet.signSolana(unsigned, { title: 'Pay NEAR Intents on Solana', detail: `${unitsText(amount, src.oneclick.decimals)} ${src.token} to its one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}.` });
+  status.textContent = `In ${wallet.name}, on Solana: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to ${viaOwn(rec)} deposit address.`;
+  const res = await wallet.signSolana(unsigned, { title: `Pay ${viaOf(rec)} on Solana`, detail: `${unitsText(amount, src.oneclick.decimals)} ${src.token} to its one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}.` });
   let signed;
   if (res?.transaction) {
     signed = NE.unb64(res.transaction);
@@ -814,8 +868,8 @@ async function sendTronDeposit(rec, src, owner, amount, cost, status) {
   if (built?.result?.result !== true) throw new Error('TronGrid refused to build the transfer.');
   const tx = built.transaction;
   await NE.checkTronTx(tx, { owner, contract: src.oneclick.contract, data, maxFeeLimit: feeLimit, now: Date.now() });
-  status.textContent = `In ${wallet.name}, on Tron: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to NEAR Intents' deposit address.`;
-  const signed = await wallet.signTron(tx, { title: 'Pay NEAR Intents on Tron', detail: `${unitsText(amount, src.oneclick.decimals)} ${src.token} to its one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}.` });
+  status.textContent = `In ${wallet.name}, on Tron: send ${unitsText(amount, src.oneclick.decimals)} ${src.token} to ${viaOwn(rec)} deposit address.`;
+  const signed = await wallet.signTron(tx, { title: `Pay ${viaOf(rec)} on Tron`, detail: `${unitsText(amount, src.oneclick.decimals)} ${src.token} to its one-time deposit address ${rec.deposit.slice(0, 6)}…${rec.deposit.slice(-4)}.` });
   if (signed.txID !== tx.txID || signed.raw_data_hex !== tx.raw_data_hex) throw new Error('The wallet changed the transaction. Nothing was sent.');
   status.textContent = 'Sending on Tron…';
   const sent = await NE.tronApi('/wallet/broadcasttransaction', signed);
@@ -2085,6 +2139,14 @@ function eurRate(usd, usdDecimals, eur) {
   return Number(usd) / 10 ** usdDecimals / (Number(eur) / 1e6);
 }
 const rateRow = (r) => r && h('div', { id: 'eur-rate' }, h('dt', {}, 'Effective rate'), h('dd', {}, `1 EURC = ${r.toFixed(4)} USD`));
+// Why Relay in one hop isn't offered, from the quote's errors, or null if it wasn't asked.
+const relayBusy = (q) => q.errors.includes(RL.BUSY);
+function relayRefusal(errors = []) {
+  if (errors.includes(RL.BUSY)) return 'busy: too many quotes from here, asking again in a minute';
+  const e = errors.find((x) => /^Relay/.test(x));
+  return e ? e.replace(/^Relay:\s*/, '').replace(/\.$/, '').replace(/^\w/, (c) => c.toLowerCase()) : null;
+}
+
 function nearRefusal(errors = [], token = '') {
   const e = errors.find((x) => /^(Too little for )?NEAR Intents/.test(x));
   if (!e) return null;
@@ -2100,7 +2162,7 @@ function nearRefusal(errors = [], token = '') {
 // NEAR Intents' moves whatever the address, so it says only that.
 const estimateNote = (o, t) => (o.route === 'eurc' ? `Until you enter your address. The route on ${o.dest} depends on whether that wallet holds ETH there.`
   : o.route === 'mesh' && t.chain === 'sol' ? 'Until you enter your address. A wallet with no USDT account yet adds about 0.002 SOL of rent to the fee.'
-    : ['oneclick', 'relay', 'relay-in'].includes(o.route) ? 'Quote moves with the market.' : '');
+    : ['oneclick', 'relay', 'relay-in', 'relay-dep-in'].includes(o.route) ? 'Quote moves with the market.' : '');
 const legText = (o) => `${R.ROUTE_NAMES[o.route]}${o.secs ? `, about ${duration(o.secs)}` : ''}${o.feeWei > 0n ? `, ${pol(o.feeWei)} fee${usd(o.feeWei)}` : ''}${o.feeText ? `, ${o.feeText}` : ''}${o.kept ? (o.kept.units < 10000n ? `, keeps under 0.01 ${o.kept.token}` : `, keeps about ${R.cents(o.kept.units, 6)} ${o.kept.token}`) : o.route === 'eurc' || o.route === 'cctp' || o.route === 'cctp-in' ? `, Circle keeps up to ${show(o.cctpFee)} USDC` : ''}${o.gasless ? `, gasless on ${o.dest} through CoW` : ''}`;
 
 function fail(e) {
@@ -2890,10 +2952,10 @@ function updateForm() {
   // The route in chosen from the alternatives, or the first, the cheapest.
   const inBest = inQuote?.options.find((o) => o.route === ui.inRoute) ?? inQuote?.options[0];
   // Only NEAR Intents refunds to an address on the source chain; a route without custody stays in the taker's own wallet.
-  const needsRefund = inbound && !!src.oneclick && (!inBest || inBest.route === 'oneclick');
+  const needsRefund = inbound && !!src.oneclick && (!inBest || DEPOSIT_ROUTES.has(inBest.route));
   // A route the wallet sends needs gas on the source's chain: said before anything is asked of the wallet.
   const chainOfSrc = inbound ? sourceChain(src) : null;
-  const gas = inBest && inBest.route !== 'oneclick' && chainOfSrc ? gasOf(src, () => form.el.isConnected && updateForm()) : undefined;
+  const gas = inBest && !DEPOSIT_ROUTES.has(inBest.route) && chainOfSrc ? gasOf(src, () => form.el.isConnected && updateForm()) : undefined;
   const gasNeed = gas && gasNeeded(inBest.route, gas, inBest.nativeFee ?? 0n);
   const gasShort = gas && gas.wei < gasNeed ? { need: gasNeed, have: gas.wei } : null;
   const send = inbound ? (inBest?.out ?? 0n) : units(ui.amount);
@@ -2935,7 +2997,7 @@ function updateForm() {
   // No more than the wallet holds: on Polygon for an atomic swap, or on the other chain when the wallet itself sends from there. A
   // deposit address can be paid from anywhere, so NEAR Intents' route isn't held to it.
   const heldUnits = inbound ? heldOf(src, () => form.el.isConnected && updateForm()) : undefined;
-  const overHeld = inbound ? heldUnits !== undefined && srcAmount > heldUnits && inBest && inBest.route !== 'oneclick'
+  const overHeld = inbound ? heldUnits !== undefined && srcAmount > heldUnits && inBest && !DEPOSIT_ROUTES.has(inBest.route)
     : holdsPolygon !== null && send > holdsPolygon;
   // L→P to Polygon itself needs no wallet: an address is enough, and the page sends the claim itself.
   const walletless = ui.direction === 'L2P' && !onwards && !wallet && !noLiquid;
@@ -2952,7 +3014,7 @@ function updateForm() {
   // The footer's claim of no custodian holds only while no custodial route is chosen on the form.
   setTrustClaim((inBest && R.CUSTODIAL.has(inBest.route)) || (best && R.CUSTODIAL.has(best.route)));
   // NEAR Intents' deposit, when the wallet holds the token there and can sign on that chain: one press gets the address and sends.
-  const walletPays = inbound && inBest?.route === 'oneclick' && heldUnits !== undefined && srcAmount > 0n && heldUnits >= srcAmount
+  const walletPays = inbound && DEPOSIT_ROUTES.has(inBest?.route) && heldUnits !== undefined && srcAmount > 0n && heldUnits >= srcAmount
     && (src.format === 'evm' ? !!sourceChain(src) : !!(src.format === 'solana' ? wallet?.signSolana : src.format === 'tron' ? wallet?.signTron : null));
   form.walletPays = walletPays;
   // A custodial way in: its terms shown, and ticked, before anything starts, as the onward card asks for its own.
@@ -2980,7 +3042,7 @@ function updateForm() {
     : inbound && inQuote && !inBest ? (inQuote.errors[0] ?? 'No route can quote this now').replace(/\.$/, '') : inbound && !inQuote ? 'Quoting the route in…'
       : !direct && !plan.fills.length ? 'No maker fits this amount' : needsAddress && !ui.to.trim() ? 'Enter a Liquid address' : toProblem ? toProblem.replace(/\.$/, '')
         : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '')
-          : !agreed ? 'Tick that you have read this' : inbound ? (inBest.route === 'oneclick' ? (walletPays ? `Send ${unitsText(srcAmount, src.oneclick?.decimals ?? 6)} ${src.token} from this wallet` : 'Get a deposit address') : `Start from ${R.label(src)}`)
+          : !agreed ? 'Tick that you have read this' : inbound ? (DEPOSIT_ROUTES.has(inBest.route) ? (walletPays ? `Send ${unitsText(srcAmount, src.oneclick?.decimals ?? 6)} ${src.token} from this wallet` : 'Get a deposit address') : `Start from ${R.label(src)}`)
           : onwards && !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '') : onwards && !leg ? 'Quoting the route…' : onwards && !best ? `No route to ${R.label(t)} now`
       : direct ? `Send to ${R.label(t)}`
       : plan.fills.length > 1 ? `Get ${plan.fills.length} firm quotes` : 'Get a firm quote';
@@ -3214,14 +3276,18 @@ function updateCrossForm() {
   const { src, t, amount, ownRecipient, recipient, recipientProblem, ownRefund, refundTo, refundProblem, quoteTo, quoteRefund, q, best } = crossState();
   const hasAmount = amount > 0n;
   if (hasAmount && quoteTo) quoteCrossSoon(src, t, amount, quoteTo, quoteRefund);
-  // Before an amount, the routes as the form will offer them, quoted for a nominal 100, so the list doesn't change once one is typed.
-  const nominal = 100n * 10n ** BigInt(src.oneclick?.decimals ?? 6);
-  if (!hasAmount && quoteTo) quoteCrossSoon(src, t, nominal, quoteTo, quoteRefund);
-  const preview = !hasAmount && onward.cross?.key === crossKey(src, t, nominal, quoteTo, quoteRefund) ? onward.cross : null;
+  // Relay busy: its quote asked again once it may answer, the rest kept as they are (the user's decision, 2026-12-23).
+  if (q && relayBusy(q) && !onward.relayRetry) {
+    onward.relayRetry = setTimeout(() => {
+      onward.relayRetry = null;
+      if (onward.cross === q) onward.cross = null;
+      if (form.el.isConnected) updateForm();
+    }, RL.BUSY_MS + 1000);
+  }
   const custodial = !!best && X.isCustodial(best);
-  const needsRefund = best?.route === 'oneclick-cross';
+  const needsRefund = DEPOSIT_ROUTES.has(best?.route);
   // Straight and two legs are sent by this wallet on the source chain: no more than it holds, with gas there for the fee.
-  const walletSends = !!best && best.route !== 'oneclick-cross';
+  const walletSends = !!best && !DEPOSIT_ROUTES.has(best.route);
   const heldUnits = heldOf(src, () => form.el.isConnected && updateForm());
   const overHeld = walletSends && heldUnits !== undefined && amount > heldUnits;
   const first = best?.route === 'two' ? best.first : best;
@@ -3238,7 +3304,7 @@ function updateCrossForm() {
   const agreed = !custodial || formAgreed.has(agreeKey);
   // NEAR Intents needs no wallet: its deposit can be paid from any wallet or exchange, to the addresses typed in. The others are
   // sent from the wallet.
-  form.connects = hasAmount && !wallet && !(q && !best) && best?.route !== 'oneclick-cross';
+  form.connects = hasAmount && !wallet && !(q && !best) && !DEPOSIT_ROUTES.has(best?.route);
   form.direct = true;
   setText(form.title, 'Send across chains');
   setText(form.sub, 'No swap with Liquid: from one chain to another, through the route shown.');
@@ -3273,11 +3339,11 @@ function updateCrossForm() {
   const kinds = X.crossRoutes(src, t, onward);
   const eurShown = !best || !hasAmount || (src.token === 'EURC') === (t.token === 'EURC') ? null
     : src.token === 'EURC' ? eurRate(best.out, best.decimals ?? 6, amount) : eurRate(amount, src.oneclick?.decimals ?? 6, best.out);
-  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${q?.errors.join()}|${preview?.options.map((o) => `${o.id}${o.out}`).join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
+  // Only the amount entered is quoted (the user's decision, 2026-12-23): before one, the routes by name.
+  const relayLine = q && !q.options.some((o) => o.route === 'relay-cross') && kinds.includes('relay-cross') ? relayRefusal(q.errors) : null;
+  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${relayLine}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
     !kinds.length ? h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`))
-      : !preview ? h('div', { class: 'leg-other' }, h('dt', {}, 'Routes'), h('dd', {}, `Quoting them for 100 ${src.token}…`))
-      : preview.options.length ? preview.options.map((o, i) => h('div', { class: 'leg-other' }, h('dt', {}, i ? 'Or' : 'For 100'), h('dd', {}, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))
-      : h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, preview.errors[0] ?? 'None now')))
+      : h('div', { class: 'leg-other' }, h('dt', {}, 'Routes'), h('dd', {}, crossVia(src, t))))
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.
@@ -3289,6 +3355,7 @@ function updateCrossForm() {
     q.options.filter((o) => o !== best).map((o) => h('div', { class: 'leg-other' }, h('dt', {}, 'Or'), h('dd', {},
       h('button', { class: 'link route-pick', type: 'button', 'data-route': o.id, title: 'Use this route instead', onclick: () => { ui.crossRoute = o.id; updateForm(); } }, crossLine(o, `: ${R.cents(o.out, o.decimals ?? 6)}`))))),
     near && h('div', { class: 'leg-other leg-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'NEAR Intents'), ` (${near})`)),
+    relayLine && h('div', { class: 'leg-other leg-refused', id: 'relay-refused' }, h('dt', {}, 'Or'), h('dd', {}, h('span', { class: 'custodial' }, 'Relay'), ` (${relayLine})`)),
     !best && h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, q.errors[0] ?? 'None now')),
     rateRow(eurShown))));
   // What the wallet holds there, with Max; no book, so no other limit.
@@ -3311,7 +3378,7 @@ function updateCrossForm() {
     : !recipient ? `Enter your ${t.name} address` : recipientProblem ? recipientProblem.replace(/\.$/, '')
     : needsRefund && !refundTo ? `Enter your ${src.name} address, for a refund` : needsRefund && refundProblem ? refundProblem.replace(/\.$/, '')
     : !agreed ? 'Tick that you have read this'
-    : best.route === 'oneclick-cross' ? 'Get a deposit address' : `Send to ${R.label(t)}`;
+    : DEPOSIT_ROUTES.has(best.route) ? 'Get a deposit address' : `Send to ${R.label(t)}`;
   setText(form.go, label);
   form.go.disabled = !ready;
   form.qr.hidden = true;
@@ -3321,7 +3388,7 @@ const newId = () => JSON.parse(W.new_nostr_key()).secret.slice(0, 16);
 
 async function startCross() {
   const { src, t, amount, recipient, refundTo, best } = crossState();
-  if (!best || (!wallet && best.route !== 'oneclick-cross')) return;
+  if (!best || (!wallet && !DEPOSIT_ROUTES.has(best.route))) return;
   try {
     const dest = { target: t.id, recipient };
     let rec;
@@ -3362,6 +3429,17 @@ async function startCross() {
         id: newId(), route: 'relay-in', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
         expected: best.out.toString(), created_at: now(), state: 'start',
         text: `Ready: deposit it with Relay from your wallet on ${src.name}, for ${R.label(t)} to ${short(recipient)}.`,
+      };
+    } else if (best.route === 'relay-dep-cross') {
+      const req = RL.depositRequest({ originChainId: src.relay.chainId, originCurrency: src.relay.currency, destinationChainId: t.relay.chainId, destinationCurrency: t.relay.currency, amount: amount.toString(), user: refundTo, recipient, refundTo });
+      // At most 1% under what the form showed, or nothing is shown to pay.
+      const q = RL.checkDepositQuote(await RL.quoteDeposit(req), req, { minOut: best.out - best.out / 100n, addressOk: (a) => !R.addressProblem(src, a, W.polygon_address_problem) && ![wallet?.address, refundTo, recipient].includes(a) });
+      const held = heldOf(src, () => {});
+      const walletPays = !!wallet && held !== undefined && held >= amount && !!(src.format === 'solana' ? wallet.signSolana : wallet.signTron);
+      rec = {
+        id: newId(), route: 'relay-dep-cross', provider: 'relay', request_id: q.requestId, source: src.id, amount: amount.toString(), deposit: q.deposit,
+        deadline: new Date(q.deadline * 1000).toISOString(), dest: { ...dest, decimals: t.relay.decimals }, expected: q.out.toString(), min_out: q.minOut.toString(),
+        refund_to: refundTo, owner: wallet?.address ?? null, to: '', direct: true, created_at: now(), state: 'waiting', text: 'Waiting for your deposit…', auto_send: walletPays, by_wallet: walletPays,
       };
     } else if (best.route === 'two') {
       // The way in, as from the form, with the way on kept for when it arrives.

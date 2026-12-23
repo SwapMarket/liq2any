@@ -135,7 +135,7 @@ export async function quoteOneclickCross(src, t, amount, recipient, refundTo, { 
 // out on what it delivers. Custodial if either leg is.
 export async function quoteTwo(src, t, amount, owner, recipient, deps) {
   if (!owner) throw new Error('Connect your Polygon wallet: two legs pass through it');
-  const into = await (deps.quoteInbound ?? R.quoteInbound)(src, amount.toString(), owner, null, { ...deps, oneclickUsable: false });
+  const into = await (deps.quoteInbound ?? R.quoteInbound)(src, amount.toString(), owner, null, { ...deps, oneclickUsable: false, oneclickDown: false });
   const firsts = into.options.filter((o) => o.route !== 'oneclick');
   if (!firsts.length) throw new Error(into.errors[0] ?? `No way in from ${R.label(src)} that your wallet sends`);
   const outs = await Promise.allSettled(firsts.map((first) => (deps.quoteLeg ?? R.quoteLeg)(t, first.out, recipient, owner, deps)));
@@ -211,6 +211,15 @@ export function findBaseMint(logs, owner, recipient, amount) {
     && l.topics[3] === `0x${w32(owner)}` && String(l.data).toLowerCase().slice(2, 66) === w32(recipient) && BigInt(`0x${String(l.data).slice(66, 130)}`) === BigInt(amount)) ?? null;
 }
 
+// Relay from Tron or Solana in one hop, through a single-use deposit address (relayapi.js), custodial.
+export async function quoteRelayDepCross(src, t, amount, recipient, refundTo, { relay }) {
+  const from = R.relayDepositFrom(src);
+  if (!from || !t.relay || !relay || src.id === t.id) throw new Error('Relay doesn\'t take this pair');
+  const user = refundTo || R.STAND_IN[src.format];
+  const req = relay.depositRequest({ originChainId: from.chainId, originCurrency: from.currency, destinationChainId: t.relay.chainId, destinationCurrency: t.relay.currency, amount, user, recipient, refundTo: user });
+  return { route: 'relay-dep-cross', ...relay.estimate(await relay.quoteDeposit(req)), decimals: t.relay.decimals, custodial: true };
+}
+
 // One name per route a pair offers, for choosing it: two legs are named by both.
 export const routeId = (o) => (o.route === 'two' ? `two:${o.first.route}:${o.then.route}` : o.route);
 
@@ -253,6 +262,7 @@ export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
     cctpStraight(src, t) && 'cctp-straight',
     (R.nonCustodialSource(src) || R.relayInFrom(src)) && 'two',
     R.relayInFrom(src) && t.relay && src.id !== t.id && 'relay-cross',
+    R.relayDepositFrom(src) && t.relay && src.id !== t.id && 'relay-dep-cross',
     src.oneclick && t.oneclick && oneclickUsable && !oneclickBad.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id) && 'oneclick-cross',
   ].filter(Boolean);
 }
@@ -268,6 +278,8 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
   if (cctpStraight(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps, { owner, recipient }));
   tries.push(quoteTwo(src, t, amount, owner, recipient, deps));
   if (R.relayInFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayCross(src, t, amount, owner, recipient, deps));
+  if (R.relayDepositFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayDepCross(src, t, amount, recipient, refundTo, deps));
+  if (src.oneclick && t.oneclick && deps.oneclickDown && !R.ONECLICK_PAYS_ONLY.has(src.id)) tries.push(Promise.reject(new Error(R.ONECLICK_DOWN)));
   if (src.oneclick && t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id)) {
     tries.push(quoteOneclickCross(src, t, amount, recipient, refundTo, deps));
   }
@@ -281,6 +293,8 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
 R.ROUTE_NAMES.straight = 'USDT0 bridge, straight';
 R.ROUTE_NAMES['oneclick-cross'] = 'NEAR Intents';
 R.ROUTE_NAMES['relay-cross'] = 'Relay';
+R.ROUTE_NAMES['relay-dep-cross'] = 'Relay';
+R.TRUST['relay-dep-cross'] = 'Custodial: Relay holds your funds in flight. You pay a single-use deposit address Relay gives for this order, from your wallet or any other, and Relay\'s solver pays the recipient on the other chain, at the rate when your deposit arrives. Its quote is a promise, not enforced on chain; if it isn\'t filled, Relay refunds the deposit to your refund address, less the refund\'s gas. Send only this token on this chain: anything else may be lost. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['base-bridge'] = 'Base\'s own bridge';
 R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, a withdrawal of about five days that this page also does. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['base-withdraw'] = 'Base\'s own bridge, back';

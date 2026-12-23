@@ -102,9 +102,9 @@ test('two legs rank by what arrives less their fees in dollars', () => {
 test('before an amount, the routes a pair has', () => {
   const near = { oneclickUsable: true };
   assert.deepEqual(crossRoutes(arb, op, near), ['straight', 'two', 'relay-cross', 'oneclick-cross']);
-  assert.deepEqual(crossRoutes(tron, sol, near), ['two', 'oneclick-cross']);
-  assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: false }), ['two']);
-  assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: true, oneclickBad: ['usdt-tron'] }), ['two']);
+  assert.deepEqual(crossRoutes(tron, sol, near), ['two', 'relay-dep-cross', 'oneclick-cross']);
+  assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: false }), ['two', 'relay-dep-cross']);
+  assert.deepEqual(crossRoutes(tron, sol, { oneclickUsable: true, oneclickBad: ['usdt-tron'] }), ['two', 'relay-dep-cross']);
   // A source only NEAR Intents takes in: no way in without custody, so no two legs.
   assert.deepEqual(crossRoutes(src('usdt-aptos'), sol, near), ['oneclick-cross']);
 });

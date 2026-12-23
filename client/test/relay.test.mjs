@@ -204,3 +204,73 @@ test('quotes ask /quote/v3 with the key, and the keyless /quote for good once th
   await RL.quote(req());
   assert.deepEqual(asked.slice(1), [['/quote/v3', RL.API_KEY], ['/quote', null], ['/quote', null]]);
 });
+
+// After the test above: the key is refused here, so quotes go to the keyless /quote.
+test('once the keyless /quote is throttled too, Relay is left alone for a minute, then asked again', async (t) => {
+  let throttled = true;
+  t.mock.method(globalThis, 'fetch', async () => (throttled ? new Response('{"message":"You reached the rate limit"}', { status: 429 }) : new Response('{"steps":[]}')));
+  let clock = 1_000_000;
+  const now = () => clock;
+  await assert.rejects(RL.quote(req(), now), (e) => e.message === RL.BUSY);
+  assert.equal(globalThis.fetch.mock.calls.length, 1);
+  throttled = false;
+  clock += RL.BUSY_MS - 1;
+  await assert.rejects(RL.quote(req(), now), (e) => e.message === RL.BUSY);
+  assert.equal(globalThis.fetch.mock.calls.length, 1, 'not asked while busy');
+  clock += 1;
+  await RL.quote(req(), now);
+  assert.equal(globalThis.fetch.mock.calls.length, 2);
+});
+
+// ---- Deposit addresses, from Tron and Solana: a real strict quote, 1,000 USDT on Tron to USDT0 on Arbitrum, read 2026-12-23 ----
+const DEP = JSON.parse(readFileSync(new URL('./fixtures/relay-deposit-quote.json', import.meta.url)));
+const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+const TRON_REFUND = 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi';
+const depReq = () => RL.depositRequest({ originChainId: 728126428, originCurrency: TRON_USDT, destinationChainId: 42161, destinationCurrency: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', amount: 1000000000n, user: TRON_REFUND, recipient: USER, refundTo: TRON_REFUND });
+const depNow = (Number(DEP.protocol.v2.orderData.output.deadline) - 3600) * 1000;
+const depCheck = (resp, opts = {}) => RL.checkDepositQuote(resp, depReq(), { minOut: 990_000_000n, addressOk: (a) => /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a), now: depNow, ...opts });
+
+test('a deposit-address request asks a single-use address with the refund address', () => {
+  const r = depReq();
+  assert.equal(r.useDepositAddress, true);
+  assert.equal(r.strict, true);
+  assert.equal(r.refundTo, TRON_REFUND);
+  assert.equal(r.tradeType, 'EXACT_INPUT');
+});
+
+test('a real deposit-address quote checks, and gives the address, request and amounts', () => {
+  const q = depCheck(DEP);
+  assert.equal(q.deposit, DEP.steps[0].depositAddress.address);
+  assert.equal(q.requestId, DEP.requestId);
+  assert.equal(q.out, 997622028n);
+  assert.ok(q.minOut <= q.out);
+});
+
+test('a deposit-address quote that differs from the request is refused', () => {
+  const alter = (f) => { const r = structuredClone(DEP); f(r); return r; };
+  const od = (r) => r.protocol.v2.orderData;
+  const cases = [
+    [(r) => { r.steps[0].depositAddress.type = 'open'; }, /single-use/],
+    [(r) => { r.steps[0].depositAddress.address = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'; }, /deposit address/],
+    [(r) => { r.steps.push({ id: 'approve' }); }, /steps/],
+    [(r) => { od(r).inputs[0].payment.amount = '1'; }, /payment/],
+    [(r) => { od(r).inputs[0].payment.currency = 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf'; }, /payment/],
+    [(r) => { od(r).inputs[0].refunds[0].recipient = 'TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj'; }, /refund/],
+    [(r) => { od(r).inputs[0].refunds = []; }, /refund/],
+    [(r) => { od(r).output.payments[0].recipient = '0x000000000000000000000000000000000000dEaD'; }, /recipient/],
+    [(r) => { od(r).output.payments[0].currency = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831'; }, /token/],
+    [(r) => { od(r).output.payments.push({ ...od(r).output.payments[0] }); }, /output/],
+    [(r) => { od(r).output.calls = [{ to: USER }]; }, /output/],
+    [(r) => { od(r).output.payments[0].minimumAmount = '1'; }, /minimum out/],
+    [(r) => { od(r).output.deadline = String(depNow / 1000 + 60); }, /deadline/],
+    [(r) => { r.requestId = 'x'; }, /request id/],
+  ];
+  for (const [f, re] of cases) assert.throws(() => depCheck(alter(f)), re);
+});
+
+// Last: the key is refused for the module's life by a test above, so a deposit address isn't asked for at all.
+test('without the key, deposit addresses aren\'t asked for, and say why', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"steps":[]}'));
+  await assert.rejects(RL.quoteDeposit(depReq()), (e) => e.message === RL.NO_DEPOSIT);
+  assert.equal(globalThis.fetch.mock.calls.length, 0);
+});

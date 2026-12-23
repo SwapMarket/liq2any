@@ -33,6 +33,21 @@ async function call(path, init = {}) {
   return j;
 }
 
+// The dollar price of a token, `address` on Relay's `chainId` (its zero address for the chain's own coin), from Relay's
+// /currencies/token/price/v2, keyless and open to any origin (read 2026-12-23): a backup for NEAR Intents' list.
+export async function price(chainId, address) {
+  const j = await call(`/currencies/token/price/v2?address=${encodeURIComponent(address)}&chainId=${chainId}`);
+  const v = Number(j?.price);
+  if (!(v > 0)) throw new Error('Relay: no price');
+  return v;
+}
+// Each gas coin the page prices, as Relay names it: its chain, and the address it gives the coin.
+export const GAS_COINS = {
+  ETH: [1, '0x0000000000000000000000000000000000000000'], AVAX: [43114, '0x0000000000000000000000000000000000000000'],
+  POL: [137, '0x0000000000000000000000000000000000000000'], TRX: [728126428, 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb'],
+  SOL: [792703809, '11111111111111111111111111111111'],
+};
+
 // An exact-input request: `amount` of `originCurrency` on `originChainId` from `user` (who also gets any refund), to `recipient` as
 // `destinationCurrency` on `destinationChainId`.
 export function request({ originChainId, originCurrency, destinationChainId, destinationCurrency, amount, user, recipient }) {
@@ -45,8 +60,13 @@ export function request({ originChainId, originCurrency, destinationChainId, des
 // /quote/v3 with the key, or the keyless /quote: for the rest of the page's life once Relay refuses the key here (another origin),
 // and for this quote alone when the key's shared limit is spent (anyone outside a browser can claim the origin). Both give the same
 // order; checkQuote reads either.
+// Once the keyless /quote is throttled too (429, a limit per IP since 2026-12-11), nothing more is asked of it for BUSY_MS: each
+// quote in that time fails at once with BUSY, as asking again would only extend the limit.
 let keyRefused = false;
-export async function quote(req) {
+let busyUntil = 0;
+export const BUSY = 'Relay: busy';
+export const BUSY_MS = 60_000;
+export async function quote(req, now = Date.now) {
   const body = JSON.stringify(req);
   const json = { 'content-type': 'application/json' };
   if (!keyRefused) {
@@ -57,7 +77,14 @@ export async function quote(req) {
       if (e.status === 401) keyRefused = true;
     }
   }
-  return call('/quote', { method: 'POST', headers: json, body });
+  if (now() < busyUntil) throw Object.assign(new Error(BUSY), { status: 429 });
+  try {
+    return await call('/quote', { method: 'POST', headers: json, body });
+  } catch (e) {
+    if (e.status !== 429) throw e;
+    busyUntil = now() + BUSY_MS;
+    throw Object.assign(new Error(BUSY), { status: 429 });
+  }
 }
 
 const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
@@ -140,6 +167,58 @@ export function statusState(s) {
       : { state: 'processing', text: 'Relay\'s fill failed; it retries or refunds…' };
     default: return { state: 'processing', text: `Relay: ${s.status}.` };
   }
+}
+
+// ---- Deposit addresses (https://docs.relay.link/features/deposit-addresses, read 2026-12-23): Relay gives a single-use address
+// (strict) on the origin chain; whatever arrives there first is filled at the rate then (EXACT_INPUT), any later deposit refunded to
+// refundTo, which Tron needs explicit. Only /quote/v3 with the key gives them, so only where Relay accepts the key's origin.
+export const NO_DEPOSIT = 'Relay: from Tron and Solana only on swapmarket.github.io, where its key works';
+export const depositRequest = (r) => ({ ...request(r), useDepositAddress: true, strict: true, refundTo: r.refundTo });
+export async function quoteDeposit(req) {
+  if (keyRefused) throw new Error(NO_DEPOSIT);
+  try {
+    return await call('/quote/v3', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': API_KEY }, body: JSON.stringify(req) });
+  } catch (e) {
+    if (e.status === 401) {
+      keyRefused = true;
+      throw new Error(NO_DEPOSIT);
+    }
+    if (e.status === 429) throw Object.assign(new Error(BUSY), { status: 429 });
+    throw e;
+  }
+}
+
+// Throws unless a deposit-address quote is exactly what `req` asked for: one deposit step, its address strict and one `addressOk`
+// accepts; the order taking `req.amount` of `req.originCurrency`, refunding only to `req.refundTo`, and paying only `req.recipient`,
+// in the asked token, at least `minOut`, with time left. The page sends to the address itself, so Relay's own transaction isn't
+// used. Returns { deposit, requestId, out, minOut, deadline (seconds), secs }.
+export function checkDepositQuote(resp, req, { minOut, addressOk, now = Date.now() }) {
+  const bad = (what) => { throw new Error(`Relay's quote doesn't match the request (${what}). Nothing was sent.`); };
+  const steps = resp?.steps;
+  if (!Array.isArray(steps) || steps.length !== 1 || steps[0].id !== 'deposit') bad('steps');
+  const addr = steps[0].depositAddress;
+  if (addr?.type !== 'strict') bad('deposit address not single-use');
+  if (!addr.address || !addressOk(addr.address)) bad('deposit address');
+  const data = resp?.protocol?.v2?.orderData;
+  if (!data) bad('no order');
+  const inputs = data.inputs ?? [];
+  if (inputs.length !== 1) bad('inputs');
+  const pay = inputs[0].payment ?? {};
+  if (!same(pay.currency, req.originCurrency) || String(pay.amount) !== String(req.amount)) bad('payment');
+  const refunds = inputs[0].refunds ?? [];
+  if (!refunds.length || refunds.some((r) => !same(r.recipient, req.refundTo))) bad('refund address');
+  const outs = data.output?.payments ?? [];
+  if (outs.length !== 1 || (data.output.calls ?? []).length) bad('output');
+  const [out] = outs;
+  if (!same(out.recipient, req.recipient)) bad('recipient');
+  if (!same(out.currency, req.destinationCurrency)) bad('token');
+  if (BigInt(out.minimumAmount) < minOut) bad('minimum out');
+  if (BigInt(out.expectedAmount) < BigInt(out.minimumAmount)) bad('amount out');
+  const deadline = Number(data.output.deadline);
+  if (!(deadline >= now / 1000 + MIN_DEADLINE_SECS)) bad('deadline too near');
+  const requestId = resp.requestId;
+  if (!/^0x[0-9a-f]{64}$/i.test(String(requestId))) bad('request id');
+  return { deposit: addr.address, requestId, out: BigInt(out.expectedAmount), minOut: BigInt(out.minimumAmount), deadline, secs: Number(resp.details?.timeEstimate) || null };
 }
 
 export const explorer = (requestId) => `https://relay.link/transaction/${requestId}`;
