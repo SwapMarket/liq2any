@@ -140,7 +140,14 @@ const readerFor = (dest) => {
   if (!destReaders.has(dest.name)) destReaders.set(dest.name, new Polygon(dest.rpc));
   return destReaders.get(dest.name);
 };
-const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, oneclickUsable: onward.oneclickUsable, oneclickDown: !!onward.oneclickDown, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd, gasUsd: onward.gasUsd });
+// The gas price on a source's EVM chain, and its coin's price in dollars where known, for what the wallet's own transactions cost.
+async function sourceGas(src) {
+  const c = src.format === 'evm' && sourceChain(src);
+  if (!c) return null;
+  const price = BigInt(await (c.ride.chain ? readerFor(c.ride.chain) : polygon).rpc('eth_gasPrice'));
+  return { price, symbol: c.symbol, name: c.name, usd: coinUsd(c.symbol) ?? null };
+}
+const legDeps = () => ({ polygon, reader: readerFor, W, oneclick: OC, relay: RL, sourceGas, oneclickUsable: onward.oneclickUsable, oneclickDown: !!onward.oneclickDown, oneclickBad: onward.oneclickBad, polUsd: onward.polUsd, trxUsd: onward.trxUsd, solUsd: onward.solUsd, gasUsd: onward.gasUsd });
 
 // ---- The two sides as tokens: 'liquid' (L-USDt), 'here' (USDT0 on Polygon), or a route's id ----
 // One side is always Liquid or Polygon, where the swap and every leg start or end: Liquid to anything is the atomic swap and a leg on;
@@ -411,9 +418,8 @@ function gasOf(t, then) {
   return gasCache.get(key).value;
 }
 
-// Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
-// LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
-const GAS_UNITS = { 'relay-in': 200000n, 'relay-cross': 200000n, 'base-bridge': 650000n, 'base-withdraw': 200000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+// Gas a route the wallet sends needs on the source's chain, with room (X.SOURCE_GAS), plus LayerZero's fee where there is one.
+const GAS_UNITS = X.SOURCE_GAS;
 const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
 // A gas amount in its coin, with dollars in brackets where its price is known (ETH and AVAX from NEAR Intents' list, POL).
 const coinUsd = (symbol) => (symbol === 'POL' ? onward.polUsd : onward.gasUsd?.[symbol]);
@@ -1070,16 +1076,18 @@ async function runCctpStraight(id, say) {
   const domain = t.eurc ? t.eurc.domain : t.cctp;
   const mintTo = t.eurc ? rec.owner : rec.dest.recipient;
   const where = t.eurc ? `your wallet on ${t.eurc.name}` : `${short(mintTo)} on ${t.name}`;
-  const maxFee = await X.cctpFee(usdc, c.domain, domain);
+  const finality = rec.finality ?? R.CCTP.finality;
+  const maxFee = await X.cctpFee(usdc, c.domain, domain, fetch, finality);
   if (maxFee > BigInt(rec.cctp_fee) + BigInt(rec.cctp_fee) / 5n + 10000n) throw new Error(`Circle's fee rose to ${show(maxFee)} USDC. Your USDC stays in your wallet on ${c.name}; start again to see the new figures.`);
   const m = dex ? n - 1 : 1;
   say(`Step ${m} of ${dex ? n : 2}, in ${wallet.name}, on ${c.name}: approve. It lets Circle's CCTP take ${show(usdc)} USDC. Nothing moves yet.`);
   await approveOn(c, reader, c.usdc, R.CCTP.tokenMessenger, usdc, false, { title: `Approve on ${c.name}`, detail: `Lets Circle's CCTP take ${show(usdc)} USDC to move it to ${t.eurc ? t.eurc.name : t.name}. Nothing moves yet.` });
-  const burn = { to: R.CCTP.tokenMessenger, data: W.build_cctp_burn_call(usdc.toString(), domain, mintTo, c.usdc, maxFee.toString(), R.CCTP.finality), chain: c };
+  const burn = { to: R.CCTP.tokenMessenger, data: W.build_cctp_burn_call(usdc.toString(), domain, mintTo, c.usdc, maxFee.toString(), finality), chain: c };
   await reader.simulate({ from: rec.owner, ...burn });
   say(`Step ${m + 1} of ${dex ? n : 2}, in ${wallet.name}, on ${c.name}: send ${show(usdc)} USDC to ${where} through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
   const hash = await wallet.send(burn, { title: `CCTP from ${c.name}`, detail: `${show(usdc)} USDC to ${where}; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
-  save({ burn_hash: hash, burned_at: now(), state: 'burned', text: `Burned on ${c.name}. Waiting for Circle to mint on ${t.eurc ? t.eurc.name : t.name}…` });
+  const wait = finality === X.CCTP_STANDARD ? `, once the burn is final on ${c.name}, ${c.domain === 1 ? 'in seconds' : 'usually 15 to 20 minutes'}` : '';
+  save({ burn_hash: hash, burned_at: now(), state: 'burned', text: `Burned on ${c.name}. Waiting for Circle to mint on ${t.eurc ? t.eurc.name : t.name}${wait}…` });
 }
 
 const cctpStraightFollowing = new Set();
@@ -1107,11 +1115,11 @@ function followCctpStraight(id) {
       } else if (rec.burn_hash && !rec.minted) {
         const res = await fetch(`${R.CCTP.iris}/v2/messages/${c.domain}?transactionHash=${rec.burn_hash}`);
         const m = res.ok ? (await res.json()).messages?.[0] : null;
-        if (m?.forwardTxHash) {
-          const body = m.decodedMessage?.decodedMessageBody ?? {};
-          const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
-          if (t.eurc) save({ minted: minted.toString(), mint_tx: m.forwardTxHash, minted_at: now(), state: 'minted', text: `Circle minted ${show(minted)} USDC to your wallet on ${t.eurc.name}. Last, swap it for EURC.` });
-          else save({ minted: minted.toString(), amount_out: minted.toString(), mint_tx: m.forwardTxHash, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(minted)} USDC to ${short(rec.dest.recipient)} on ${t.name}.` });
+        if (m?.forwardTxHash) save(cctpMinted(rec, m, m.forwardTxHash, 'Circle'));
+        else if (m?.status === 'complete' && m.attestation && m.attestation !== 'PENDING') {
+          // Attested but not forwarded: after a while, the wallet may mint it itself (eth2base's fallback).
+          if (!rec.attested_at) save({ attested_at: now() });
+          else if (!rec.mint_offered && now() - rec.attested_at > X.MINT_GRACE_SECS) save({ mint_offered: true });
         }
       } else if (rec.buy?.hash) {
         // An Aerodrome swap sent before the page closed.
@@ -1131,6 +1139,45 @@ function followCctpStraight(id) {
   step();
 }
 
+// What a mint of the burn's message gives, as the record keeps it: the amount less Circle's fee, to the wallet for EURC, otherwise
+// delivered to the recipient. `m` is Circle's message, `hash` the mint (null when unknown), `by` who minted.
+function cctpMinted(rec, m, hash, by) {
+  const t = R.target(rec.dest.target);
+  const body = m.decodedMessage?.decodedMessageBody ?? {};
+  const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
+  const tx = hash ? { mint_tx: hash } : {};
+  if (t.eurc) return { minted: minted.toString(), ...tx, minted_at: now(), state: 'minted', text: `${by} minted ${show(minted)} USDC to your wallet on ${t.eurc.name}. Last, swap it for EURC.` };
+  return { minted: minted.toString(), amount_out: minted.toString(), ...tx, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(minted)} USDC to ${short(rec.dest.recipient)} on ${t.name}.` };
+}
+
+// Circle attested the burn but hasn't minted it: the wallet calls receiveMessage on the destination chain, paying the gas there.
+// The message is read again and must mint from this burn's chain to this transfer's recipient; one already minted is taken as done.
+async function mintCctpYourself(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const c = R.SOURCES.find((x) => x.id === rec.source).cctpFrom.chain;
+  const t = R.target(rec.dest.target);
+  const to = t.eurc ? rec.owner : rec.dest.recipient;
+  const res = await fetch(`${R.CCTP.iris}/v2/messages/${c.domain}?transactionHash=${rec.burn_hash}`);
+  const m = res.ok ? (await res.json()).messages?.[0] : null;
+  if (m?.forwardTxHash) return save(cctpMinted(rec, m, m.forwardTxHash, 'Circle'));
+  if (m?.status !== 'complete' || !m.attestation || m.attestation === 'PENDING') throw new Error('Circle hasn\'t attested the burn yet. Wait a little.');
+  const chain = X.checkMintMessage(m.message, { from: c.domain, to: t.eurc ? t.eurc.domain : t.cctp, recipient: to });
+  const reader = readerFor(chain);
+  const call = { to: X.MESSAGE_TRANSMITTER, data: X.receiveMessageData(m.message, m.attestation), chain };
+  try {
+    await reader.simulate({ from: wallet.address, ...call });
+  } catch (e) {
+    if (/Nonce already used/i.test(e.message)) return save(cctpMinted(rec, m, null, 'Circle'));
+    throw e;
+  }
+  if ((await reader.balance(wallet.address)) === 0n) throw new Error(`Your wallet has no ${chain.chainParams.nativeCurrency.symbol} on ${chain.name} for gas. Add a little, or keep waiting for Circle.`);
+  say(`In ${wallet.name}, on ${chain.name}: mint the USDC Circle attested, to ${short(to)}.`);
+  const hash = await wallet.send(call, { title: `Mint on ${chain.name}`, detail: `Circle's attested message: USDC minted to ${short(to)}. You pay only the gas.` });
+  await destMined(chain, hash, 'mint');
+  save(cctpMinted(rec, m, hash, 'You'));
+}
+
 function cctpStraightCard(rec) {
   const src = R.SOURCES.find((x) => x.id === rec.source);
   const { chain: c, dex, sell } = src.cctpFrom;
@@ -1143,6 +1190,21 @@ function cctpStraightCard(rec) {
     : dex && !rec.usdc ? `Swap to USDC on ${c.name}, then send it (needs a little ${gas} for gas)`
       : !rec.burn_hash ? `Send it through Circle's CCTP (needs a little ${gas} for gas)`
         : t.eurc && rec.minted && !rec.buy ? `Swap the USDC for EURC on ${t.eurc.name}` : null;
+  const mintOn = t.eurc ? t.eurc.name : t.name;
+  const mintGas = (X.CCTP_CHAINS.find((x) => x.domain === (t.eurc ? t.eurc.domain : t.cctp))?.chainParams.nativeCurrency.symbol) ?? 'gas';
+  const selfMint = !!rec.mint_offered && !!rec.burn_hash && !rec.minted;
+  const mint = async (button) => {
+    button.disabled = true;
+    try {
+      await mintCctpYourself(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
   const run = async (button) => {
     button.disabled = true;
     try {
@@ -1164,9 +1226,15 @@ function cctpStraightCard(rec) {
       t.eurc ? [`Circle mints it to your wallet on ${t.eurc.name}`, !!rec.minted, rec.minted_at] : [`Circle mints it to ${short(rec.dest.recipient)} on ${t.name}`, delivered, rec.delivered_at],
       t.eurc && [`Swap it for EURC, paid to ${short(rec.dest.recipient)}`, delivered, rec.delivered_at],
     ].filter(Boolean)),
-    h('p', { class: 'note' }, R.TRUST['cctp-straight']),
+    h('p', { class: 'note' }, R.TRUST[rec.finality === X.CCTP_STANDARD ? 'cctp-standard' : 'cctp-straight']),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView({ evm: true }), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    selfMint && [
+      h('p', { class: 'note', id: 'self-mint-note' }, `Circle attested the burn more than ten minutes ago but hasn't minted it on ${mintOn}. You can keep waiting, or mint it yourself: anyone may, and it still goes to ${short(t.eurc ? rec.owner : rec.dest.recipient)}. It needs a little ${mintGas} on ${mintOn} for gas.`),
+      !next && walletView({ evm: true }),
+      h('button', { class: 'btn quiet', id: 'self-mint', disabled: !wallet, onclick: (e) => mint(e.currentTarget) }, `Mint it yourself on ${mintOn}`),
+      !next && status,
+    ].flat().filter(Boolean),
     inboundCloseButton(rec));
 }
 
@@ -3251,9 +3319,9 @@ function quoteCrossSoon(src, t, amount, recipient, refundTo) {
 }
 
 // A route of any to any, in one line: two legs say both.
-const crossText = (o) => (o.route === 'two'
+const crossText = (o) => `${o.route === 'two'
   ? `Two legs through your Polygon wallet: ${legText({ ...o.first, feeWei: 0n, kept: undefined })}, then ${legText(o.then)}`
-  : legText(o));
+  : legText(o)}${o.srcGas?.usd != null ? `, gas on ${o.srcGas.name} up to ${o.srcGas.usd < 0.01 ? '$0.01' : `$${o.srcGas.usd.toFixed(2)}`}` : ''}`;
 const crossLine = (o, extra = '') => h('span', { class: X.isCustodial(o) ? 'custodial' : '', title: X.isCustodial(o) ? 'Custodial: an operator holds the funds in flight' : '' }, `${crossText(o)}${extra}`);
 
 function crossState() {
@@ -3349,7 +3417,7 @@ function updateCrossForm() {
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.
-    best && ['cow-same', 'straight', 'cctp-straight', 'base-bridge', 'base-withdraw'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
+    best && ['cow-same', 'straight', 'cctp-straight', 'cctp-standard', 'base-bridge', 'base-withdraw'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
     best?.route === 'two' && [
       h('div', { class: 'leg-trust' }, h('dt', {}, 'First'), h('dd', {}, trustIn(best.first.route, true))),
       h('div', { class: 'leg-trust' }, h('dt', {}, 'Then'), h('dd', {}, R.TRUST[best.then.route])),
@@ -3406,10 +3474,11 @@ async function startCross() {
         expected: best.out.toString(), created_at: now(), state: 'start',
         text: `Ready: swap it on ${src.name} through CoW Protocol, paid to ${short(recipient)}.`,
       };
-    } else if (best.route === 'cctp-straight') {
+    } else if (best.route === 'cctp-straight' || best.route === 'cctp-standard') {
+      // Standard is the same transfer with another finality, so the same card.
       rec = {
         id: newId(), route: 'cctp-straight', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
-        expected: best.out.toString(), usdc_quoted: best.usdc.toString(), cctp_fee: best.cctpFee.toString(), created_at: now(), state: 'start',
+        expected: best.out.toString(), usdc_quoted: best.usdc.toString(), cctp_fee: best.cctpFee.toString(), finality: best.finality, created_at: now(), state: 'start',
         text: src.cctpFrom.sell ? `Ready: first, sell the EURC for USDC through CoW on ${src.cctpFrom.chain.name}.`
           : src.cctpFrom.dex ? `Ready: first, swap it for USDC on ${src.cctpFrom.chain.name}.` : `Ready: send it to ${short(recipient)} on ${t.name} through Circle's CCTP.`,
       };

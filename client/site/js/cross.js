@@ -55,6 +55,46 @@ for (const t of R.SOURCES) if (CCTP_FROM[t.id]) t.cctpFrom = CCTP_FROM[t.id];
 // The domain Circle mints on for a target: USDC's own chain, or the EURC chain, where the taker's wallet then buys EURC.
 const cctpTo = (t) => (t.token === 'USDC' ? t.cctp : t.eurc?.domain);
 
+// ---- Minting it yourself (as eth2base does): when Circle has attested a burn but its forwarding hasn't minted it, anyone may call
+// MessageTransmitterV2.receiveMessage(message, attestation) on the destination chain; destinationCaller is zero. The contract checks
+// Circle's signatures and refuses a nonce already used. Checked 2026-12-23: TokenMessengerV2's localMessageTransmitter() is this
+// address on Ethereum, Base, Arbitrum, Optimism, Avalanche and Polygon, and receiveMessage(bytes,bytes) is 0x57ecfd28.
+export const MESSAGE_TRANSMITTER = '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64';
+export const MINT_GRACE_SECS = 10 * 60;
+export const CCTP_CHAINS = [R.ETHEREUM, R.AVALANCHE, R.OPTIMISM, R.ARBITRUM, R.BASE];
+const hexOf = (x) => String(x ?? '').replace(/^0x/, '');
+const pad32 = (n) => n.toString(16).padStart(64, '0');
+const bytesArg = (hex) => `${pad32(hex.length / 2)}${hex}${'0'.repeat((64 - (hex.length % 64)) % 64)}`;
+export function receiveMessageData(message, attestation) {
+  const m = hexOf(message);
+  const a = hexOf(attestation);
+  if (!/^([0-9a-f]{2})+$/i.test(m) || !/^([0-9a-f]{2})+$/i.test(a)) throw new Error('Circle gave no message to mint');
+  const head = 64 + bytesArg(m).length / 2;
+  return `0x57ecfd28${pad32(64)}${pad32(head)}${bytesArg(m)}${bytesArg(a)}`;
+}
+// The fields of a CCTP v2 message that say where it mints: a 148-byte header (version, source and destination domains, nonce,
+// sender, recipient, destinationCaller, two finality thresholds), then the burn message (version, burnToken, mintRecipient,
+// amount, ...).
+export function readCctpMessage(message) {
+  const m = hexOf(message);
+  if (!/^[0-9a-f]*$/i.test(m) || m.length < 2 * (148 + 100)) throw new Error('Circle\'s message is too short');
+  const at = (byte, len) => m.slice(2 * byte, 2 * (byte + len));
+  return {
+    sourceDomain: parseInt(at(4, 4), 16), destinationDomain: parseInt(at(8, 4), 16), nonce: `0x${at(12, 32)}`,
+    destinationCaller: `0x${at(108, 32)}`, mintRecipient: `0x${at(148 + 36 + 12, 20)}`, amount: BigInt(`0x${at(148 + 68, 32)}`),
+  };
+}
+// Throws unless the message mints from `from` on domain `to` to `recipient`, callable by anyone. Returns the chain to mint on.
+export function checkMintMessage(message, { from, to, recipient }) {
+  const r = readCctpMessage(message);
+  if (r.sourceDomain !== from || r.destinationDomain !== to) throw new Error('Circle\'s message is for another route. Nothing was sent.');
+  if (r.mintRecipient.toLowerCase() !== String(recipient).toLowerCase()) throw new Error('Circle\'s message mints to someone else. Nothing was sent.');
+  if (!/^0x0{64}$/.test(r.destinationCaller)) throw new Error('Only another caller may mint this message.');
+  const chain = CCTP_CHAINS.find((c) => c.domain === to);
+  if (!chain) throw new Error('This page can\'t send on that chain; Circle\'s forwarding has to mint it.');
+  return chain;
+}
+
 const word0 = (hex) => BigInt(`0x${String(hex).replace(/^0x/, '').slice(0, 64) || '0'}`);
 // Whether the pair can go straight through CCTP: a source the wallet burns from, a target Circle forwards to, on another chain.
 export const cctpStraight = (src, t) => !!src.cctpFrom && cctpTo(t) !== undefined && cctpTo(t) !== src.cctpFrom.chain.domain;
@@ -85,12 +125,12 @@ export async function quoteSameChain(src, t, amount, deps, { owner, recipient } 
   };
 }
 
-// Circle's fee to burn `amount` from domain `from` to `to`, fast, with forwarding: its basis points, rounded up, and the forwarding
-// service's "high" tier.
-export async function cctpFee(amount, from, to, fetcher = fetch) {
+// Circle's fee to burn `amount` from domain `from` to `to` with forwarding, fast (finality 1000) unless another is given: its basis
+// points, rounded up, and the forwarding service's "high" tier.
+export async function cctpFee(amount, from, to, fetcher = fetch, finality = R.CCTP.finality) {
   const res = await fetcher(`${R.CCTP.iris}/v2/burn/USDC/fees/${from}/${to}?forward=true`);
   if (!res.ok) throw new Error(`Circle's fees: HTTP ${res.status}`);
-  const f = (await res.json()).find((x) => x.finalityThreshold === R.CCTP.finality);
+  const f = (await res.json()).find((x) => x.finalityThreshold === finality);
   if (!f?.forwardFee) throw new Error('Circle gave no forwarding fee');
   return (BigInt(amount) * BigInt(Math.ceil(f.minimumFee * 100)) + 999999n) / 1000000n + BigInt(f.forwardFee.high);
 }
@@ -103,14 +143,30 @@ export async function swapQuote(src, amount, deps, owner) {
   return word0(await deps.reader(c.chain).call(c.dex.quoter, deps.W.build_uni_quote_call(c.token, c.chain.usdc, amount.toString(), c.dex.fee)));
 }
 
-// `owner` is the taker's wallet: it sells EURC, and receives the USDC on an EURC chain to buy EURC there for `recipient`.
-export async function quoteCctpStraight(src, t, amount, deps, { owner, recipient } = {}) {
-  if (!cctpStraight(src, t)) throw new Error('No route straight through CCTP');
+// Standard transfer (developers.circle.com/cctp/concepts/finality-and-block-confirmations, read 2026-12-23): Circle attests once the
+// burn is final, "~15-19 minutes" from Ethereum and the chains that settle on it, "~8 seconds" from Avalanche and Polygon. Its fee
+// table gives no basis points for it (minimumFee 0, Ethereum to Base and to Polygon, 2026-12-23), only the forwarding fee, and the
+// forwarding service runs on standard transfers too ("will execute as a Standard Transfer with the Forwarding Service",
+// .../forwarding-service). Offered to USDC only; where it saves nothing it is slower, and dropBeaten leaves it out.
+export const CCTP_STANDARD = 2000;
+const STANDARD_SECS = { 1: 10, 7: 10 };
+const standardSecs = (domain) => STANDARD_SECS[domain] ?? 19 * 60;
+export const cctpStandard = (src, t) => cctpStraight(src, t) && t.token === 'USDC';
+
+// `owner` is the taker's wallet: it sells EURC, and receives the USDC on an EURC chain to buy EURC there for `recipient`. `finality`:
+// fast unless CCTP_STANDARD, then to USDC only.
+export async function quoteCctpStraight(src, t, amount, deps, { owner, recipient, finality = R.CCTP.finality } = {}) {
+  const standard = finality === CCTP_STANDARD;
+  if (standard ? !cctpStandard(src, t) : !cctpStraight(src, t)) throw new Error('No route straight through CCTP');
   const usdc = await swapQuote(src, amount, deps, owner);
-  const fee = await cctpFee(usdc, src.cctpFrom.chain.domain, cctpTo(t), deps.fetch);
+  const fee = await cctpFee(usdc, src.cctpFrom.chain.domain, cctpTo(t), deps.fetch, finality);
   if (usdc <= fee) throw new Error(`Too little for Circle's fee to ${t.name}, ${(Number(fee) / 1e6).toFixed(2)} USDC`);
   const minted = usdc - fee;
-  const o = { route: 'cctp-straight', out: minted, decimals: 6, secs: (src.cctpFrom.dex ? 90 : 60) + (src.cctpFrom.sell ? 60 : 0), usdc, cctpFee: fee, sell: !!src.cctpFrom.sell };
+  const steps = (src.cctpFrom.dex ? 30 : 0) + (src.cctpFrom.sell ? 60 : 0);
+  const o = {
+    route: standard ? 'cctp-standard' : 'cctp-straight', out: minted, decimals: 6, secs: (standard ? standardSecs(src.cctpFrom.chain.domain) : 60) + steps,
+    usdc, cctpFee: fee, sell: !!src.cctpFrom.sell, finality,
+  };
   if (t.eurc) {
     // As the EURC route from Polygon: Aerodrome with the wallet's own gas on Base, otherwise a gasless CoW order.
     const dest = t.eurc;
@@ -225,8 +281,36 @@ export const routeId = (o) => (o.route === 'two' ? `two:${o.first.route}:${o.the
 
 // What a route costs in dollars beyond the amount, where known: its own fee (USDT0's bridge fee in the source chain's gas, say), and
 // for two legs the way in's (TRX for the mesh, ETH for USDT0's bridge) and the way out's POL, at `polUsd`.
-const feeUsd = (o, polUsd) => (o.route !== 'two' ? (o.feeUsd ?? 0)
+const feeUsd = (o, polUsd) => (o.srcGas?.usd ?? 0) + (o.route !== 'two' ? (o.feeUsd ?? 0)
   : (o.first.feeUsd ?? 0) + (o.then.feeUsd ?? 0) + (o.then.feeWei > 0n && polUsd ? (Number(o.then.feeWei) / 1e18) * polUsd : 0));
+
+// Gas the wallet's own transactions take on the source chain, with room (the same figures the page checks the wallet's gas
+// against): the USDT0 bridge's send (and Ethereum's approval); CCTP's approval and burn, with Uniswap's approval and swap before
+// it where the source isn't USDC; Relay's approval and deposit; Base's bridge's approval and deposit, or the withdrawal's burn on
+// Base; a CoW order's approval where there is no permit; a token transfer to a deposit address. Upper bounds, so a route shows
+// "up to"; every route from the same chain is counted alike, so the ranking compares like with like.
+export const SOURCE_GAS = {
+  'relay-in': 200000n, 'relay-cross': 200000n, 'base-bridge': 650000n, 'base-withdraw': 200000n, 'cow-same': 120000n, 'cctp-straight': 500000n,
+  'cctp-standard': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n,
+};
+export function sourceGasUnits(o) {
+  const first = o.route === 'two' ? o.first : o;
+  if (first.route === 'cow-same' && first.permit) return 0n;
+  if (first.route === 'straight') return SOURCE_GAS['usdt0-in'];
+  if (['relay-dep-cross', 'oneclick-cross', 'oneclick', 'relay-dep-in'].includes(first.route)) return SOURCE_GAS.transfer;
+  return SOURCE_GAS[first.route] ?? null;
+}
+// Adds to each option what that gas costs at `g` ({ price in wei, symbol, name, usd per coin or null }) as `srcGas`.
+export function addSourceGas(options, g) {
+  if (!g) return options;
+  for (const o of options) {
+    const units = sourceGasUnits(o);
+    if (units === null) continue;
+    const wei = units * g.price;
+    o.srcGas = { wei, symbol: g.symbol, name: g.name, usd: g.usd ? (Number(wei) / 1e18) * g.usd : null };
+  }
+  return options;
+}
 export const isCustodial = (o) => o.route === 'oneclick-cross' || !!o.custodial;
 
 // Cheapest first (the user's decision, 2026-12-23, replacing straight, then two legs, then custodial): the most arriving less the
@@ -260,6 +344,7 @@ export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
     baseWithdraw(src, t) && 'base-withdraw',
     src.oftIn && t.eid && src.id !== t.id && 'straight',
     cctpStraight(src, t) && 'cctp-straight',
+    cctpStandard(src, t) && 'cctp-standard',
     (R.nonCustodialSource(src) || R.relayInFrom(src)) && 'two',
     R.relayInFrom(src) && t.relay && src.id !== t.id && 'relay-cross',
     R.relayDepositFrom(src) && t.relay && src.id !== t.id && 'relay-dep-cross',
@@ -276,6 +361,7 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
   if (baseBridge(src, t)) tries.push(quoteBaseBridge(src, t, amount, deps));
   if (baseWithdraw(src, t)) tries.push(quoteBaseWithdraw(src, t, amount, deps));
   if (cctpStraight(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps, { owner, recipient }));
+  if (cctpStandard(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps, { owner, recipient, finality: CCTP_STANDARD }));
   tries.push(quoteTwo(src, t, amount, owner, recipient, deps));
   if (R.relayInFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayCross(src, t, amount, owner, recipient, deps));
   if (R.relayDepositFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayDepCross(src, t, amount, recipient, refundTo, deps));
@@ -283,8 +369,10 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
   if (src.oneclick && t.oneclick && refundTo && deps.oneclickUsable && !deps.oneclickBad?.includes(src.id) && !R.ONECLICK_PAYS_ONLY.has(src.id)) {
     tries.push(quoteOneclickCross(src, t, amount, recipient, refundTo, deps));
   }
+  const gas = deps.sourceGas ? deps.sourceGas(src).catch(() => null) : null;
   const settled = await Promise.allSettled(tries);
-  const options = dropBeaten(rankCross(settled.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value), deps.polUsd), deps.polUsd);
+  const quoted = addSourceGas(settled.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value), await gas);
+  const options = dropBeaten(rankCross(quoted, deps.polUsd), deps.polUsd);
   for (const o of options) o.id = routeId(o);
   const errors = settled.filter((r) => r.status === 'rejected').map((r) => r.reason?.message ?? String(r.reason));
   return { options, errors };
@@ -301,7 +389,9 @@ R.ROUTE_NAMES['base-withdraw'] = 'Base\'s own bridge, back';
 R.TRUST['base-withdraw'] = 'Without custody, and slow: about five days. Your wallet sends three transactions. First it burns the USDT on Base. About an hour later, once Base has posted a claim of its state to Ethereum that includes the burn, it proves the withdrawal on Ethereum. Then, once that claim is settled, five days after Base posted it, it releases the same amount of Ethereum\'s USDT from Base\'s bridge to the recipient. Nobody holds it in flight and nothing is taken but gas, mostly on Ethereum; the page must stay open, or be opened again, for the second and third steps. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade or pause. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.TRUST['relay-cross'] = 'Custodial: Relay holds your funds in flight. Your wallet on this chain approves exactly the amount to Relay\'s depository and deposits it for this order, and Relay\'s solver pays the recipient on the other chain. Only Relay can release what its depository holds, so its quote, and a refund to your wallet if it isn\'t filled, are Relay\'s promise, not enforced on chain. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cctp-straight'] = 'Circle\'s CCTP, straight';
+R.ROUTE_NAMES['cctp-standard'] = 'Circle\'s CCTP, standard';
 R.TRUST['cctp-straight'] = 'Without custody: your wallet swaps it for USDC on this chain if it isn\'t USDC already, with a minimum (on Uniswap, or for EURC a gasless CoW order), then burns the USDC with Circle\'s CCTP, and Circle mints it on the other chain, keeping a fee: to the recipient, or for EURC to your own wallet there, which then swaps it for EURC with at most 0.5% slippage. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';
+R.TRUST['cctp-standard'] = 'Without custody, and slower: your wallet swaps it for USDC on this chain if it isn\'t USDC already, with a minimum (on Uniswap, or for EURC a gasless CoW order), then burns the USDC with Circle\'s CCTP as a standard transfer. Circle mints it to the recipient once the burn is final on this chain, about 15 to 19 minutes from Ethereum and the chains that settle on it, and keeps only its fee for delivering it. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cow-same'] = 'CoW Protocol, on one chain';
 R.TRUST['cow-same'] = 'Without custody: your wallet signs one CoW Protocol order on this chain, for at least the amount shown less 0.5%, paid to the recipient. Its solvers compete to fill it, and its settlement contract pays the order in full or not at all; an order not filled within half an hour expires, and the tokens never leave your wallet. USDC and EURC need no gas: a permit you sign lets CoW take this amount only. USDT and USDT0 first need an approval sent from your wallet, which pays its gas. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES.two = 'Two legs through your Polygon wallet';

@@ -2,8 +2,9 @@
 // Any to any (design section 6.8): which routes are asked for a pair, and how they rank, with every chain and NEAR Intents stood in for.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { SOURCES, target } from '../site/js/routes.js';
-import { BASE_BRIDGE, baseDepositData, cctpFee, cctpStraight, crossRoutes, dropBeaten, findBaseMint, peersCall, quoteBaseBridge, quoteCross, quoteCctpStraight, quoteSameChain, quoteTwo, rankCross, routeId, sameChain } from '../site/js/cross.js';
+import { BASE_BRIDGE, CCTP_STANDARD, SOURCE_GAS, addSourceGas, baseDepositData, checkMintMessage, readCctpMessage, receiveMessageData, sourceGasUnits, cctpFee, cctpStandard, cctpStraight, crossRoutes, dropBeaten, findBaseMint, peersCall, quoteBaseBridge, quoteCross, quoteCctpStraight, quoteSameChain, quoteTwo, rankCross, routeId, sameChain } from '../site/js/cross.js';
 
 const src = (id) => SOURCES.find((t) => t.id === id);
 const arb = src('usdt0-arb');
@@ -110,7 +111,8 @@ test('before an amount, the routes a pair has', () => {
 });
 
 // Circle's fees as its API gives them: 1 bp fast from Ethereum, and 0.052519 USDC of forwarding ("high").
-const circle = async (url) => ({ ok: true, json: async () => (url.includes('/fees/0/6') ? [{ finalityThreshold: 1000, minimumFee: 1, forwardFee: { low: 52390, med: 52417, high: 52519 } }] : []) });
+// Standard: no basis points, the same forwarding fee (as read 2026-12-23).
+const circle = async (url) => ({ ok: true, json: async () => (url.includes('/fees/0/6') ? [{ finalityThreshold: 1000, minimumFee: 1, forwardFee: { low: 52390, med: 52417, high: 52519 } }, { finalityThreshold: 2000, minimumFee: 0, forwardFee: { low: 52390, med: 52417, high: 52519 } }] : []) });
 
 test('straight through CCTP: which pairs', () => {
   const base = target('usdc-base');
@@ -140,7 +142,26 @@ test('USDT on Ethereum to USDC on Base: the swap, then Circle\'s fee, and what i
   assert.equal(o.out, 999_508_616n - 99_951n - 52_519n);
   assert.equal(o.kept.units, 1_000_000_000n - o.out);
   assert.deepEqual(seen[0].slice(2), ['1000000000', 100]);
-  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'two', 'relay-cross', 'oneclick-cross']);
+  assert.deepEqual(crossRoutes(src('usdt-eth'), target('usdc-base'), { oneclickUsable: true }), ['cctp-straight', 'cctp-standard', 'two', 'relay-cross', 'oneclick-cross']);
+});
+
+test('standard through CCTP: no basis points, only the forwarding fee, about 19 minutes from Ethereum, and to USDC only', async () => {
+  assert.equal(await cctpFee(1_000_000_000n, 0, 6, circle, CCTP_STANDARD), 52_519n);
+  const deps = { reader: () => ({}), fetch: circle };
+  const o = await quoteCctpStraight(src('usdc-eth'), target('usdc-base'), 1_000_000_000n, deps, { finality: CCTP_STANDARD });
+  assert.equal(o.route, 'cctp-standard');
+  assert.equal(o.finality, CCTP_STANDARD);
+  assert.equal(o.out, 1_000_000_000n - 52_519n);
+  assert.equal(o.secs, 19 * 60);
+  const fast = await quoteCctpStraight(src('usdc-eth'), target('usdc-base'), 1_000_000_000n, deps);
+  assert.equal(fast.finality, 1000);
+  assert.equal(fast.out, 1_000_000_000n - 100_000n - 52_519n);
+  assert.ok(cctpStandard(src('usdc-eth'), target('usdc-base')));
+  assert.ok(!cctpStandard(src('usdc-base'), target('eurc-eth')), 'not to EURC');
+  await assert.rejects(quoteCctpStraight(src('usdc-base'), target('eurc-eth'), 1_000_000_000n, deps, { finality: CCTP_STANDARD }), /No route/);
+  // Where Circle asks no more for fast, standard is only slower: left out. Where it saves, both stay.
+  assert.deepEqual(dropBeaten([fast, o], 0.1).map((x) => x.route), ['cctp-straight', 'cctp-standard']);
+  assert.deepEqual(dropBeaten([{ ...fast, out: o.out }, o], 0.1).map((x) => x.route), ['cctp-straight']);
 });
 
 test('cheapest first, whatever the kind: two legs paying more go ahead of straight through CCTP; where equal, one leg first', () => {
@@ -330,4 +351,60 @@ test('Base\'s bridge: the mint is found by sender, recipient and amount, and not
   assert.equal(findBaseMint(MINTS, from, from, 10_009_395_969n), null, 'another recipient');
   assert.equal(findBaseMint(MINTS, to, to, 10_009_395_969n), null, 'another sender');
   assert.equal(findBaseMint(MINTS, '0x80a62305328c48f0d55cb5eed570b7ead5cacde3', '0x80a62305328c48f0d55cb5eed570b7ead5cacde3', 100_000_000_000_000n), null, 'ETH, not USDT');
+});
+
+// ---- Gas the wallet's own transactions take on the source chain ----
+test('the wallet\'s gas on the source chain counts in the ranking, by route, in dollars where its coin\'s price is known', () => {
+  const g = { price: 1_000_000_000n, symbol: 'ETH', name: 'Ethereum', usd: 2000 };
+  const cctp = { route: 'cctp-straight', out: 999_900_000n, decimals: 6 };
+  const near = { route: 'oneclick-cross', out: 999_800_000n, decimals: 6, custodial: true };
+  const cow = { route: 'cow-same', out: 999_000_000n, decimals: 6, permit: true };
+  const two = { route: 'two', out: 999_000_000n, first: { route: 'usdt0-in' }, then: { feeWei: 0n } };
+  const straight = { route: 'straight', out: 999_000_000n };
+  addSourceGas([cctp, near, cow, two, straight], g);
+  assert.equal(cctp.srcGas.wei, 500_000n * 1_000_000_000n);
+  assert.ok(Math.abs(cctp.srcGas.usd - 1) < 1e-9);
+  assert.equal(near.srcGas.wei, 80_000n * 1_000_000_000n, 'a transfer to the deposit address');
+  assert.equal(cow.srcGas.wei, 0n, 'a permit: no gas');
+  assert.equal(two.srcGas.wei, 350_000n * 1_000_000_000n, 'the first leg\'s');
+  assert.equal(straight.srcGas.wei, 350_000n * 1_000_000_000n);
+  // $999.90 less $1 of gas against $999.80 less $0.16: NEAR Intents first.
+  assert.deepEqual(rankCross([cctp, near], 0.1).map((o) => o.route), ['oneclick-cross', 'cctp-straight']);
+  const unpriced = addSourceGas([{ route: 'cctp-straight', out: 1n }], { ...g, usd: null })[0];
+  assert.equal(unpriced.srcGas.usd, null, 'no dollars, so no part in the ranking');
+  assert.equal(addSourceGas([{ route: 'mystery', out: 1n }], g)[0].srcGas, undefined);
+  assert.equal(sourceGasUnits({ route: 'cow-same', permit: false }), SOURCE_GAS['cow-same']);
+});
+
+test('quoteCross counts the source chain\'s gas when it can read it, and quotes without it when it can\'t', async () => {
+  const base = { reader: () => ({}), fetch: circle, polUsd: 0.1, oneclickUsable: false, quoteInbound: async () => ({ options: [], errors: [] }), quoteLeg: async () => ({ options: [], errors: [] }) };
+  const withGas = await quoteCross(src('usdc-eth'), target('usdc-base'), 1_000_000_000n, { owner: OWNER, recipient: OWNER }, { ...base, sourceGas: async () => ({ price: 10n ** 9n, symbol: 'ETH', name: 'Ethereum', usd: 2000 }) });
+  assert.ok(withGas.options.length > 0 && withGas.options.every((o) => Math.abs(o.srcGas?.usd - 1) < 1e-9));
+  const without = await quoteCross(src('usdc-eth'), target('usdc-base'), 1_000_000_000n, { owner: OWNER, recipient: OWNER }, { ...base, sourceGas: async () => { throw new Error('no RPC'); } });
+  assert.ok(without.options.length > 0 && without.options.every((o) => o.srcGas === undefined));
+});
+
+// ---- Minting a CCTP transfer yourself, from a real attested message (fixtures/cctp-message.json) ----
+const MSG = JSON.parse(readFileSync(new URL('./fixtures/cctp-message.json', import.meta.url)));
+
+test('receiveMessage is encoded byte for byte as cast does, and the message says where it mints', () => {
+  assert.equal(receiveMessageData(MSG.message, MSG.attestation), MSG.calldata);
+  const m = readCctpMessage(MSG.message);
+  assert.deepEqual({ ...m, amount: m.amount.toString() }, { sourceDomain: 0, destinationDomain: 6, nonce: MSG.nonce, destinationCaller: `0x${'0'.repeat(64)}`, mintRecipient: MSG.mintRecipient, amount: MSG.amount });
+  assert.equal(checkMintMessage(MSG.message, { from: 0, to: 6, recipient: MSG.mintRecipient.toUpperCase().replace('0X', '0x') }).name, 'Base');
+});
+
+test('a message for another route, recipient or caller, or to a chain the page can\'t send on, isn\'t minted', () => {
+  const ok = { from: 0, to: 6, recipient: MSG.mintRecipient };
+  assert.throws(() => checkMintMessage(MSG.message, { ...ok, from: 3 }), /another route/);
+  assert.throws(() => checkMintMessage(MSG.message, { ...ok, to: 3 }), /another route/);
+  assert.throws(() => checkMintMessage(MSG.message, { ...ok, recipient: OWNER }), /someone else/);
+  const hex = MSG.message.slice(2);
+  const caller = `0x${hex.slice(0, 216)}${'11'.repeat(32)}${hex.slice(280)}`;
+  assert.throws(() => checkMintMessage(caller, ok), /another caller/);
+  const toMonad = `0x${hex.slice(0, 16)}0000000f${hex.slice(24)}`;
+  assert.throws(() => checkMintMessage(toMonad, { ...ok, to: 15 }), /can't send on that chain/);
+  assert.throws(() => readCctpMessage('0x1234'), /too short/);
+  assert.throws(() => receiveMessageData('0x', MSG.attestation), /no message/);
+  assert.throws(() => receiveMessageData(MSG.message, 'PENDING'), /no message/);
 });
