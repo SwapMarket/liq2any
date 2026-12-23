@@ -3,12 +3,14 @@
 // - straight: the taker's wallet sends USDT0 from its chain straight to the target's through USDT0's own OFTs, one transaction;
 // - two: a way in to the taker's own Polygon wallet, then a way out of it, as two legs: every pair of them that quotes;
 // - base-bridge: Base's own bridge, from Ethereum's USDT to Base's bridged USDT, one deposit from the taker's wallet;
+// - base-withdraw: the same bridge back, a burn on Base, then a proof and a release on Ethereum, from the taker's wallet;
 // - relay-cross: Relay from the source chain to the target in one deposit from the taker's EVM wallet, custodial;
 // - oneclick-cross: NEAR Intents from the source chain to the target, custodial.
 // Every route that quotes is offered (the user's decision, 2026-12-22), less those another beats on every count (dropBeaten); the
 // ranking picks the one shown first.
 
 import * as R from './routes.js';
+import { WITHDRAW, SEL } from './basewithdraw.js';
 
 // `peers(uint32)`: the OFT a USDT0 OFT sends to on another chain, zero where it has none.
 const PEERS = '0xbb0b6a53';
@@ -26,7 +28,7 @@ export async function quoteStraight(src, t, amount, recipient, deps) {
   if (!(await hasPeer(src, t, deps.reader))) throw new Error(`USDT0 on ${src.name} has no route straight to ${t.name}`);
   const r = await deps.reader(src.oftIn).call(src.oftIn.oft, deps.W.build_oft_quote_call(t.eid, recipient, amount.toString()));
   const fee = BigInt(`0x${String(r).replace(/^0x/, '').slice(0, 64) || '0'}`);
-  return { route: 'straight', out: BigInt(amount), decimals: 6, secs: 1200, nativeFee: fee, feeUsd: R.gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd), feeText: `${(Number(fee) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 3 })} ${src.oftIn.symbol} for the bridge` };
+  return { route: 'straight', out: BigInt(amount), decimals: 6, secs: 1200, nativeFee: fee, feeUsd: R.gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd), feeText: `${(Number(fee) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 3 })} ${src.oftIn.symbol}${R.usdText(R.gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd))} for the bridge` };
 }
 
 // ---- Straight through CCTP (design section 6.8): USDC burned on the source chain, Circle's forwarding minting it to the recipient on
@@ -160,10 +162,7 @@ export async function quoteRelayCross(src, t, amount, owner, recipient, { relay 
 // minted to the recipient by Base's L2StandardBridge. Read 2026-12-22: version 2.8.0, not paused, its otherBridge 0x42…10, holding
 // 25,831,694.81 USDT for this pair (deposits(USDT, Base USDT)), with Base's USDT's l1Token() Ethereum's USDT and l2Bridge() 0x42…10;
 // about 15 deposits of it in the last 10,000 Ethereum blocks, one of them (Relay's solver, Ethereum block 26688821) minted on Base 173
-// seconds after its block. No fee beyond gas on Ethereum. Going back is a withdrawal the page doesn't do: a burn on Base, a proof on
-// Ethereum against one of Base's dispute games (type 621, one every 6,000 Base blocks), then, at least a day later
-// (OptimismPortal 6.0.1's proofMaturityDelaySeconds, 86400, read 2026-12-22) and once the game resolves, the release. How long
-// those games take to resolve is UNVERIFIED: games 2.7 days old were still in progress on 2026-12-22.
+// seconds after its block. No fee beyond gas on Ethereum. Going back is base-withdraw, below (basewithdraw.js).
 export const BASE_BRIDGE = {
   l1: '0x3154Cf16ccdb4C6d922629664174b904d80F2C35',
   l2: '0x4200000000000000000000000000000000000010',
@@ -183,6 +182,22 @@ const u32 = (v) => BigInt(v).toString(16).padStart(64, '0');
 export const baseDepositData = (to, amount) => `0x838b2520${w32(BASE_BRIDGE.l1Token)}${w32(BASE_BRIDGE.l2Token)}${w32(to)}${u32(amount)}${u32(BASE_BRIDGE.minGas)}${u32(0xc0)}${u32(0)}`;
 // paused(): the bridge refuses deposits while it is.
 const PAUSED = '0x5c975abb';
+
+// The way back (basewithdraw.js): a burn on Base, a proof on Ethereum about an hour later, and the release about 5 days after that,
+// all from the taker's wallet. Nothing is taken but gas: the two Ethereum transactions' gas, at today's price, as they used in a real
+// withdrawal, is the fee shown.
+export const baseWithdraw = (src, t) => src.id === 'usdt-base' && t.id === 'usdt-eth';
+export async function quoteBaseWithdraw(src, t, amount, deps) {
+  if (!baseWithdraw(src, t)) throw new Error('Not Base\'s way back');
+  const eth = deps.reader(R.ETHEREUM);
+  const [paused, price] = await Promise.all([eth.call(WITHDRAW.portal, SEL.paused), eth.rpc('eth_gasPrice')]);
+  if (/[1-9a-f]/i.test(String(paused).replace(/^0x/, ''))) throw new Error('Base\'s withdrawals are paused');
+  const wei = (WITHDRAW.proveGas + WITHDRAW.finalizeGas) * BigInt(price);
+  return {
+    route: 'base-withdraw', out: BigInt(amount), decimals: 6, secs: WITHDRAW.secs, feeWeiEth: wei, feeUsd: R.gasFeeUsd(wei, 'ETH', deps.gasUsd),
+    feeText: `about ${(Number(wei) / 1e18).toLocaleString('en-US', { maximumSignificantDigits: 2 })} ETH${R.usdText(R.gasFeeUsd(wei, 'ETH', deps.gasUsd))} of gas on Ethereum, for two transactions`,
+  };
+}
 
 export async function quoteBaseBridge(src, t, amount, deps) {
   if (!baseBridge(src, t)) throw new Error('Not Base\'s bridge');
@@ -233,6 +248,7 @@ export function crossRoutes(src, t, { oneclickUsable, oneclickBad = [] }) {
   return [
     sameChain(src, t) && 'cow-same',
     baseBridge(src, t) && 'base-bridge',
+    baseWithdraw(src, t) && 'base-withdraw',
     src.oftIn && t.eid && src.id !== t.id && 'straight',
     cctpStraight(src, t) && 'cctp-straight',
     (R.nonCustodialSource(src) || R.relayInFrom(src)) && 'two',
@@ -248,6 +264,7 @@ export async function quoteCross(src, t, amount, { owner, recipient, refundTo },
   if (src.oftIn && t.eid && src.id !== t.id) tries.push(quoteStraight(src, t, amount, recipient, deps));
   if (sameChain(src, t)) tries.push(quoteSameChain(src, t, amount, deps, { owner, recipient }));
   if (baseBridge(src, t)) tries.push(quoteBaseBridge(src, t, amount, deps));
+  if (baseWithdraw(src, t)) tries.push(quoteBaseWithdraw(src, t, amount, deps));
   if (cctpStraight(src, t)) tries.push(quoteCctpStraight(src, t, amount, deps, { owner, recipient }));
   tries.push(quoteTwo(src, t, amount, owner, recipient, deps));
   if (R.relayInFrom(src) && t.relay && deps.relay && src.id !== t.id) tries.push(quoteRelayCross(src, t, amount, owner, recipient, deps));
@@ -265,7 +282,9 @@ R.ROUTE_NAMES.straight = 'USDT0 bridge, straight';
 R.ROUTE_NAMES['oneclick-cross'] = 'NEAR Intents';
 R.ROUTE_NAMES['relay-cross'] = 'Relay';
 R.ROUTE_NAMES['base-bridge'] = 'Base\'s own bridge';
-R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, a withdrawal of at least a day that this page doesn\'t do. Nothing passes through Polygon, and the maker isn\'t involved.';
+R.TRUST['base-bridge'] = 'Without custody: your wallet locks the USDT in Base\'s own bridge on Ethereum, and Base mints the same amount of its bridged USDT to the recipient, in about three minutes. Nobody holds it in flight and nothing is taken but gas on Ethereum; Base must include a deposit made on Ethereum. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade, and the bridged token is redeemable for Ethereum\'s USDT only through the same bridge, a withdrawal of about five days that this page also does. Nothing passes through Polygon, and the maker isn\'t involved.';
+R.ROUTE_NAMES['base-withdraw'] = 'Base\'s own bridge, back';
+R.TRUST['base-withdraw'] = 'Without custody, and slow: about five days. Your wallet sends three transactions. First it burns the USDT on Base. About an hour later, once Base has posted a claim of its state to Ethereum that includes the burn, it proves the withdrawal on Ethereum. Then, once that claim is settled, five days after Base posted it, it releases the same amount of Ethereum\'s USDT from Base\'s bridge to the recipient. Nobody holds it in flight and nothing is taken but gas, mostly on Ethereum; the page must stay open, or be opened again, for the second and third steps. It trusts Base\'s bridge contracts, which Base\'s governance can upgrade or pause. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.TRUST['relay-cross'] = 'Custodial: Relay holds your funds in flight. Your wallet on this chain approves exactly the amount to Relay\'s depository and deposits it for this order, and Relay\'s solver pays the recipient on the other chain. Only Relay can release what its depository holds, so its quote, and a refund to your wallet if it isn\'t filled, are Relay\'s promise, not enforced on chain. Nothing passes through Polygon, and the maker isn\'t involved.';
 R.ROUTE_NAMES['cctp-straight'] = 'Circle\'s CCTP, straight';
 R.TRUST['cctp-straight'] = 'Without custody: your wallet swaps it for USDC on this chain if it isn\'t USDC already, with a minimum (on Uniswap, or for EURC a gasless CoW order), then burns the USDC with Circle\'s CCTP, and Circle mints it on the other chain, keeping a fee: to the recipient, or for EURC to your own wallet there, which then swaps it for EURC with at most 0.5% slippage. Nobody holds your funds; CCTP trusts Circle\'s attestation. Nothing passes through Polygon, and the maker isn\'t involved.';

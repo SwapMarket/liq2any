@@ -205,6 +205,8 @@ export async function quoteLeg(t, amount, recipient, refundTo, deps) {
   return { options: ok, errors, mins };
 }
 
+// A dollar amount in brackets, after a gas amount quoted in its own coin (the user's decision, 2026-12-23), or nothing if unknown.
+export const usdText = (v) => (v == null || !Number.isFinite(v) ? '' : v < 0.001 ? ' (under $0.001)' : ` (about $${v < 0.01 ? v.toFixed(3) : v.toFixed(2)})`);
 // A fee paid in a chain's gas token, in dollars at `gasUsd[symbol]`, or undefined where that price isn't known.
 export const gasFeeUsd = (wei, symbol, gasUsd) => (gasUsd?.[symbol] ? (Number(wei) / 1e18) * gasUsd[symbol] : undefined);
 
@@ -598,7 +600,7 @@ export async function quoteUsdt0In(src, amount, owner, deps) {
   if (!owner) throw new Error('Connect your Polygon wallet: the same wallet sends on the other chain');
   const r = await deps.reader(src.oftIn).call(src.oftIn.oft, deps.W.build_oft_quote_call(POLYGON_EID, owner, amount.toString()));
   const fee = word0(r);
-  const feeText = `${(Number(fee) / 1e18).toPrecision(3)} ${src.oftIn.symbol} for the bridge`;
+  const feeText = `${(Number(fee) / 1e18).toPrecision(3)} ${src.oftIn.symbol}${usdText(gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd))} for the bridge`;
   return { route: 'usdt0-in', out: BigInt(amount), secs: 1200, nativeFee: fee, feeText, feeUsd: gasFeeUsd(fee, src.oftIn.symbol, deps.gasUsd) };
 }
 export { POLYGON_EID };

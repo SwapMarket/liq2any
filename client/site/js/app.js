@@ -5,6 +5,7 @@ import { Esplora, Polygon } from './chain.js';
 import { bpsAt, effectivePrice, largestFor, planOrder, sendLimits } from './plan.js';
 import * as R from './routes.js';
 import * as X from './cross.js';
+import * as BW from './basewithdraw.js';
 import * as OC from './oneclick.js';
 import * as RL from './relayapi.js';
 import * as NE from './nonevm.js';
@@ -387,9 +388,11 @@ function gasOf(t, then) {
 
 // Gas a route the wallet sends needs on the source's chain, with room: the USDT0 bridge's send (and Ethereum's approval) plus
 // LayerZero's fee; CCTP's approval and burn; Uniswap's approval and swap; a token transfer to a deposit address.
-const GAS_UNITS = { 'relay-in': 200000n, 'relay-cross': 200000n, 'base-bridge': 650000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
+const GAS_UNITS = { 'relay-in': 200000n, 'relay-cross': 200000n, 'base-bridge': 650000n, 'base-withdraw': 200000n, 'cow-same': 120000n, 'cctp-straight': 500000n, 'usdt0-in': 350000n, 'cctp-in': 250000n, 'uniswap-in': 250000n, transfer: 80000n };
 const gasNeeded = (route, g, extra = 0n) => GAS_UNITS[route] * ((g.price * 3n) / 2n) + extra;
-const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}`;
+// A gas amount in its coin, with dollars in brackets where its price is known (ETH and AVAX from NEAR Intents' list, POL).
+const coinUsd = (symbol) => (symbol === 'POL' ? onward.polUsd : onward.gasUsd?.[symbol]);
+const nativeText = (wei, symbol) => `${(Number(wei) / 1e18).toPrecision(2)} ${symbol}${coinUsd(symbol) ? R.usdText((Number(wei) / 1e18) * coinUsd(symbol)) : ''}`;
 
 // The wallet's balance of `t`, from a read at most 20 seconds old, or undefined while it is read; `then` runs when a new one arrives.
 function heldOf(t, then) {
@@ -605,6 +608,7 @@ function inboundCard(rec) {
   if (rec.route === 'cctp-straight') return cctpStraightCard(rec);
   if (rec.route === 'cow-same') return cowSameCard(rec);
   if (rec.route === 'base-bridge') return baseBridgeCard(rec);
+  if (rec.route === 'base-withdraw') return baseWithdrawCard(rec);
   const src = R.SOURCES.find((t) => t.id === rec.source);
   const decimals = src.oneclick.decimals;
   const close = () => { saveInbound({ ...rec, closed: true }); ui.inbound = null; render(); };
@@ -1296,6 +1300,205 @@ function baseBridgeCard(rec) {
     inboundCloseButton(rec));
 }
 
+// ---- Base's own bridge, back (basewithdraw.js): a burn on Base, a proof on Ethereum about an hour later, then the release about
+// five days after it, each sent from the taker's wallet ----
+
+const proofReaders = () => BW.WITHDRAW.proofRpc.map((url) => readerFor({ name: `Base proofs ${url}`, rpc: [url] }));
+const dateText = (secs) => new Date(secs * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+// One press does the step that's due: the burn, the proof once a game covers it, or the release once it's due.
+async function runBaseWithdraw(id, say) {
+  let rec = loadInbound()[id];
+  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
+  const B = BW.WITHDRAW;
+  if (!wallet || wallet.address.toLowerCase() !== rec.owner.toLowerCase()) throw new Error(`Connect the wallet this started from, ${rec.owner}.`);
+  const amount = BigInt(rec.amount);
+  const eth = readerFor(R.ETHEREUM);
+  if (!rec.hash) {
+    const base = readerFor(R.BASE);
+    const held = await base.tokenBalance(B.l2Token, rec.owner);
+    if (held < amount) throw new Error(`Your wallet on Base holds ${show(held)} USDT, less than ${show(amount)}. Nothing was sent.`);
+    if ((await base.balance(rec.owner)) === 0n) throw new Error('Your wallet on Base has no ETH for gas. Add a little and try again.');
+    const call = { to: B.l2Bridge, data: BW.withdrawToData(rec.dest.recipient, amount), chain: R.BASE };
+    await base.simulate({ from: rec.owner, to: call.to, data: call.data });
+    if (rec.burn_asked_at && !rec.burn_confirmed) {
+      save({ burn_confirmed: true });
+      throw new Error(`A burn was asked of your wallet at ${dateText(rec.burn_asked_at)}, and this page didn't learn whether it was sent. Look at your wallet on Basescan first; press again only if no burn of ${show(amount)} USDT was sent then.`);
+    }
+    save({ burn_asked_at: now(), burn_confirmed: false });
+    say(`Step 1 of 3, in ${wallet.name}, on Base: burn ${show(amount)} USDT in Base's bridge, for ${short(rec.dest.recipient)} on Ethereum.`);
+    let hash;
+    try {
+      hash = await wallet.send(call, { title: 'Step 1 of 3: burn on Base', detail: `Burns ${show(amount)} of Base's bridged USDT; about five days later, after two more steps, Base's bridge on Ethereum releases the same amount to ${short(rec.dest.recipient)}.` });
+    } catch (e) {
+      // Refused or failed in the wallet: nothing was sent, so no warning next time.
+      save({ burn_asked_at: null });
+      throw e;
+    }
+    save({ hash, sent_at: now(), state: 'sent', text: 'Sent. Waiting for Base to include it…' });
+    return;
+  }
+  const need = (gas, what) => eth.rpc('eth_gasPrice').then(BigInt).then(async (price) => {
+    const wei = gas * ((price * 3n) / 2n);
+    if ((await eth.balance(rec.owner)) < wei) throw new Error(`Your wallet on Ethereum needs about ${nativeText(wei, 'ETH')} for ${what}. Add some and try again.`);
+  });
+  if (rec.state === 'burned') {
+    const tx = rec.withdrawal;
+    const held = BW.readProven(await eth.call(B.portal, BW.provenCall(tx.withdrawalHash, rec.owner)));
+    if (held.at && !(await provenGameLost(eth, held.game))) {
+      save(await provenFields(eth, held));
+      throw new Error('This wallet has proven it already, so nothing was sent: proving again would restart the day\'s wait.');
+    }
+    const game = await BW.findGame(eth, rec.burn_block);
+    if (!game) throw new Error('Base hasn\'t yet posted a claim to Ethereum that includes the burn. One comes about an hour after it; nothing was sent.');
+    say('Reading the proof from Base and checking it against the claim…');
+    const { root, nodes } = await BW.buildProof(tx, game, readerFor(R.BASE), proofReaders());
+    await need(B.proveGas, 'the proof');
+    const call = { to: B.portal, data: BW.proveData(tx, game.index, root, nodes), chain: R.ETHEREUM };
+    await eth.simulate({ from: rec.owner, to: call.to, data: call.data });
+    say(`Step 2 of 3, in ${wallet.name}, on Ethereum: prove the withdrawal to Base's bridge.`);
+    const hash = await wallet.send(call, { title: 'Step 2 of 3: prove on Ethereum', detail: `Proves to Base's bridge on Ethereum that ${show(amount)} USDT was burned on Base for ${short(rec.dest.recipient)}. Nothing moves yet.` });
+    save({ prove_hash: hash, prove_sent_at: now(), state: 'proving', text: 'Proof sent. Waiting for Ethereum to include it…' });
+    return;
+  }
+  if (rec.state === 'proven') {
+    const call = { to: B.portal, data: BW.finalizeData(rec.withdrawal), chain: R.ETHEREUM };
+    try {
+      await eth.simulate({ from: rec.owner, to: call.to, data: call.data });
+    } catch {
+      throw new Error(`Base's bridge won't release it yet${rec.release_at ? `; it should from ${dateText(rec.release_at)}` : ''}. Nothing was sent.`);
+    }
+    await need(B.finalizeGas, 'the release');
+    say(`Step 3 of 3, in ${wallet.name}, on Ethereum: release ${show(amount)} USDT to ${short(rec.dest.recipient)}.`);
+    const hash = await wallet.send(call, { title: 'Step 3 of 3: release on Ethereum', detail: `Base's bridge on Ethereum releases ${show(amount)} USDT to ${short(rec.dest.recipient)}.` });
+    save({ release_hash: hash, release_sent_at: now(), state: 'releasing', text: 'Release sent. Waiting for Ethereum to include it…' });
+  }
+}
+
+// The record's fields once the portal holds a proof from this wallet, `p` as readProven gives it.
+async function provenFields(eth, p) {
+  const resolves = Number(BW.readUint(await eth.call(p.game, BW.SEL.expectedResolution)));
+  const at = BW.releaseAt(p.at, resolves);
+  return { proven_at: p.at, proven_game: p.game, release_at: at, state: 'proven', reprove: false, text: `Proven. Base's bridge releases it from about ${dateText(at)}; come back then to release it.` };
+}
+
+// Whether the game a proof used can no longer release it: lost to a challenger, or resolved for the proposer but refused by the
+// AnchorStateRegistry (set aside by Base's guardian, or retired by a change of game type), as the portal's checkWithdrawal reads it.
+async function provenGameLost(eth, game) {
+  const status = Number(BW.readUint(await eth.call(game, BW.SEL.status)));
+  if (status === BW.GAME.challengerWins) return true;
+  if (status !== BW.GAME.defenderWins) return false;
+  return BW.readUint(await eth.call(BW.WITHDRAW.anchorRegistry, BW.claimValidCall(game))) === 0n;
+}
+
+const baseWithdrawFollowing = new Set();
+// The burn's receipt and its withdrawal; then a game that covers it; then the proof's receipt and when the release is due (a day
+// after the proof, and once the game resolves); then the release's receipt. Slow steps are read every few minutes.
+function followBaseWithdraw(id) {
+  if (baseWithdrawFollowing.has(id)) return;
+  baseWithdrawFollowing.add(id);
+  const B = BW.WITHDRAW;
+  const step = async () => {
+    let rec = loadInbound()[id];
+    if (!rec?.hash || rec.state === 'delivered') {
+      baseWithdrawFollowing.delete(id);
+      return;
+    }
+    const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); if (ui.inbound === id) render(); };
+    let wait = 10000;
+    try {
+      const eth = readerFor(R.ETHEREUM);
+      if (rec.state === 'sent') {
+        const r = await readerFor(R.BASE).rpc('eth_getTransactionReceipt', [rec.hash]);
+        if (r && r.status !== '0x1') save({ hash: null, state: 'start', text: 'The burn failed on Base, so nothing was burned. Try again.' });
+        else if (r) {
+          const found = r.logs.find((l) => l.address.toLowerCase() === B.messagePasser.toLowerCase() && l.topics[0] === B.messagePassed);
+          if (!found) throw new Error('the burn logged no withdrawal');
+          const tx = BW.parseMessagePassed(found);
+          if (tx.sender.toLowerCase() !== B.l2Messenger.toLowerCase() || tx.target.toLowerCase() !== B.l1Messenger.toLowerCase()) throw new Error('the withdrawal isn\'t between Base\'s messengers');
+          save({ withdrawal: tx, burn_block: Number(r.blockNumber), burned_at: now(), state: 'burned', text: 'Burned on Base. Base posts a claim of its state that includes it to Ethereum in about an hour; then prove it there.' });
+        }
+      } else if (rec.state === 'burned' || rec.state === 'proven') {
+        wait = rec.state === 'burned' && rec.game_ready ? 60000 : 300000;
+        const hash = rec.withdrawal.withdrawalHash;
+        const p = BW.readProven(await eth.call(B.portal, BW.provenCall(hash, rec.owner)));
+        if (BW.readUint(await eth.call(B.portal, BW.finalizedCall(hash))) !== 0n) {
+          save({ delivered_at: now(), state: 'delivered', text: `Arrived: ${show(BigInt(rec.amount))} USDT to ${short(rec.dest.recipient)} on Ethereum.` });
+        } else if (rec.state === 'burned' && p.at && !rec.reprove) {
+          save(await provenFields(eth, p));
+        } else if (rec.state === 'burned') {
+          if (!rec.game_ready && await BW.findGame(eth, rec.burn_block)) save({ game_ready: true, game_at: now(), text: rec.reprove ? 'Prove it again on Ethereum, against a newer claim from Base.' : 'Base has posted a claim that includes the burn. Prove it on Ethereum now; the release comes about five days later.' });
+        } else if (await provenGameLost(eth, rec.proven_game)) {
+          save({ state: 'burned', reprove: true, game_ready: false, prove_hash: null, text: 'The claim it was proven against can no longer release it (it lost its dispute, or Base set it aside). Prove it again against a newer one; nothing was lost.' });
+        } else {
+          const resolves = Number(BW.readUint(await eth.call(rec.proven_game, BW.SEL.expectedResolution)));
+          const at = BW.releaseAt(rec.proven_at, resolves);
+          const due = now() >= at;
+          const text = due ? 'Due: release it on Ethereum.' : `Proven. Base's bridge releases it from about ${dateText(at)}; come back then to release it.`;
+          if (at !== rec.release_at || text !== rec.text) save({ release_at: at, text });
+          if (due) wait = 60000;
+        }
+      } else if (rec.state === 'proving') {
+        const r = await eth.receipt(rec.prove_hash);
+        if (r && !r.success) save({ prove_hash: null, state: 'burned', text: 'The proof failed on Ethereum. Try again.' });
+        else if (r) {
+          const p = BW.readProven(await eth.call(B.portal, BW.provenCall(rec.withdrawal.withdrawalHash, rec.owner)));
+          if (!p.at) throw new Error('the portal has no proof from this wallet');
+          save(await provenFields(eth, p));
+        }
+      } else if (rec.state === 'releasing') {
+        const r = await eth.receipt(rec.release_hash);
+        if (r && !r.success) save({ release_hash: null, state: 'proven', text: 'The release failed on Ethereum. Try again.' });
+        else if (r && BW.readUint(await eth.call(B.portal, BW.finalizedCall(rec.withdrawal.withdrawalHash))) !== 0n) {
+          save({ dest_tx: rec.release_hash, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(BigInt(rec.amount))} USDT to ${short(rec.dest.recipient)} on Ethereum.` });
+        }
+      }
+    } catch (e) {
+      log('warn', `following Base's way back: ${e.message}`);
+    }
+    setTimeout(step, wait);
+  };
+  step();
+}
+
+function baseWithdrawCard(rec) {
+  followBaseWithdraw(rec.id);
+  const status = h('p', { class: 'status', id: 'inbound-status' });
+  const delivered = rec.state === 'delivered';
+  const amount = show(BigInt(rec.amount));
+  const next = !rec.hash ? 'Burn it on Base (needs a little ETH on Base)'
+    : rec.state === 'burned' && rec.game_ready ? 'Prove it on Ethereum (needs ETH on Ethereum for gas)'
+      : rec.state === 'proven' && now() >= (rec.release_at ?? Infinity) ? 'Release it on Ethereum (needs ETH on Ethereum for gas)' : null;
+  const run = async (button) => {
+    button.disabled = true;
+    try {
+      await runBaseWithdraw(rec.id, (text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  const link = (chain, hash) => h('a', { href: chain.explorer(hash), target: '_blank', rel: 'noopener noreferrer' }, chain.explorerName);
+  const released = rec.state === 'releasing' || delivered;
+  return h('div', { class: 'card inbound', id: 'inbound' },
+    h('h2', {}, 'From USDT · Base to USDT · Ethereum'),
+    checklist(rec.created_at, [
+      [`Burn ${amount} USDT on Base`, !!rec.burn_block, rec.burned_at],
+      ['Base posts a claim that includes it to Ethereum, in about an hour', !!rec.game_ready || !!rec.proven_at, rec.game_at],
+      ['Prove it on Ethereum', !!rec.proven_at, rec.proven_at],
+      [`The claim settles, about five days after Base posted it${rec.release_at && !released ? `: from about ${dateText(rec.release_at)}` : ''}`, released || (!!rec.release_at && now() >= rec.release_at), rec.release_sent_at],
+      [`Base's bridge releases ${amount} USDT to ${short(rec.dest.recipient)} on Ethereum`, delivered, rec.delivered_at],
+    ]),
+    h('p', { class: 'note' }, R.TRUST['base-withdraw']),
+    h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text,
+      rec.hash && [' ', link(R.BASE, rec.hash)], rec.prove_hash && [' · ', link(R.ETHEREUM, rec.prove_hash)], rec.release_hash && [' · ', link(R.ETHEREUM, rec.release_hash)]),
+    next && [walletView({ evm: true }), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    inboundCloseButton(rec));
+}
+
 // ---- In without custody through USDT0's bridge: the wallet sends on its chain to itself on Polygon, then the atomic swap ----
 
 // Approve if it must (only Ethereum's adapter, of USDT), then send. The follower takes it on from there.
@@ -1869,11 +2072,7 @@ function quoteLegSoon(t, amount, recipient) {
 }
 
 // POL in dollars, from NEAR Intents' price list, to a tenth of a cent when it is under a cent, as a gas drop usually is.
-const usd = (wei) => {
-  if (!onward.polUsd) return '';
-  const v = Number(wei) / 1e18 * onward.polUsd;
-  return ` (about $${v < 0.01 ? v.toFixed(3) : v.toFixed(2)})`;
-};
+const usd = (wei) => (onward.polUsd ? R.usdText((Number(wei) / 1e18) * onward.polUsd) : '');
 // A custodial route shows in red, which the list's own note explains, so it needs no word for it.
 const legLine = (o, extra = '') => h('span', { class: R.CUSTODIAL.has(o.route) ? 'custodial' : '', title: R.CUSTODIAL.has(o.route) ? 'Custodial: an operator holds the funds in flight' : '' }, `${legText(o)}${extra}`);
 // Why NEAR Intents didn't quote, in a few words, from the route errors; null if it wasn't asked or isn't offered here. Its own
@@ -2080,6 +2279,8 @@ function refreshWalletUsdt() {
 }
 
 const pol = (wei) => `${(Number(wei) / 1e18).toFixed(4)} POL`;
+// A POL fee or gas cost, with dollars in brackets where POL's price is known; `pol` alone for balances.
+const polFee = (wei) => `${pol(wei)}${usd(wei)}`;
 // What a leg's send needs in POL beyond the bridge's fee, for its own gas and an approval: checked before the swap and again at the send.
 const LEG_GAS_WEI = 200000000000000000n;
 
@@ -3080,7 +3281,7 @@ function updateCrossForm() {
     : q && h('dl', { class: 'facts' },
     best && h('div', { id: 'cross-best' }, h('dt', {}, 'Route'), h('dd', {}, crossLine(best))),
     // A custodial route's terms are in the box above the tick instead.
-    best && ['cow-same', 'straight', 'cctp-straight', 'base-bridge'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
+    best && ['cow-same', 'straight', 'cctp-straight', 'base-bridge', 'base-withdraw'].includes(best.route) && h('div', { class: 'leg-trust' }, h('dt', {}, 'Trusts'), h('dd', {}, R.TRUST[best.route])),
     best?.route === 'two' && [
       h('div', { class: 'leg-trust' }, h('dt', {}, 'First'), h('dd', {}, trustIn(best.first.route, true))),
       h('div', { class: 'leg-trust' }, h('dt', {}, 'Then'), h('dd', {}, R.TRUST[best.then.route])),
@@ -3148,6 +3349,12 @@ async function startCross() {
         id: newId(), route: 'base-bridge', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
         expected: best.out.toString(), created_at: now(), state: 'start',
         text: `Ready: lock it in Base's bridge on Ethereum, for the same amount of USDT to ${short(recipient)} on Base.`,
+      };
+    } else if (best.route === 'base-withdraw') {
+      rec = {
+        id: newId(), route: 'base-withdraw', source: src.id, amount: amount.toString(), owner: wallet.address, to: '', direct: true, dest,
+        expected: best.out.toString(), created_at: now(), state: 'start',
+        text: `Ready: burn it on Base, for the same amount of USDT to ${short(recipient)} on Ethereum in about five days.`,
       };
     } else if (best.route === 'relay-cross') {
       // Relay's way in, with the target as its destination: the same deposit, paid out on the other chain.
@@ -3321,8 +3528,8 @@ function quoteView() {
       // Short of the claim at today's price: with a wallet, it sends the claim and pays the gas; without one, the swap can't go ahead.
       q.direction === 'L2P' && q.gasPrice && q.fills.some((f) => BigInt(f.quote.gas_drop) < CLAIM_GAS_FOR_QUOTE * q.gasPrice) && h('p', { class: 'warn', id: 'drop-short' },
         wallet
-          ? `The maker's POL is short of the claim's cost at today's gas price, about ${pol(CLAIM_GAS_FOR_QUOTE * q.gasPrice)}, so your connected wallet sends the claim and pays its gas. What the maker sends comes back to you.`
-          : `The maker's POL is short of the claim's cost at today's gas price, about ${pol(CLAIM_GAS_FOR_QUOTE * q.gasPrice)}. Connect a wallet to send the claim, or choose another maker.`),
+          ? `The maker's POL is short of the claim's cost at today's gas price, about ${polFee(CLAIM_GAS_FOR_QUOTE * q.gasPrice)}, so your connected wallet sends the claim and pays its gas. What the maker sends comes back to you.`
+          : `The maker's POL is short of the claim's cost at today's gas price, about ${polFee(CLAIM_GAS_FOR_QUOTE * q.gasPrice)}. Connect a wallet to send the claim, or choose another maker.`),
       q.onward && h('div', { id: 'quote-onward' }, h('dt', {}, 'Then'), h('dd', {}, `Send on as ${R.label(R.target(q.onward.target))} to ${short(q.onward.recipient)}, once the swap is done`)),
       h('div', {}, h('dt', {}, 'If a maker never locks'), h('dd', {}, 'Refund after about 8 hours')),
       h('div', {}, h('dt', {}, 'Price holds for'), h('dd', { id: 'quote-left', 'data-until': until }, left ? `${left} s` : 'Expired'))),
@@ -3405,6 +3612,7 @@ function duration(secs) {
   const t = Math.max(0, Math.floor(secs));
   if (t < 60) return `${t}s`;
   if (t < 3600) return `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, '0')}s`;
+  if (t >= 2 * 86400) return `${Math.floor(t / 86400)}d ${Math.floor((t % 86400) / 3600)}h`;
   return `${Math.floor(t / 3600)}h ${String(Math.floor((t % 3600) / 60)).padStart(2, '0')}m`;
 }
 
@@ -3981,7 +4189,7 @@ function swapBody(s) {
       // the key's POL falls short or there is no key.
       const walletClaims = !!wallet && (!s.secrets.claim_key || !!s.claim_topup);
       // Short of gas: by how much, at what price, and that the page keeps trying. Under the box that says what to do about it.
-      const shortfall = s.claim_topup?.need && h('p', { class: 'note', id: 'claim-shortfall' }, `The claim needs about ${pol(BigInt(s.claim_topup.need))} at ${(Number(s.claim_topup.gas_price) / 1e9).toFixed(0)} gwei; the claim key holds ${pol(BigInt(s.claim_topup.held))}, ${pol(BigInt(s.claim_topup.need) - BigInt(s.claim_topup.held))} short. This page tries again every 5 seconds, and claims by itself once gas falls enough.`);
+      const shortfall = s.claim_topup?.need && h('p', { class: 'note', id: 'claim-shortfall' }, `The claim needs about ${polFee(BigInt(s.claim_topup.need))} at ${(Number(s.claim_topup.gas_price) / 1e9).toFixed(0)} gwei; the claim key holds ${pol(BigInt(s.claim_topup.held))}, ${polFee(BigInt(s.claim_topup.need) - BigInt(s.claim_topup.held))} short. This page tries again every 5 seconds, and claims by itself once gas falls enough.`);
       const claim = sent
         ? h('p', { class: 'status spin claim-sent' }, 'Claim sent. Waiting for Polygon to finalize it…')
         : walletClaims ? stepButton(s, 'claim', s.claim_hash ? 'Claim on Polygon again' : 'Claim on Polygon', !consented(), (fresh) => engine.claimOnPolygon(fresh), 'Checking the lock before the claim…') : null;
@@ -3995,7 +4203,7 @@ function swapBody(s) {
           'I accept that with only one Polygon endpoint this page could be fooled into revealing the secret. (Add a second endpoint in Settings to check two.)'),
         ...(s.secrets.claim_key && !s.claim_topup ? [h('p', { class: 'note' }, `No wallet prompt: once the lock checks out, this page sends the claim by itself, paid from the POL the maker sent, and it pays ${short(s.polygon_owner)}.`)]
           : s.claim_topup && !wallet ? [
-            h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${pol(BigInt(s.claim_topup.more))} to this swap's claim address (the shortfall, and a quarter of the claim's cost more, for the price to move), from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
+            h('p', { class: 'warn', id: 'claim-topup' }, `Gas has risen past the POL the maker sent for the claim. Send ${polFee(BigInt(s.claim_topup.more))} to this swap's claim address (the shortfall, and a quarter of the claim's cost more, for the price to move), from any wallet or exchange, and this page claims by itself once it arrives. Or connect a wallet: it can send the claim.`),
             shortfall,
             copyable('claim-address', s.secrets.claim_address, s.secrets.claim_address, 'Claim address'),
             claimAddressQr(s.secrets.claim_address),
@@ -4275,28 +4483,28 @@ async function sendOnward(order, t, recipient, amount, best, say) {
   if (best.route === 'usdt0') {
     say('Checking the bridge fee…');
     const fresh = await R.quoteBridge(t, amount, recipient, { polygon, W });
-    if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${pol(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
+    if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${polFee(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
     // The send itself is about 515–566k gas (assumptions section 5.3): about 0.2 POL at 350 gwei.
-    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${pol(fresh.feeWei + LEG_GAS_WEI)} for the bridge fee and gas. Nothing was sent.`);
+    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${polFee(fresh.feeWei + LEG_GAS_WEI)} for the bridge fee and gas. Nothing was sent.`);
     const call = { from: wallet.address, to: R.POLYGON_OFT, data: W.build_oft_send_call(t.eid, recipient, amount.toString(), fresh.feeWei.toString(), wallet.address), value: `0x${fresh.feeWei.toString(16)}` };
     await polygon.simulate(call);
     say(`Waiting for ${wallet.name}…`);
-    const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge', detail: `${show(amount)} USDT0 to ${R.label(t)}, with ${pol(fresh.feeWei)} for the bridge.` });
+    const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge', detail: `${show(amount)} USDT0 to ${R.label(t)}, with ${polFee(fresh.feeWei)} for the bridge.` });
     saveOnward(order, { route: 'usdt0', hash, amount: amount.toString(), state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
     return;
   }
   if (best.route === 'mesh') {
     say('Checking both hops\' fees and what the Legacy Mesh can pay out…');
     const fresh = await R.quoteMesh(t, amount, recipient, legDeps());
-    if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${pol(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
+    if (fresh.feeWei > best.feeWei + best.feeWei / 5n) throw new Error(`The bridge fee rose to ${polFee(fresh.feeWei)}. Quote again to see it. Nothing was sent.`);
     if (fresh.out < best.out) throw new Error(`Now ${R.cents(fresh.out, 6)} would arrive, less than the ${R.cents(best.out, 6)} quoted. Quote again to see it. Nothing was sent.`);
     // The send is 360–570k gas (assumptions section 5.3, and a fork run of a two-hop send): about 0.2 POL at 350 gwei.
-    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${pol(fresh.feeWei + LEG_GAS_WEI)} for both hops' fees and gas. Nothing was sent.`);
+    if (pols < fresh.feeWei + LEG_GAS_WEI) throw new Error(`This wallet needs ${polFee(fresh.feeWei + LEG_GAS_WEI)} for both hops' fees and gas. Nothing was sent.`);
     const { to, options, hop2Fee } = fresh.mesh;
     const call = { from: wallet.address, to: R.POLYGON_OFT, data: W.build_two_hop_send_call(t.mesh, to, amount.toString(), options, hop2Fee, fresh.feeWei.toString(), wallet.address), value: `0x${fresh.feeWei.toString(16)}` };
     await polygon.simulate(call);
     say(`Waiting for ${wallet.name}…`);
-    const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge and the Legacy Mesh', detail: `${show(amount)} USDT0 to ${R.label(t)}, in two hops through Arbitrum, with ${pol(fresh.feeWei)} for both. About ${R.cents(fresh.out, 6)} arrives.` });
+    const hash = await wallet.send(call, { title: 'Send through the USDT0 bridge and the Legacy Mesh', detail: `${show(amount)} USDT0 to ${R.label(t)}, in two hops through Arbitrum, with ${polFee(fresh.feeWei)} for both. About ${R.cents(fresh.out, 6)} arrives.` });
     saveOnward(order, { route: 'mesh', hash, amount: amount.toString(), mesh: fresh.mesh, state: 'sent', text: 'Sent. Waiting for LayerZero to see it…', at: now(), sent_at: now() });
     return;
   }
