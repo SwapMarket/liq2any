@@ -221,4 +221,40 @@ export function checkDepositQuote(resp, req, { minOut, addressOk, now = Date.now
   return { deposit: addr.address, requestId, out: BigInt(out.expectedAmount), minOut: BigInt(out.minimumAmount), deadline, secs: Number(resp.details?.timeEstimate) || null };
 }
 
+// ---- Following a deposit-address order (the same page, read 2026-12-23). GET /requests/v3?depositAddress= is "the canonical way
+// to monitor a deposit-address order": every request that fills from the address carries it. The quote's requestId "is not always
+// the request that fills", and /intents/status/v3 "can keep returning waiting" for it after the new one succeeds. That read needs
+// the key, so where Relay refuses it the status by the quote's id is all there is. The items' fields (id, status, depositAddress,
+// data.outTxs, data.refundFailReason) are from the API reference of GET /requests/v3; only an empty answer has been seen, so the
+// shape of a filled one is UNVERIFIED, and anything that doesn't fit falls back to the status by id.
+const RANK = { success: 4, depositing: 3, pending: 3, submitted: 3, failure: 3, refund: 2, waiting: 1 };
+const rank = (r) => RANK[r.status] ?? 3;
+
+// Of the requests Relay lists for `address`, the one that says most: a fill over one in progress, over a refund (a strict address
+// refunds any later deposit), over waiting; the quote's own on a tie. Items for another address are ignored. Returns a status as
+// statusState reads it, with the request's id, or null when none is usable.
+export function depositStatus(requests, address, requestId) {
+  const list = (Array.isArray(requests) ? requests : [])
+    .filter((r) => typeof r?.status === 'string' && /^0x[0-9a-f]{64}$/i.test(String(r.id)) && same(r.depositAddress?.address, address));
+  if (!list.length) return null;
+  const best = list.reduce((a, b) => (rank(b) > rank(a) || (rank(b) === rank(a) && b.id === requestId) ? b : a));
+  const outs = Array.isArray(best.data?.outTxs) ? best.data.outTxs : [];
+  return { status: best.status, requestId: best.id, txHashes: outs.map((t) => t?.txHash).filter(Boolean), refundFailReason: best.data?.refundFailReason ?? null };
+}
+
+// The status of a deposit-address order: by its address with the key, else (key refused, nothing listed, or the read failed) by
+// the quote's request id.
+export async function trackDeposit(address, requestId) {
+  if (!keyRefused) {
+    try {
+      const j = await call(`/requests/v3?depositAddress=${encodeURIComponent(address)}&sortBy=updatedAt&sortDirection=desc&limit=20`, { headers: { 'x-api-key': API_KEY } });
+      const s = depositStatus(j?.requests, address, requestId);
+      if (s) return s;
+    } catch (e) {
+      if (e.status === 401) keyRefused = true;
+    }
+  }
+  return { ...(await status(requestId)), requestId };
+}
+
 export const explorer = (requestId) => `https://relay.link/transaction/${requestId}`;

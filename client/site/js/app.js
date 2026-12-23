@@ -609,10 +609,10 @@ function followInbound(id) {
       // To another chain (design section 6.8), in the target's token and decimals.
       const dest = rec.dest && R.target(rec.dest.target);
       const outText = (v) => (dest ? `${R.cents(BigInt(v ?? 0), rec.dest.decimals ?? 6)} ${dest.token}` : `${R.cents(BigInt(v ?? 0), 6)} USDT0`);
-      const st = rec.provider === 'relay' ? relayDepositState(await RL.status(rec.request_id), rec) : OC.statusState(await OC.status(rec.deposit), outText);
+      const st = rec.provider === 'relay' ? relayDepositState(await RL.trackDeposit(rec.deposit, rec.request_id), rec) : OC.statusState(await OC.status(rec.deposit), outText);
       if (st.state === 'delivered') st.text = `Delivered ${outText(st.amountOut)} ${dest ? `to ${short(rec.dest.recipient)} on ${dest.name}` : 'to your Polygon wallet'}.`;
-      if (st.state !== rec.state || st.text !== rec.text) {
-        saveInbound({ ...rec, state: st.state, text: st.text, amount_out: st.amountOut ?? rec.amount_out ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null });
+      if (st.state !== rec.state || st.text !== rec.text || (st.fillId && st.fillId !== rec.fill_id)) {
+        saveInbound({ ...rec, state: st.state, text: st.text, amount_out: st.amountOut ?? rec.amount_out ?? null, dest_tx: st.destTx ?? rec.dest_tx ?? null, fill_id: st.fillId ?? rec.fill_id ?? null });
         if (ui.inbound === id) render();
       }
       if (['delivered', 'refunded'].includes(st.state)) {
@@ -628,8 +628,10 @@ function followInbound(id) {
 }
 
 // Relay's status of a deposit-address order, as the deposit card shows it: what arrives is the quote's, as Relay reports no amount.
+// The request that fills may not be the quote's (RL.trackDeposit); the card links to the one that does.
 function relayDepositState(s, rec) {
   const st = RL.statusState(s);
+  if (s?.requestId && s.requestId !== rec.request_id) st.fillId = s.requestId;
   if (st.state === 'delivered') st.amountOut = rec.expected;
   if (st.state === 'refunded') st.text = `Relay refunded the deposit to ${rec.refund_to}, less the refund's gas.`;
   if (st.state === 'waiting' && rec.sent_hash) st.text = 'Sent. Waiting for Relay to see the deposit…';
@@ -707,7 +709,7 @@ function inboundCard(rec) {
       h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     ],
     // Once delivered, there is nothing to follow up or dispute.
-    !arrived && (relay ? relayStatusLink(rec.request_id) : nearStatusLink(rec.deposit)),
+    !arrived && (relay ? relayStatusLink(rec.fill_id ?? rec.request_id) : nearStatusLink(rec.deposit)),
     !arrived && !relay && quoteCopyButton(rec.response, rec.deposit),
     h('button', { class: 'btn quiet', id: 'inbound-close', onclick: arrived || rec.state === 'refunded' ? () => { saveInbound({ ...rec, closed: true }); backToForm(); } : close }, arrived || rec.state === 'refunded' ? 'Close' : rec.state === 'waiting' && !rec.sent_hash ? 'Cancel. Not paid yet, so nothing to undo' : 'Hide this. Paid deposits still arrive in your wallet'));
 }

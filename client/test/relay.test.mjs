@@ -189,6 +189,60 @@ test('a refusal other than of the key is not retried without it', async (t) => {
   assert.equal(globalThis.fetch.mock.calls.length, 1);
 });
 
+// ---- Following a deposit address. Items with the fields GET /requests/v3's reference documents; a filled answer is UNVERIFIED. ----
+const DADDR = 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi';
+const QID = `0x${'11'.repeat(32)}`;
+const FID = `0x${'22'.repeat(32)}`;
+const item = (id, status, extra = {}) => ({ id, status, depositAddress: { address: DADDR, type: 'strict' }, data: { outTxs: [] }, ...extra });
+
+test('of the requests at a deposit address, a fill counts over one in progress, a refund and waiting', () => {
+  assert.equal(RL.depositStatus([], DADDR, QID), null);
+  assert.equal(RL.depositStatus(undefined, DADDR, QID), null);
+  const filled = RL.depositStatus([item(QID, 'waiting'), item(FID, 'success', { data: { outTxs: [{ txHash: '0xfill' }] } })], DADDR, QID);
+  assert.deepEqual(filled, { status: 'success', requestId: FID, txHashes: ['0xfill'], refundFailReason: null });
+  assert.equal(RL.statusState(filled).state, 'delivered');
+  assert.equal(RL.statusState(filled).destTx, '0xfill');
+  // A later deposit refunded doesn't hide the first one still filling.
+  assert.equal(RL.depositStatus([item(FID, 'refund'), item(QID, 'pending')], DADDR, QID).status, 'pending');
+  assert.equal(RL.depositStatus([item(QID, 'refund')], DADDR, QID).status, 'refund');
+  // On a tie, the quote's own request.
+  assert.equal(RL.depositStatus([item(FID, 'pending'), item(QID, 'depositing')], DADDR, QID).requestId, QID);
+  const stuck = RL.depositStatus([item(QID, 'failure', { data: { refundFailReason: 'MANUAL_ACTION_REQUIRED' } })], DADDR, QID);
+  assert.equal(RL.statusState(stuck).state, 'problem');
+});
+
+test('requests for another address, or without an id or status, are ignored', () => {
+  assert.equal(RL.depositStatus([item(FID, 'success', { depositAddress: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' } })], DADDR, QID), null);
+  assert.equal(RL.depositStatus([item(FID, 'success', { depositAddress: { address: DADDR.toLowerCase() } })], DADDR, QID), null, 'base58 is case-sensitive');
+  assert.equal(RL.depositStatus([item(FID, 'success', { depositAddress: undefined })], DADDR, QID), null);
+  assert.equal(RL.depositStatus([item('x', 'success')], DADDR, QID), null);
+  assert.equal(RL.depositStatus([{ ...item(FID, 'success'), status: undefined }], DADDR, QID), null);
+  const evm = '0xe42445f3a8f05e3311beba77c260b51527b1c141';
+  assert.equal(RL.depositStatus([item(FID, 'success', { depositAddress: { address: evm.toUpperCase().replace('0X', '0x') } })], evm, QID).status, 'success');
+});
+
+// Before the key is refused for the module's life, below.
+test('a deposit is followed by its address with the key, and by the quote\'s id when nothing is listed or the read fails', async (t) => {
+  let answer = { requests: [item(QID, 'waiting'), item(FID, 'success', { data: { outTxs: [{ txHash: '0xfill' }] } })] };
+  let fail = false;
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    const u = new URL(url);
+    asked.push([u.pathname, u.searchParams.get('depositAddress') ?? u.searchParams.get('requestId'), init.headers?.['x-api-key'] ?? null]);
+    if (u.pathname === '/requests/v3') return fail ? new Response('{"message":"oops"}', { status: 500 }) : new Response(JSON.stringify(answer));
+    return new Response('{"status":"waiting"}');
+  });
+  const s = await RL.trackDeposit(DADDR, QID);
+  assert.equal(s.status, 'success');
+  assert.equal(s.requestId, FID);
+  assert.deepEqual(asked, [['/requests/v3', DADDR, RL.API_KEY]]);
+  answer = { requests: [] };
+  assert.deepEqual(await RL.trackDeposit(DADDR, QID), { status: 'waiting', requestId: QID });
+  fail = true;
+  assert.deepEqual(await RL.trackDeposit(DADDR, QID), { status: 'waiting', requestId: QID });
+  assert.deepEqual(asked.slice(1).map((a) => a.slice(0, 2)), [['/requests/v3', DADDR], ['/intents/status/v3', QID], ['/requests/v3', DADDR], ['/intents/status/v3', QID]]);
+});
+
 test('quotes ask /quote/v3 with the key, and the keyless /quote for good once the key is refused', async (t) => {
   const asked = [];
   let refuse = false;
@@ -273,4 +327,15 @@ test('without the key, deposit addresses aren\'t asked for, and say why', async 
   t.mock.method(globalThis, 'fetch', async () => new Response('{"steps":[]}'));
   await assert.rejects(RL.quoteDeposit(depReq()), (e) => e.message === RL.NO_DEPOSIT);
   assert.equal(globalThis.fetch.mock.calls.length, 0);
+});
+
+test('without the key, a deposit is followed by the quote\'s request id alone', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(new URL(url).pathname, '/intents/status/v3');
+    return new Response('{"status":"success","txHashes":["0xa"]}');
+  });
+  const s = await RL.trackDeposit(DADDR, QID);
+  assert.equal(RL.statusState(s).state, 'delivered');
+  assert.equal(s.requestId, QID);
+  assert.equal(globalThis.fetch.mock.calls.length, 1);
 });
