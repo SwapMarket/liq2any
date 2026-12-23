@@ -253,9 +253,10 @@ test('two legs: every way in the wallet sends, each with every way out, each nam
   assert.deepEqual(legs, [100_000_000n, 99_900_000n], 'the way out quoted on what each way in delivers; NEAR Intents\' deposit isn\'t a way in here');
   assert.deepEqual(twos.map(routeId), ['two:usdt0-in:usdt0', 'two:usdt0-in:oneclick', 'two:relay-in:usdt0', 'two:relay-in:oneclick']);
   assert.deepEqual(twos.map((o) => o.custodial), [false, true, true, true]);
-  // Quoted together, those the first beats on every count are left out; NEAR Intents in one hop stays, as it has fewer legs.
+  // Quoted together, none is beaten on every count: the others pay less with more custody, but are faster than USDT0 twice (40
+  // minutes); NEAR Intents in one hop has fewer legs.
   const { options } = await quoteCross(tron, sol, 100_000_000n, { owner: OWNER, recipient: 'x', refundTo: 'y' }, d);
-  assert.deepEqual(options.map((o) => o.id), ['two:usdt0-in:usdt0', 'oneclick-cross']);
+  assert.deepEqual(options.map((o) => o.id), ['two:usdt0-in:usdt0', 'two:usdt0-in:oneclick', 'two:relay-in:usdt0', 'two:relay-in:oneclick', 'oneclick-cross']);
 });
 
 test('a route beaten on every count is left out: paying no more, with no less custody and no fewer legs', () => {

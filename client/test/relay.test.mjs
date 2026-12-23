@@ -280,7 +280,8 @@ test('once the keyless /quote is throttled too, Relay is left alone for a minute
 const DEP = JSON.parse(readFileSync(new URL('./fixtures/relay-deposit-quote.json', import.meta.url)));
 const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
 const TRON_REFUND = 'TV6MuMXfmLbBqPZvBHdwFsDnQeVfnmiuSi';
-const depReq = () => RL.depositRequest({ originChainId: 728126428, originCurrency: TRON_USDT, destinationChainId: 42161, destinationCurrency: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', amount: 1000000000n, user: TRON_REFUND, recipient: USER, refundTo: TRON_REFUND });
+const DEP_TO = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'; // whom the real quote pays
+const depReq = () => RL.depositRequest({ originChainId: 728126428, originCurrency: TRON_USDT, destinationChainId: 42161, destinationCurrency: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', amount: 1000000000n, user: TRON_REFUND, recipient: DEP_TO, refundTo: TRON_REFUND });
 const depNow = (Number(DEP.protocol.v2.orderData.output.deadline) - 3600) * 1000;
 const depCheck = (resp, opts = {}) => RL.checkDepositQuote(resp, depReq(), { minOut: 990_000_000n, addressOk: (a) => /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a), now: depNow, ...opts });
 
