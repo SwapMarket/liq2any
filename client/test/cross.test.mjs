@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { SOURCES, target } from '../site/js/routes.js';
-import { BASE_BRIDGE, CCTP_STANDARD, SOURCE_GAS, addSourceGas, baseDepositData, checkMintMessage, readCctpMessage, receiveMessageData, sourceGasUnits, cctpFee, cctpStandard, cctpStraight, crossRoutes, dropBeaten, findBaseMint, peersCall, quoteBaseBridge, quoteCross, quoteCctpStraight, quoteSameChain, quoteTwo, rankCross, routeId, sameChain } from '../site/js/cross.js';
+import { BASE_BRIDGE, CCTP_STANDARD, MINT_GRACE_SECS, POLYGON_MINT, SOURCE_GAS, addSourceGas, attestedFields, mintChain, mintGas, baseDepositData, checkMintMessage, readCctpMessage, receiveMessageData, sourceGasUnits, cctpFee, cctpStandard, cctpStraight, crossRoutes, dropBeaten, findBaseMint, peersCall, quoteBaseBridge, quoteCross, quoteCctpStraight, quoteSameChain, quoteTwo, rankCross, routeId, sameChain } from '../site/js/cross.js';
 
 const src = (id) => SOURCES.find((t) => t.id === id);
 const arb = src('usdt0-arb');
@@ -407,4 +407,27 @@ test('a message for another route, recipient or caller, or to a chain the page c
   assert.throws(() => readCctpMessage('0x1234'), /too short/);
   assert.throws(() => receiveMessageData('0x', MSG.attestation), /no message/);
   assert.throws(() => receiveMessageData(MSG.message, 'PENDING'), /no message/);
+});
+
+test('an attested burn left unminted: noted when first seen, then offered to the wallet ten minutes on', () => {
+  const m = { status: 'complete', attestation: '0xab' };
+  assert.deepEqual(attestedFields({}, m, 1000), { attested_at: 1000 });
+  assert.equal(attestedFields({ attested_at: 1000 }, m, 1000 + MINT_GRACE_SECS), null, 'not before ten minutes');
+  assert.deepEqual(attestedFields({ attested_at: 1000 }, m, 1001 + MINT_GRACE_SECS), { mint_offered: true });
+  assert.equal(attestedFields({ attested_at: 1000, mint_offered: true }, m, 9999), null);
+  assert.equal(attestedFields({}, { ...m, forwardTxHash: '0x1' }, 1000), null, 'minted by Circle');
+  assert.equal(attestedFields({}, { status: 'pending_confirmations', attestation: 'PENDING' }, 1000), null);
+  assert.equal(attestedFields({}, { ...m, attestation: 'PENDING' }, 1000), null);
+  assert.equal(attestedFields({}, null, 1000), null);
+});
+
+test('a message to Polygon is minted on Polygon, with POL for gas; one to a chain without CCTP here is not', () => {
+  const hex = MSG.message.slice(2);
+  const toPolygon = `0x${hex.slice(0, 16)}00000007${hex.slice(24)}`;
+  const chain = checkMintMessage(toPolygon, { from: 0, to: 7, recipient: MSG.mintRecipient });
+  assert.equal(chain, POLYGON_MINT);
+  assert.equal(mintGas(chain), 'POL');
+  assert.equal(mintGas(mintChain(6)), 'ETH');
+  assert.equal(mintGas(mintChain(1)), 'AVAX');
+  assert.equal(mintChain(15), undefined);
 });

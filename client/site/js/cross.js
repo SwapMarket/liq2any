@@ -62,6 +62,18 @@ const cctpTo = (t) => (t.token === 'USDC' ? t.cctp : t.eurc?.domain);
 export const MESSAGE_TRANSMITTER = '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64';
 export const MINT_GRACE_SECS = 10 * 60;
 export const CCTP_CHAINS = [R.ETHEREUM, R.AVALANCHE, R.OPTIMISM, R.ARBITRUM, R.BASE];
+// Polygon, where the page's own reader and the wallet's default chain send: no chain object, only this marker.
+export const POLYGON_MINT = { name: 'Polygon', domain: R.CCTP.polygonDomain, polygon: true, gas: 'POL' };
+export const mintChain = (domain) => (domain === POLYGON_MINT.domain ? POLYGON_MINT : CCTP_CHAINS.find((c) => c.domain === domain));
+export const mintGas = (chain) => (chain.polygon ? chain.gas : chain.chainParams.nativeCurrency.symbol);
+// Circle attested, not minted: the time it was first seen so, then, ten minutes on, the offer to mint it yourself. The fields to
+// save on the record, or null when nothing changes.
+export function attestedFields(rec, m, nowSecs) {
+  if (m?.forwardTxHash || m?.status !== 'complete' || !m.attestation || m.attestation === 'PENDING') return null;
+  if (!rec.attested_at) return { attested_at: nowSecs };
+  if (!rec.mint_offered && nowSecs - rec.attested_at > MINT_GRACE_SECS) return { mint_offered: true };
+  return null;
+}
 const hexOf = (x) => String(x ?? '').replace(/^0x/, '');
 const pad32 = (n) => n.toString(16).padStart(64, '0');
 const bytesArg = (hex) => `${pad32(hex.length / 2)}${hex}${'0'.repeat((64 - (hex.length % 64)) % 64)}`;
@@ -90,7 +102,7 @@ export function checkMintMessage(message, { from, to, recipient }) {
   if (r.sourceDomain !== from || r.destinationDomain !== to) throw new Error('Circle\'s message is for another route. Nothing was sent.');
   if (r.mintRecipient.toLowerCase() !== String(recipient).toLowerCase()) throw new Error('Circle\'s message mints to someone else. Nothing was sent.');
   if (!/^0x0{64}$/.test(r.destinationCaller)) throw new Error('Only another caller may mint this message.');
-  const chain = CCTP_CHAINS.find((c) => c.domain === to);
+  const chain = mintChain(to);
   if (!chain) throw new Error('This page can\'t send on that chain; Circle\'s forwarding has to mint it.');
   return chain;
 }

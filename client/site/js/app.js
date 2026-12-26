@@ -188,7 +188,8 @@ function setPair(from, to) {
   settings.noLiquid = from !== 'liquid' && to !== 'liquid';
   Object.assign(settings, { direction: ui.direction, target: ui.target, source: ui.source, cross: ui.cross });
   saveSettings(settings);
-  Object.assign(ui, { route: null, inRoute: null, inboundFrom: null, selected: null });
+  // A route picked by hand is for its pair: a new pair starts from the cheapest.
+  Object.assign(ui, { route: null, inRoute: null, crossRoute: null, inboundFrom: null, selected: null });
   onward.leg = null;
   onward.inbound = null;
   updateForm();
@@ -955,10 +956,10 @@ function followCctpIn(id) {
       } else if (rec.burn_hash && !rec.minted) {
         const res = await fetch(`${R.CCTP.iris}/v2/messages/${dest.domain}?transactionHash=${rec.burn_hash}`);
         const m = res.ok ? (await res.json()).messages?.[0] : null;
-        if (m?.forwardTxHash) {
-          const body = m.decodedMessage?.decodedMessageBody ?? {};
-          const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
-          save({ minted: minted.toString(), mint_tx: m.forwardTxHash, minted_at: now(), state: 'minted', text: `Circle minted ${show(minted)} USDC to your Polygon wallet. Last, swap it to USDT0.` });
+        if (m?.forwardTxHash) save(cctpInMinted(rec, m, m.forwardTxHash, 'Circle'));
+        else {
+          const f = X.attestedFields(rec, m, now());
+          if (f) save(f);
         }
       }
     } catch (e) {
@@ -968,6 +969,20 @@ function followCctpIn(id) {
     else cctpInFollowing.delete(id);
   };
   step();
+}
+
+// What Circle's mint on Polygon gives the way in: the amount less Circle's fee, in the Polygon wallet.
+function cctpInMinted(rec, m, hash, by) {
+  const body = m.decodedMessage?.decodedMessageBody ?? {};
+  const minted = BigInt(body.amount ?? rec.usdc ?? rec.amount) - BigInt(body.feeExecuted ?? 0);
+  return { minted: minted.toString(), ...(hash ? { mint_tx: hash } : {}), minted_at: now(), state: 'minted', text: `${by} minted ${show(minted)} USDC to your Polygon wallet. Last, swap it to USDT0.` };
+}
+
+async function mintCctpInYourself(id, say) {
+  const rec = loadInbound()[id];
+  const from = R.SOURCES.find((t) => t.id === rec.source).cctpIn.domain;
+  const { m, hash, by } = await mintAttested({ from, burnHash: rec.burn_hash, dest: R.CCTP.polygonDomain, to: rec.owner, say });
+  saveInbound({ ...loadInbound()[id], ...cctpInMinted(rec, m, hash, by) });
 }
 
 function cctpInCard(rec) {
@@ -1004,6 +1019,7 @@ function cctpInCard(rec) {
     h('p', { class: 'note' }, trustIn(rec.here ? 'uniswap-in' : 'cctp-in', rec.direct)),
     h('p', { class: rec.state === 'delivered' ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView(), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
+    selfMintView({ offered: !!rec.mint_offered && !!rec.burn_hash && !rec.minted, dest: R.CCTP.polygonDomain, to: rec.owner, onMint: (say) => mintCctpInYourself(rec.id, say), withWallet: !next }),
     rec.state === 'delivered' && !rec.direct && h('button', { class: 'btn', id: 'inbound-continue', onclick: () => continueInbound(rec) }, 'Swap it to L-USDt'),
     rec.state === 'delivered' && thenButton(rec),
     inboundCloseButton(rec));
@@ -1116,10 +1132,10 @@ function followCctpStraight(id) {
         const res = await fetch(`${R.CCTP.iris}/v2/messages/${c.domain}?transactionHash=${rec.burn_hash}`);
         const m = res.ok ? (await res.json()).messages?.[0] : null;
         if (m?.forwardTxHash) save(cctpMinted(rec, m, m.forwardTxHash, 'Circle'));
-        else if (m?.status === 'complete' && m.attestation && m.attestation !== 'PENDING') {
+        else {
           // Attested but not forwarded: after a while, the wallet may mint it itself (eth2base's fallback).
-          if (!rec.attested_at) save({ attested_at: now() });
-          else if (!rec.mint_offered && now() - rec.attested_at > X.MINT_GRACE_SECS) save({ mint_offered: true });
+          const f = X.attestedFields(rec, m, now());
+          if (f) save(f);
         }
       } else if (rec.buy?.hash) {
         // An Aerodrome swap sent before the page closed.
@@ -1150,32 +1166,62 @@ function cctpMinted(rec, m, hash, by) {
   return { minted: minted.toString(), amount_out: minted.toString(), ...tx, delivered_at: now(), state: 'delivered', text: `Arrived: ${show(minted)} USDC to ${short(rec.dest.recipient)} on ${t.name}.` };
 }
 
-// Circle attested the burn but hasn't minted it: the wallet calls receiveMessage on the destination chain, paying the gas there.
-// The message is read again and must mint from this burn's chain to this transfer's recipient; one already minted is taken as done.
-async function mintCctpYourself(id, say) {
-  let rec = loadInbound()[id];
-  const save = (fields) => { rec = { ...rec, ...fields }; saveInbound(rec); };
-  const c = R.SOURCES.find((x) => x.id === rec.source).cctpFrom.chain;
-  const t = R.target(rec.dest.target);
-  const to = t.eurc ? rec.owner : rec.dest.recipient;
-  const res = await fetch(`${R.CCTP.iris}/v2/messages/${c.domain}?transactionHash=${rec.burn_hash}`);
+// Circle attested a burn on domain `from` but hasn't minted it: the wallet calls receiveMessage on domain `dest`, paying the gas
+// there. The message is read again and must mint from `from` to `to` on `dest`. Returns { m, hash, by }: hash null where someone
+// already minted it; by 'Circle' unless this wallet did.
+async function mintAttested({ from, burnHash, dest, to, say }) {
+  const res = await fetch(`${R.CCTP.iris}/v2/messages/${from}?transactionHash=${burnHash}`);
   const m = res.ok ? (await res.json()).messages?.[0] : null;
-  if (m?.forwardTxHash) return save(cctpMinted(rec, m, m.forwardTxHash, 'Circle'));
+  if (m?.forwardTxHash) return { m, hash: m.forwardTxHash, by: 'Circle' };
   if (m?.status !== 'complete' || !m.attestation || m.attestation === 'PENDING') throw new Error('Circle hasn\'t attested the burn yet. Wait a little.');
-  const chain = X.checkMintMessage(m.message, { from: c.domain, to: t.eurc ? t.eurc.domain : t.cctp, recipient: to });
-  const reader = readerFor(chain);
-  const call = { to: X.MESSAGE_TRANSMITTER, data: X.receiveMessageData(m.message, m.attestation), chain };
+  const chain = X.checkMintMessage(m.message, { from, to: dest, recipient: to });
+  const reader = chain.polygon ? polygon : readerFor(chain);
+  const call = { to: X.MESSAGE_TRANSMITTER, data: X.receiveMessageData(m.message, m.attestation), ...(chain.polygon ? {} : { chain }) };
   try {
     await reader.simulate({ from: wallet.address, ...call });
   } catch (e) {
-    if (/Nonce already used/i.test(e.message)) return save(cctpMinted(rec, m, null, 'Circle'));
+    if (/Nonce already used/i.test(e.message)) return { m, hash: null, by: 'Circle' };
     throw e;
   }
-  if ((await reader.balance(wallet.address)) === 0n) throw new Error(`Your wallet has no ${chain.chainParams.nativeCurrency.symbol} on ${chain.name} for gas. Add a little, or keep waiting for Circle.`);
+  if ((await reader.balance(wallet.address)) === 0n) throw new Error(`Your wallet has no ${X.mintGas(chain)} on ${chain.name} for gas. Add a little, or keep waiting for Circle.`);
   say(`In ${wallet.name}, on ${chain.name}: mint the USDC Circle attested, to ${short(to)}.`);
   const hash = await wallet.send(call, { title: `Mint on ${chain.name}`, detail: `Circle's attested message: USDC minted to ${short(to)}. You pay only the gas.` });
-  await destMined(chain, hash, 'mint');
-  save(cctpMinted(rec, m, hash, 'You'));
+  await (chain.polygon ? polygonMined(hash, 'mint') : destMined(chain, hash, 'mint'));
+  return { m, hash, by: 'You' };
+}
+
+// The offer to mint it yourself, once Circle has left an attested burn unminted for ten minutes: `onMint(say)` mints.
+function selfMintView({ offered, dest, to, onMint, withWallet }) {
+  if (!offered) return null;
+  const chain = X.mintChain(dest);
+  if (!chain) return null;
+  const status = h('p', { class: 'status', id: 'self-mint-status' });
+  const mint = async (button) => {
+    button.disabled = true;
+    try {
+      await onMint((text) => { status.textContent = text; });
+    } catch (e) {
+      status.textContent = '';
+      fail(e);
+    } finally {
+      button.disabled = false;
+    }
+    render();
+  };
+  return [
+    h('p', { class: 'note', id: 'self-mint-note' }, `Circle attested the burn more than ten minutes ago but hasn't minted it on ${chain.name}. You can keep waiting, or mint it yourself: anyone may, and it still goes to ${short(to)}. It needs a little ${X.mintGas(chain)} on ${chain.name} for gas.`),
+    ...(withWallet ? [walletView(chain.polygon ? {} : { evm: true })].flat() : []),
+    h('button', { class: 'btn quiet', id: 'self-mint', disabled: !wallet, onclick: (e) => mint(e.currentTarget) }, `Mint it yourself on ${chain.name}`),
+    status,
+  ].filter(Boolean);
+}
+
+async function mintCctpYourself(id, say) {
+  const rec = loadInbound()[id];
+  const t = R.target(rec.dest.target);
+  const from = R.SOURCES.find((x) => x.id === rec.source).cctpFrom.chain.domain;
+  const { m, hash, by } = await mintAttested({ from, burnHash: rec.burn_hash, dest: t.eurc ? t.eurc.domain : t.cctp, to: t.eurc ? rec.owner : rec.dest.recipient, say });
+  saveInbound({ ...loadInbound()[id], ...cctpMinted(rec, m, hash, by) });
 }
 
 function cctpStraightCard(rec) {
@@ -1190,21 +1236,6 @@ function cctpStraightCard(rec) {
     : dex && !rec.usdc ? `Swap to USDC on ${c.name}, then send it (needs a little ${gas} for gas)`
       : !rec.burn_hash ? `Send it through Circle's CCTP (needs a little ${gas} for gas)`
         : t.eurc && rec.minted && !rec.buy ? `Swap the USDC for EURC on ${t.eurc.name}` : null;
-  const mintOn = t.eurc ? t.eurc.name : t.name;
-  const mintGas = (X.CCTP_CHAINS.find((x) => x.domain === (t.eurc ? t.eurc.domain : t.cctp))?.chainParams.nativeCurrency.symbol) ?? 'gas';
-  const selfMint = !!rec.mint_offered && !!rec.burn_hash && !rec.minted;
-  const mint = async (button) => {
-    button.disabled = true;
-    try {
-      await mintCctpYourself(rec.id, (text) => { status.textContent = text; });
-    } catch (e) {
-      status.textContent = '';
-      fail(e);
-    } finally {
-      button.disabled = false;
-    }
-    render();
-  };
   const run = async (button) => {
     button.disabled = true;
     try {
@@ -1229,12 +1260,7 @@ function cctpStraightCard(rec) {
     h('p', { class: 'note' }, R.TRUST[rec.finality === X.CCTP_STANDARD ? 'cctp-standard' : 'cctp-straight']),
     h('p', { class: delivered ? 'good inbound-state' : next ? 'note inbound-state' : 'status spin inbound-state' }, rec.text),
     next && [walletView({ evm: true }), h('button', { class: 'btn', id: 'inbound-next', disabled: !wallet, onclick: (e) => run(e.currentTarget) }, next), status].flat(),
-    selfMint && [
-      h('p', { class: 'note', id: 'self-mint-note' }, `Circle attested the burn more than ten minutes ago but hasn't minted it on ${mintOn}. You can keep waiting, or mint it yourself: anyone may, and it still goes to ${short(t.eurc ? rec.owner : rec.dest.recipient)}. It needs a little ${mintGas} on ${mintOn} for gas.`),
-      !next && walletView({ evm: true }),
-      h('button', { class: 'btn quiet', id: 'self-mint', disabled: !wallet, onclick: (e) => mint(e.currentTarget) }, `Mint it yourself on ${mintOn}`),
-      !next && status,
-    ].flat().filter(Boolean),
+    selfMintView({ offered: !!rec.mint_offered && !!rec.burn_hash && !rec.minted, dest: t.eurc ? t.eurc.domain : t.cctp, to: t.eurc ? rec.owner : rec.dest.recipient, onMint: (say) => mintCctpYourself(rec.id, say), withWallet: !next }),
     inboundCloseButton(rec));
 }
 
@@ -3319,9 +3345,15 @@ function quoteCrossSoon(src, t, amount, recipient, refundTo) {
 }
 
 // A route of any to any, in one line: two legs say both.
-const crossText = (o) => `${o.route === 'two'
-  ? `Two legs through your Polygon wallet: ${legText({ ...o.first, feeWei: 0n, kept: undefined })}, then ${legText(o.then)}`
-  : legText(o)}${o.srcGas?.usd != null ? `, gas on ${o.srcGas.name} up to ${o.srcGas.usd < 0.01 ? '$0.01' : `$${o.srcGas.usd.toFixed(2)}`}` : ''}`;
+// The wallet's gas on the source chain, said once: "up to $X" after a route's own words about gas there, else in full.
+const crossText = (o) => {
+  const text = o.route === 'two'
+    ? `Two legs through your Polygon wallet: ${legText({ ...o.first, feeWei: 0n, kept: undefined })}, then ${legText(o.then)}`
+    : legText(o);
+  if (o.srcGas?.usd == null) return text;
+  const usd = o.srcGas.usd < 0.01 ? '$0.01' : `$${o.srcGas.usd.toFixed(2)}`;
+  return text.endsWith(`gas on ${o.srcGas.name} only`) ? `${text}, up to ${usd}` : `${text}, gas on ${o.srcGas.name} up to ${usd}`;
+};
 const crossLine = (o, extra = '') => h('span', { class: X.isCustodial(o) ? 'custodial' : '', title: X.isCustodial(o) ? 'Custodial: an operator holds the funds in flight' : '' }, `${crossText(o)}${extra}`);
 
 function crossState() {
@@ -4757,7 +4789,7 @@ async function sendViaUsdc(order, amount, best, say, { domain, mintTo, where, pa
   await polygon.simulate({ from: wallet.address, ...burn });
   say(`Step 4 of 4, in ${wallet.name}: send ${show(usdc)} USDC to ${where} through Circle's CCTP. Circle keeps at most ${show(maxFee)}.`);
   const hash = await wallet.send(burn, { title: 'Step 4 of 4: Circle\'s CCTP', detail: `${show(usdc)} USDC to ${where}; Circle keeps at most ${show(maxFee)} and mints the rest there.` });
-  save({ burn_hash: hash, burn_at: now(), max_fee: maxFee.toString(), where, cctp: { state: 'sent', text: 'Burned on Polygon. Waiting for Circle to mint…' } });
+  save({ burn_hash: hash, burn_at: now(), max_fee: maxFee.toString(), where, mint_to: mintTo, mint_domain: domain, cctp: { state: 'sent', text: 'Burned on Polygon. Waiting for Circle to mint…' } });
 }
 
 function eurcCard(order, leg, head, recipient) {
@@ -4781,6 +4813,7 @@ function eurcCard(order, leg, head, recipient) {
   return h('div', { class: 'card onward', id: 'onward' }, head,
     checklist(leg.at, onwardSteps(leg.route, leg, R.target(orderOf(order)[0].onward.target), recipient)),
     h('p', { class: cctp.state === 'minted' ? 'good' : 'status spin' }, cctp.text ?? 'Waiting for Circle…', ' ', polygonTx(leg.burn_hash), cctp.mint_tx && [' · ', leg.route === 'eurc' ? h('a', { href: dest.explorer(cctp.mint_tx), target: '_blank', rel: 'noopener noreferrer' }, dest.explorerName) : h('span', { class: 'mono', title: cctp.mint_tx }, `minted in ${short(cctp.mint_tx)}`)]),
+    cctp.state !== 'minted' && selfMintView({ offered: !!leg.mint_offered, ...cctpOutMint(order, leg), onMint: (say) => mintCctpOutYourself(order, say), withWallet: true }),
     leg.base?.text && h('p', { class: done ? 'good onward-state' : leg.base.state === 'problem' ? 'warn' : 'status spin onward-state' }, leg.base.text, leg.base.hash && [' ', h('a', { href: dest.explorer(leg.base.hash), target: '_blank', rel: 'noopener noreferrer' }, dest.explorerName)]),
     leg.route === 'eurc' && cctp.state === 'minted' && !leg.base?.hash && !leg.base?.uid && [
       h('p', { class: 'note' }, `The USDC is in your wallet on ${dest.name}. Swap it for EURC, paid to ${short(recipient)}. Your wallet switches to ${dest.name}: ${dest.aero ? 'with ETH there it swaps on Aerodrome; without, you' : 'you'} sign a permit and a CoW order, and solvers pay the gas.`),
@@ -4788,6 +4821,29 @@ function eurcCard(order, leg, head, recipient) {
       h('button', { class: 'btn', id: 'eurc-swap', disabled: !wallet, onclick: (e) => swap(e.currentTarget) }, `Swap to EURC on ${dest.name}`),
       status,
     ]);
+}
+
+// What Circle's mint gives a leg out of Polygon, as its `cctp` keeps it.
+function cctpOutMinted(leg, m, hash, by) {
+  const body = m.decodedMessage?.decodedMessageBody ?? {};
+  const minted = BigInt(body.amount ?? leg.usdc) - BigInt(body.feeExecuted ?? 0);
+  return { state: 'minted', minted_at: now(), ...(hash ? { mint_tx: hash } : {}), minted: minted.toString(), text: `${by} minted ${show(minted)} USDC to ${leg.where ?? 'your wallet on Base'}.` };
+}
+
+// Where a leg out of Polygon mints: as saved at the burn, or for a leg burned before that was saved, as the route sends it (EURC to
+// the Polygon wallet on the EURC chain, USDC to the recipient).
+function cctpOutMint(order, leg) {
+  const o = orderOf(order)[0];
+  const t = R.target(o.onward.target);
+  if (leg.mint_to && leg.mint_domain !== undefined) return { dest: leg.mint_domain, to: leg.mint_to };
+  return leg.route === 'eurc' ? { dest: t.eurc.domain, to: o.polygon_owner } : { dest: t.cctp, to: o.onward.recipient };
+}
+
+async function mintCctpOutYourself(order, say) {
+  const leg = loadOnward(order);
+  const { dest, to } = cctpOutMint(order, leg);
+  const { m, hash, by } = await mintAttested({ from: R.CCTP.polygonDomain, burnHash: leg.burn_hash, dest, to, say });
+  saveOnward(order, { ...loadOnward(order), cctp: cctpOutMinted(leg, m, hash, by) });
 }
 
 // Circle's attestation and the forwarded mint, from its own API.
@@ -4801,14 +4857,13 @@ function followCctp(order) {
         const res = await fetch(`${R.CCTP.iris}/v2/messages/${R.CCTP.polygonDomain}?transactionHash=${leg.burn_hash}`);
         const m = res.ok ? (await res.json()).messages?.[0] : null;
         if (m?.forwardTxHash) {
-          const body = m.decodedMessage?.decodedMessageBody ?? {};
-          const minted = BigInt(body.amount ?? leg.usdc) - BigInt(body.feeExecuted ?? 0);
-          saveOnward(order, { ...leg, cctp: { state: 'minted', minted_at: now(), mint_tx: m.forwardTxHash, minted: minted.toString(), text: `Circle minted ${show(minted)} USDC to ${leg.where ?? 'your wallet on Base'}.` } });
+          saveOnward(order, { ...leg, cctp: cctpOutMinted(leg, m, m.forwardTxHash, 'Circle') });
           if (ui.openOrder === order) render();
         } else if (m?.status) {
           const text = m.status === 'complete' ? 'Attested. Waiting for Circle to mint…' : 'Burned on Polygon. Waiting for Circle\'s attestation…';
-          if (text !== leg.cctp?.text) {
-            saveOnward(order, { ...leg, cctp: { ...leg.cctp, state: 'sent', text } });
+          const f = X.attestedFields(leg, m, now());
+          if (text !== leg.cctp?.text || f) {
+            saveOnward(order, { ...leg, ...f, cctp: { ...leg.cctp, state: 'sent', text } });
             if (ui.openOrder === order) render();
           }
         }
