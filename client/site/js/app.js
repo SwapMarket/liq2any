@@ -3032,6 +3032,12 @@ function updateForm() {
   if (!form.el.isConnected) return;
   const line = $('hero-line');
   if (line && line.textContent !== heroLine()) line.textContent = heroLine();
+  // Only the cross form keeps a quote dimmed while estimating; the others draw theirs anew.
+  if (ui.trade || !crossing()) {
+    form.facts.classList.remove('stale');
+    form.agree.classList.remove('stale');
+    form.factsPair = null;
+  }
   if (ui.trade) return updateTradeForm();
   if (crossing()) return updateCrossForm();
   // From another chain: the amount is in that token, and the swap starts from the USDT0 quoted to arrive in the Polygon wallet.
@@ -3431,7 +3437,12 @@ function updateCrossForm() {
     needsRefund && h('label', { class: 'field' }, h('span', {}, ownRefund ? `Your ${src.token} address on ${src.name}, for a refund, or leave it for this wallet` : `Your ${src.token} address on ${src.name}, where a refund would go`), withScan(refundInput, 'Scan a refund address')),
   ]);
   slot(form.wallet, `${wallet?.name}|${wallet?.address}`, () => wallet && walletView());
-  slot(form.agree, agreeKey, () => custodial && [
+  // While a new amount is estimated, the last quote for this pair stays, dimmed, rather than the form shrinking and growing back;
+  // the button waits for the new one.
+  const stale = hasAmount && !q && form.factsPair === `${src.id}|${t.id}`;
+  form.facts.classList.toggle('stale', stale);
+  form.agree.classList.toggle('stale', stale);
+  if (!stale) slot(form.agree, agreeKey, () => custodial && [
     h('p', { class: 'warn custodial-box' }, best.route === 'two' ? [best.first, best.then].filter((o) => R.CUSTODIAL.has(o.route)).map((o) => trustIn(o.route, true)).join(' ') : R.TRUST[best.route]),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'form-agree', checked: formAgreed.has(agreeKey), onchange: (e) => { if (e.target.checked) formAgreed.add(agreeKey); else formAgreed.delete(agreeKey); updateForm(); } }), ' I have read this'),
   ]);
@@ -3443,7 +3454,8 @@ function updateCrossForm() {
     : src.token === 'EURC' ? eurRate(best.out, best.decimals ?? 6, amount) : eurRate(amount, src.oneclick?.decimals ?? 6, best.out);
   // Only the amount entered is quoted (the user's decision, 2026-12-23): before one, the routes by name.
   const relayLine = q && !q.options.some((o) => o.route === 'relay-cross') && kinds.includes('relay-cross') ? relayRefusal(q.errors) : null;
-  slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${relayLine}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
+  if (!stale) form.factsPair = hasAmount && q ? `${src.id}|${t.id}` : null;
+  if (!stale) slot(form.facts, `cross|${eurShown?.toFixed(4)}|${hasAmount}|${kinds.join()}|${q?.options.map((o) => `${o.id}${o.out}`).join()}|${best?.id}|${near}|${relayLine}|${q?.errors.join()}`, () => (!hasAmount ? h('dl', { class: 'facts', id: 'cross-routes' },
     !kinds.length ? h('div', { class: 'leg-none' }, h('dt', {}, 'Route'), h('dd', {}, `None from ${R.label(src)} to ${R.label(t)} now`))
       : h('div', { class: 'leg-other' }, h('dt', {}, 'Routes'), h('dd', {}, crossVia(src, t))))
     : q && h('dl', { class: 'facts' },
