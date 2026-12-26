@@ -18,7 +18,9 @@ liq2sol (`~/src/liq2sol`).
 
 ## Repo conventions
 
-- Commits are signed by SwapMarket (repo-local git config: user `SwapMarket`, key `01151A25AAE22F55`). Work on `main`. Commit
+- Commits are signed by SwapMarket with its SSH key on the YubiKey (repo-local git config: user `SwapMarket`, `user.signingkey
+  ~/.ssh/piv/swapmarket.pub`; locked until the user runs `yk-unlock`). Releases are signed by `scripts/sign-release.sh` with GPG key
+  `01151A25AAE22F55`, which now lives on the YubiKey too (PIN per signature). Work on `main`. Commit
   when it makes sense, but **ask before each push**. The user approves a push by saying "push"; an "ok" or "yes" to something else
   is not enough.
 - End commit messages with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
