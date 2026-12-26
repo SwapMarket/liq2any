@@ -1,20 +1,16 @@
-# Builds the taker client from source, tests it, and publishes it to https://swapmarket.github.io/liq2any/.
+# Builds the taker client from source, tests it, and publishes it to https://swapmarket.github.io/liq2any/, only once the Test
+# workflow has passed on the same commit (the user's decision, 2026-12-26), or by hand.
 # Actions are pinned to exact commits, and the site's JavaScript has no build step. The WebAssembly and the stamped index.html are
 # built in a pinned container, twice on two machines, so anyone can rebuild a published commit and get the same bytes.
 name: Deploy the client
 
+# After Test, on a push to main. Test skips pushes of docs alone, and so then does this. A Test run started by hand may run only
+# some scenarios, so it doesn't deploy.
 on:
-  push:
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
     branches: [main]
-    paths:
-      - client/**
-      - scripts/build-page.sh
-      - scripts/stamp-page.sh
-      - contracts/swapkey/**
-      - shared/chain/**
-      - shared/rfq/**
-      - contracts/polygon/deployments/**
-      - .github/workflows/pages.yml
   workflow_dispatch:
 
 permissions:
@@ -27,13 +23,17 @@ concurrency:
 
 env:
   RUST_VERSION: 1.99.1
+  # The commit Test passed on; by hand, the one chosen. Under workflow_run GITHUB_SHA is main's newest, which may be later.
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   test:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -65,6 +65,7 @@ jobs:
   # a push that leaves those sources alone stamps the page around it (scripts/stamp-page.sh, which gives the same bytes) instead of
   # compiling it again.
   build:
+    needs: test
     runs-on: ubuntu-24.04
     outputs:
       wasm-key: ${{ steps.key.outputs.key }}
@@ -72,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
       - name: Name the WebAssembly by its sources
         id: key
@@ -94,10 +96,10 @@ jobs:
         run: docker load -i /tmp/page-builder.tar
       - name: Build the page, as anyone can
         if: steps.wasm.outputs.cache-hit != 'true'
-        run: scripts/build-page.sh "$GITHUB_SHA" site
+        run: scripts/build-page.sh "$DEPLOY_SHA" site
       - name: Stamp the page around the agreed WebAssembly
         if: steps.wasm.outputs.cache-hit == 'true'
-        run: scripts/stamp-page.sh "$GITHUB_SHA" verified-wasm site
+        run: scripts/stamp-page.sh "$DEPLOY_SHA" verified-wasm site
       - name: Keep the toolchain image
         if: steps.wasm.outputs.cache-hit != 'true' && steps.image.outputs.cache-hit != 'true'
         run: docker save -o /tmp/page-builder.tar $(docker images --format '{{.Repository}}:{{.Tag}}' liq2any-page-builder)
@@ -118,10 +120,12 @@ jobs:
   # The same build on another machine, at the same time. Nothing is published unless the two agree byte for byte. Without a cached
   # image it builds its own, so the two builds then share nothing but the source.
   rebuild:
+    needs: test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
       - name: Reuse a WebAssembly both builds agreed on
         id: wasm
@@ -141,10 +145,10 @@ jobs:
         run: docker load -i /tmp/page-builder.tar
       - name: Build again
         if: steps.wasm.outputs.cache-hit != 'true'
-        run: scripts/build-page.sh "$GITHUB_SHA" site
+        run: scripts/build-page.sh "$DEPLOY_SHA" site
       - name: Stamp again around the agreed WebAssembly
         if: steps.wasm.outputs.cache-hit == 'true'
-        run: scripts/stamp-page.sh "$GITHUB_SHA" verified-wasm site
+        run: scripts/stamp-page.sh "$DEPLOY_SHA" verified-wasm site
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sums-rebuild
